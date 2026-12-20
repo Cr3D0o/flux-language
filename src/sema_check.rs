@@ -1,0 +1,1574 @@
+// Included by sema.rs. Contains kernel checking, instantiation and the full
+// type checker for expressions and statements.
+
+impl Checker {
+    // --------------------------------------------------------------- kernels
+
+    fn check_kernels(&mut self) -> Result<(), CompileError> {
+        let decls = self.kernel_decls.clone();
+        let empty_env: HashMap<String, Ty> = HashMap::new();
+        for decl in decls {
+            let index = self.out.kernels.len();
+            let mut params = Vec::new();
+            let mut scope = HashMap::new();
+            for p in &decl.params {
+                let ty = match &p.ty.kind {
+                    TypeExprKind::Ref(mutable, inner) => match &inner.kind {
+                        TypeExprKind::Slice(elem_te) => {
+                            let elem = self.resolve_type(elem_te, &empty_env, false)?;
+                            if !is_gpu_elem(&elem) {
+                                return Err(CompileError::new("GPU slice element type must be f32 or i32 (Metal does not support f64)", p.ty.span));
+                            }
+                            Ty::Slice(Box::new(elem), *mutable)
+                        }
+                        _ => return Err(CompileError::new("gpu kernel reference parameters must be slices (&[T] or &mut [T])", p.ty.span)),
+                    },
+                    _ => {
+                        let t = self.resolve_type(&p.ty, &empty_env, false)?;
+                        if !is_gpu_scalar(&t) {
+                            return Err(CompileError::new("gpu kernel scalar parameters must be bool, i32, i64, u64, usize, or f32", p.ty.span));
+                        }
+                        t
+                    }
+                };
+                let bid = self.alloc_binding(&p.name, ty.clone(), false, true, p.span);
+                if scope.insert(p.name.clone(), bid).is_some() {
+                    return Err(CompileError::new(format!("duplicate kernel parameter '{}'", p.name), p.span));
+                }
+                params.push(KernelParam { name: p.name.clone(), ty, binding: bid });
+            }
+            if let Some(r) = &decl.ret {
+                let rt = self.resolve_type(r, &empty_env, false)?;
+                if rt != Ty::Unit {
+                    return Err(CompileError::new("gpu functions cannot return values", r.span));
+                }
+            }
+            let mut ctx = FnCtx {
+                scopes: vec![scope],
+                ret: Ty::Unit,
+                unsafe_depth: 0,
+                loop_depth: 0,
+                in_kernel: true,
+                type_env: HashMap::new(),
+                current_fn: format!("gpu {}", decl.name),
+            };
+            let body_ty = self.check_block(&decl.body, Some(&Ty::Unit), &mut ctx)?;
+            if !matches!(body_ty, Ty::Unit | Ty::Never) {
+                return Err(CompileError::new(format!("gpu function '{}' must return unit", decl.name), decl.span));
+            }
+            self.out.kernels_in_order.push(index);
+            self.out.kernel_by_name.insert(decl.name.clone(), index);
+            self.out.kernels.push(KernelInfo {
+                name: decl.name.clone(),
+                index,
+                params,
+                body: decl.body.clone(),
+                span: decl.span,
+            });
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------- instantiation
+
+    fn register_toplevel(&mut self) -> Result<(), CompileError> {
+        let n = self.fn_templates.len();
+        let env: HashMap<String, Ty> = HashMap::new();
+        for idx in 0..n {
+            let is_extern = self.fn_templates[idx].is_extern;
+            let decl = self.fn_templates[idx].decl.clone();
+            if is_extern || decl.type_params.is_empty() {
+                self.instantiate(idx, &env)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn instance_symbol(&self, decl: &FnDecl, is_extern: bool, env: &HashMap<String, Ty>) -> Result<String, CompileError> {
+        if is_extern {
+            return Ok(decl.name.clone());
+        }
+        if decl.name == "main" {
+            if !decl.type_params.is_empty() {
+                return Err(CompileError::new("'main' cannot be generic", decl.span));
+            }
+            return Ok("main".to_string());
+        }
+        let mut s = format!("flux_{}", decl.name);
+        if !decl.type_params.is_empty() {
+            let mut parts = Vec::new();
+            for tp in &decl.type_params {
+                let t = env.get(tp).ok_or_else(|| CompileError::new(format!("cannot infer type parameter '{tp}'; use turbofish"), decl.span))?;
+                parts.push(mangle_ty(t));
+            }
+            s.push_str("__");
+            s.push_str(&parts.join("_"));
+        }
+        Ok(s)
+    }
+
+    fn is_extern_abi(ty: &Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Unit | Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64 | Ty::Ptr(_, _)
+        )
+    }
+
+    fn instantiate(&mut self, tidx: usize, env: &HashMap<String, Ty>) -> Result<usize, CompileError> {
+        let tmpl = &self.fn_templates[tidx];
+        let decl = tmpl.decl.clone();
+        let is_extern = tmpl.is_extern;
+        let is_generic = !decl.type_params.is_empty();
+        let symbol = self.instance_symbol(&decl, is_extern, env)?;
+        if let Some(&existing_idx) = self.out.fn_by_name.get(&symbol) {
+            let ex = &self.out.functions[existing_idx];
+            if ex.orig_name == decl.name && ex.is_generic == is_generic {
+                return Ok(existing_idx);
+            }
+            return Err(CompileError::new(format!("generated function symbol '{symbol}' collides with another function"), decl.span));
+        }
+        let mut params = Vec::new();
+        let mut param_bindings = Vec::new();
+        let mut scope_names = HashSet::new();
+        for p in &decl.params {
+            if !scope_names.insert(p.name.clone()) {
+                return Err(CompileError::new(format!("duplicate parameter '{}'", p.name), p.span));
+            }
+            let ty = self.resolve_type(&p.ty, env, false)?;
+            if ty == Ty::Unit {
+                return Err(CompileError::new("unit-typed parameters are not supported; remove the parameter", p.ty.span));
+            }
+            if ty == Ty::Never {
+                return Err(CompileError::new("never type cannot be used as a parameter type", p.ty.span));
+            }
+            if !matches!(ty, Ty::Ref(_, _)) && ty.contains_ref_type() {
+                return Err(CompileError::new("parameters cannot contain references inside another type in this version of FLUX", p.ty.span));
+            }
+            if is_extern && !Self::is_extern_abi(&ty) {
+                return Err(CompileError::new(
+                    format!("extern \"C\" functions support only scalar, pointer, and unit types (got {})", display_ty(&ty)),
+                    p.ty.span,
+                ));
+            }
+            let bid = self.alloc_binding(&p.name, ty.clone(), false, true, p.span);
+            params.push((p.name.clone(), ty));
+            param_bindings.push(bid);
+        }
+        let ret = match &decl.ret {
+            Some(r) => self.resolve_type(r, env, false)?,
+            None => Ty::Unit,
+        };
+        if ret.contains_ref_type() {
+            return Err(CompileError::new("functions cannot return references in this version of FLUX; return an owned value or use unsafe raw pointers", decl.span));
+        }
+        if ret == Ty::Never {
+            return Err(CompileError::new("the never type is only allowed for builtin exit", decl.span));
+        }
+        if is_extern && !Self::is_extern_abi(&ret) {
+            return Err(CompileError::new(
+                format!("extern \"C\" functions support only scalar, pointer, and unit return types (got {})", display_ty(&ret)),
+                decl.span,
+            ));
+        }
+        if decl.name == "main" {
+            if is_extern || is_generic {
+                return Err(CompileError::new("'main' must be a normal, non-generic function", decl.span));
+            }
+            if !params.is_empty() || ret != Ty::I32 {
+                return Err(CompileError::new("'main' must have the signature fn main() -> i32", decl.span));
+            }
+        }
+        let body_opt = if is_extern {
+            None
+        } else {
+            let mut b = decl.body.clone();
+            self.renumber_block(&mut b);
+            Some(b)
+        };
+        let idx = self.out.functions.len();
+        self.out.functions.push(FnInstance {
+            name: symbol.clone(),
+            orig_name: decl.name.clone(),
+            is_generic,
+            is_extern,
+            params,
+            param_bindings,
+            ret,
+            body: body_opt,
+            type_env: env.clone(),
+            span: decl.span,
+        });
+        self.out.fn_by_name.insert(symbol, idx);
+        if !is_extern {
+            self.pending.push(idx);
+        }
+        Ok(idx)
+    }
+
+    fn renumber_block(&mut self, b: &mut Block) {
+        for s in &mut b.stmts {
+            s.id = self.next_node;
+            self.next_node += 1;
+            match &mut s.kind {
+                StmtKind::Let { init, .. } => self.renumber_expr(init),
+                StmtKind::Expr(e) => self.renumber_expr(e),
+            }
+        }
+        if let Some(t) = &mut b.tail {
+            self.renumber_expr(t);
+        }
+    }
+
+    fn renumber_expr(&mut self, e: &mut Expr) {
+        e.id = self.next_node;
+        self.next_node += 1;
+        match &mut e.kind {
+            ExprKind::Int(_, _) | ExprKind::Float(_, _) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Var(_)
+            | ExprKind::Break | ExprKind::Continue => {}
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Field { base: expr, .. }
+            | ExprKind::Spawn(expr) => self.renumber_expr(expr),
+            ExprKind::Binary { lhs, rhs, .. } | ExprKind::Assign { lhs, rhs, .. }
+            | ExprKind::Index { base: lhs, index: rhs } | ExprKind::ArrayRepeat(lhs, rhs) => {
+                self.renumber_expr(lhs);
+                self.renumber_expr(rhs);
+            }
+            ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::ArrayLit(args) => {
+                for a in args { self.renumber_expr(a); }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.renumber_expr(receiver);
+                for a in args { self.renumber_expr(a); }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields { self.renumber_expr(v); }
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Loop { body: b } => self.renumber_block(b),
+            ExprKind::While { cond, body } => {
+                self.renumber_expr(cond);
+                self.renumber_block(body);
+            }
+            ExprKind::If { cond, then_block, else_branch } => {
+                self.renumber_expr(cond);
+                self.renumber_block(then_block);
+                if let Some(eb) = else_branch { self.renumber_expr(eb); }
+            }
+            ExprKind::For { start, end, body, .. } => {
+                self.renumber_expr(start);
+                self.renumber_expr(end);
+                self.renumber_block(body);
+            }
+            ExprKind::Return(v) => { if let Some(v) = v { self.renumber_expr(v); } }
+        }
+    }
+
+    fn check_pending(&mut self) -> Result<(), CompileError> {
+        while self.checked_cursor < self.pending.len() {
+            let idx = self.pending[self.checked_cursor];
+            self.checked_cursor += 1;
+            self.check_fn_instance(idx)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_main(&self) -> Result<(), CompileError> {
+        let found = self
+            .out
+            .fn_by_name
+            .get("main")
+            .map(|&i| &self.out.functions[i])
+            .filter(|f| f.orig_name == "main" && !f.is_extern);
+        match found {
+            Some(f) if f.params.is_empty() && f.ret == Ty::I32 => Ok(()),
+            _ => Err(CompileError::new("program has no valid 'fn main() -> i32'", Span::new(1, 1))),
+        }
+    }
+
+    fn check_fn_instance(&mut self, idx: usize) -> Result<(), CompileError> {
+        let inst = self.out.functions[idx].clone();
+        let Some(body) = inst.body.clone() else { return Ok(()) };
+        let mut scope = HashMap::new();
+        for ((name, _ty), bid) in inst.params.iter().zip(inst.param_bindings.iter()) {
+            scope.insert(name.clone(), *bid);
+        }
+        let mut ctx = FnCtx {
+            scopes: vec![scope],
+            ret: inst.ret.clone(),
+            unsafe_depth: 0,
+            loop_depth: 0,
+            in_kernel: false,
+            type_env: inst.type_env.clone(),
+            current_fn: inst.orig_name.clone(),
+        };
+        let ty = self.check_block(&body, Some(&inst.ret), &mut ctx)?;
+        if !ty_matches(&ty, &inst.ret) {
+            return Err(CompileError::new(
+                format!(
+                    "function '{}' returns {} but its body has type {}",
+                    inst.orig_name,
+                    display_ty(&inst.ret),
+                    display_ty(&ty)
+                ),
+                inst.span,
+            ));
+        }
+        crate::borrow::check_function(&self.out, idx)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn check_block(&mut self, block: &Block, expected: Option<&Ty>, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        ctx.push_scope();
+        let mut last = Ty::Unit;
+        for stmt in &block.stmts {
+            last = self.check_stmt(stmt, ctx)?;
+        }
+        let ty = if let Some(tail) = &block.tail {
+            self.check_expr(tail, expected, false, ctx)?
+        } else if last == Ty::Never {
+            Ty::Never
+        } else {
+            Ty::Unit
+        };
+        ctx.pop_scope();
+        Ok(ty)
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        match &stmt.kind {
+            StmtKind::Let { name, mutable, ty, init } => {
+                let ann = match ty {
+                    Some(te) => Some(self.resolve_type(te, &ctx.type_env, false)?),
+                    None => None,
+                };
+                let init_ty = self.check_expr(init, ann.as_ref(), true, ctx)?;
+                let final_ty = if let Some(a) = &ann {
+                    if !ty_matches(&init_ty, a) {
+                        return Err(CompileError::new(
+                            format!("cannot initialize '{}' of type {} with value of type {}", name, display_ty(a), display_ty(&init_ty)),
+                            init.span,
+                        ));
+                    }
+                    a.clone()
+                } else {
+                    if init_ty == Ty::Never {
+                        return Err(CompileError::new(format!("cannot infer the type of '{name}' from a never-returning expression; add a type annotation"), init.span));
+                    }
+                    if init_ty == Ty::Unit {
+                        return Err(CompileError::new(format!("cannot bind unit value to '{name}'"), init.span));
+                    }
+                    init_ty.clone()
+                };
+                if ctx.in_kernel && !is_kernel_local_ty(&final_ty) {
+                    return Err(CompileError::new(format!("gpu kernel local variables must have scalar types (got {})", display_ty(&final_ty)), stmt.span));
+                }
+                if matches!(final_ty, Ty::Task(_)) && ctx.unsafe_depth > 0 {
+                    // allowed; no special rule
+                }
+                let bid = self.alloc_binding(name, final_ty, *mutable, false, stmt.span);
+                ctx.scopes.last_mut().unwrap().insert(name.clone(), bid);
+                self.out.let_binding.insert(stmt.id, bid);
+                Ok(Ty::Unit)
+            }
+            StmtKind::Expr(e) => self.check_expr(e, None, false, ctx),
+        }
+    }
+
+    // ----------------------------------------------------------- expressions
+
+    fn check_expr(&mut self, e: &Expr, expected: Option<&Ty>, allow_borrow: bool, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        let span = e.span;
+        if ctx.in_kernel {
+            match &e.kind {
+                ExprKind::Str(_) | ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _)
+                | ExprKind::Field { .. } | ExprKind::Loop { .. } | ExprKind::Unsafe(_) | ExprKind::Spawn(_)
+                | ExprKind::Block(_) => {
+                    return Err(CompileError::new("this expression is not supported inside a gpu function yet", span));
+                }
+                ExprKind::Unary { op: UnOp::Borrow | UnOp::BorrowMut, .. } => {
+                    return Err(CompileError::new("references and borrowing are not supported inside gpu functions", span));
+                }
+                _ => {}
+            }
+        }
+        let ty: Ty = match &e.kind {
+            ExprKind::Int(v, suffix) => {
+                let t = if let Some(s) = suffix {
+                    parse_int_type(s).ok_or_else(|| CompileError::new(format!("unknown integer suffix '{s}'"), span))?
+                } else if let Some(ex) = expected {
+                    if ex.is_int() { ex.clone() } else { return Err(CompileError::new(format!("integer literal does not match expected type {}", display_ty(ex)), span)); }
+                } else {
+                    Ty::I64
+                };
+                check_int_range(*v, &t, span)?;
+                t
+            }
+            ExprKind::Float(v, suffix) => {
+                let t = if let Some(s) = suffix {
+                    match s.as_str() {
+                        "f32" => Ty::F32,
+                        "f64" => Ty::F64,
+                        _ => return Err(CompileError::new(format!("unknown float suffix '{s}'"), span)),
+                    }
+                } else if let Some(ex) = expected {
+                    if ex.is_float() { ex.clone() } else { return Err(CompileError::new(format!("float literal does not match expected type {}", display_ty(ex)), span)); }
+                } else {
+                    Ty::F64
+                };
+                if t == Ty::F32 && v.is_finite() && v.abs() > f32::MAX as f64 {
+                    return Err(CompileError::new("float literal is out of range for f32", span));
+                }
+                t
+            }
+            ExprKind::Bool(_) => Ty::Bool,
+            ExprKind::Str(_) => Ty::Str,
+            ExprKind::Var(name) => {
+                if name == "gpu" {
+                    return Err(CompileError::new("'gpu' is a namespace; use gpu.alloc, gpu.launch, or gpu.sync", span));
+                }
+                if let Some(bid) = ctx.lookup(name) {
+                    self.out.var_res.insert(e.id, VarRes::Local(bid));
+                    self.out.bindings[bid as usize].ty.clone()
+                } else if let Some(cty) = self.out.const_types.get(name) {
+                    self.out.var_res.insert(e.id, VarRes::Const(name.clone()));
+                    cty.clone()
+                } else {
+                    return Err(CompileError::new(format!("unknown variable '{name}'"), span));
+                }
+            }
+            ExprKind::Unary { op, expr: inner } => match op {
+                UnOp::Neg => {
+                    let t = self.check_expr(inner, expected, false, ctx)?;
+                    if !(t.is_signed_int() || t.is_float()) {
+                        return Err(CompileError::new(format!("cannot negate value of type {}", display_ty(&t)), span));
+                    }
+                    t
+                }
+                UnOp::Not => {
+                    let t = self.check_expr(inner, expected, false, ctx)?;
+                    if !(t == Ty::Bool || t.is_int()) {
+                        return Err(CompileError::new(format!("'!' requires a bool or integer, found {}", display_ty(&t)), span));
+                    }
+                    t
+                }
+                UnOp::Borrow | UnOp::BorrowMut => {
+                    if !allow_borrow {
+                        return Err(CompileError::new("a borrow can only be used directly in a let initializer, a call argument, or a cast to a raw pointer", span));
+                    }
+                    if !matches!(inner.kind, ExprKind::Var(_) | ExprKind::Field { .. } | ExprKind::Index { .. }) {
+                        return Err(CompileError::new("borrowing is only allowed on a variable, field, or indexed place", inner.span));
+                    }
+                    let inner_ty = self.check_expr(inner, None, false, ctx)?;
+                    if matches!(self.out.var_res.get(&inner.id), Some(VarRes::Const(_))) {
+                        return Err(CompileError::new("cannot borrow a constant", inner.span));
+                    }
+                    if matches!(inner_ty, Ty::Ref(_, _) | Ty::Ptr(_, _) | Ty::Slice(_, _)) {
+                        return Err(CompileError::new("cannot borrow a reference, pointer, or slice; pass it directly or create a raw pointer with 'as'", inner.span));
+                    }
+                    let mutable = *op == UnOp::BorrowMut;
+                    let rt = Ty::Ref(Box::new(inner_ty), mutable);
+                    if let Some(ex) = expected {
+                        if !ty_matches(&rt, ex) {
+                            return Err(CompileError::new(format!("borrow has type {} but expected {}", display_ty(&rt), display_ty(ex)), span));
+                        }
+                    }
+                    rt
+                }
+            },
+            ExprKind::Binary { op, lhs, rhs } => self.check_binary(*op, lhs, rhs, span, ctx)?,
+            ExprKind::Assign { op, lhs, rhs } => {
+                if !matches!(lhs.kind, ExprKind::Var(_) | ExprKind::Field { .. } | ExprKind::Index { .. }) {
+                    return Err(CompileError::new("invalid assignment target; expected a variable, field, or indexed place", lhs.span));
+                }
+                let lty = self.check_expr(lhs, None, false, ctx)?;
+                if ctx.in_kernel {
+                    if !self.kernel_place_is_mutable(lhs, ctx)? {
+                        return Err(CompileError::new("cannot assign to an immutable gpu local or shared slice element", lhs.span));
+                    }
+                    if !matches!(lhs.kind, ExprKind::Var(_) | ExprKind::Index { .. }) {
+                        return Err(CompileError::new("unsupported assignment target in gpu function", lhs.span));
+                    }
+                }
+                if matches!(lty, Ty::Ref(_, _) | Ty::Slice(_, _)) {
+                    return Err(CompileError::new("cannot assign to a reference or slice binding", lhs.span));
+                }
+                self.check_compound_assign(*op, &lty, rhs, span, ctx)?;
+                let rty = self.check_expr(rhs, Some(&lty), false, ctx)?;
+                if !ty_matches(&rty, &lty) {
+                    return Err(CompileError::new(format!("cannot assign value of type {} to place of type {}", display_ty(&rty), display_ty(&lty)), rhs.span));
+                }
+                Ty::Unit
+            }
+            ExprKind::Cast { expr: inner, ty: target_te } => {
+                let target = self.resolve_type(target_te, &ctx.type_env, false)?;
+                let allow = matches!(target, Ty::Ptr(_, _));
+                let src = self.check_expr(inner, None, allow, ctx)?;
+                self.check_cast(&src, &target, span)?;
+                target
+            }
+            ExprKind::Call { name, type_args, args } => self.check_call(e, name, type_args, args, expected, ctx)?,
+            ExprKind::MethodCall { receiver, name, type_args, args } => {
+                self.check_method_call(e, receiver, name, type_args, args, ctx)?
+            }
+            ExprKind::GpuCall { name, type_args, args } => self.check_gpu_call(e, name, type_args, args, expected, ctx)?,
+            ExprKind::Field { base, name } => {
+                let base_ty = self.check_expr(base, None, false, ctx)?;
+                let mut peeled = base_ty.clone();
+                while let Ty::Ref(inner, _) = peeled {
+                    peeled = *inner;
+                }
+                let Ty::Struct(sid) = peeled else {
+                    return Err(CompileError::new(format!("field access on type {}; only structs have fields", display_ty(&base_ty)), span));
+                };
+                let inst = &self.out.structs[sid as usize];
+                let Some((fidx, (_, fty))) = inst.fields.iter().enumerate().find(|(_, (n, _))| n == name) else {
+                    return Err(CompileError::new(format!("struct '{}' has no field '{name}'", inst.name), span));
+                };
+                let fty = fty.clone();
+                self.out.field_index.insert(e.id, fidx);
+                fty
+            }
+            ExprKind::Index { base, index } => {
+                let base_ty = self.check_expr(base, None, false, ctx)?;
+                let mut peeled = base_ty.clone();
+                while let Ty::Ref(inner, _) = peeled {
+                    peeled = *inner;
+                }
+                let elem = match &peeled {
+                    Ty::Vec(elem) => (**elem).clone(),
+                    Ty::Array(elem, _) => (**elem).clone(),
+                    Ty::Slice(elem, _) => {
+                        if !ctx.in_kernel {
+                            return Err(CompileError::new("slices can only be indexed inside gpu functions", span));
+                        }
+                        (**elem).clone()
+                    }
+                    _ => return Err(CompileError::new(format!("cannot index value of type {}", display_ty(&base_ty)), span)),
+                };
+                let ity = self.check_expr(index, None, false, ctx)?;
+                if !ity.is_int() {
+                    return Err(CompileError::new(format!("index must be an integer, found {}", display_ty(&ity)), span));
+                }
+                elem
+            }
+            ExprKind::StructLit { name, type_args, fields } => {
+                let Some(&tidx) = self.struct_by_name.get(name) else {
+                    return Err(CompileError::new(format!("unknown struct '{name}'"), span));
+                };
+                let tmpl = self.struct_templates[tidx].clone();
+                let sid: u32 = if !type_args.is_empty() {
+                    let targs = self.resolve_type_args(type_args, ctx)?;
+                    let id = self.instantiate_struct(tidx, targs, span)?;
+                    if let Some(Ty::Struct(expected_id)) = expected {
+                        if *expected_id != id {
+                            return Err(CompileError::new("struct literal type does not match expected struct type", span));
+                        }
+                    }
+                    id
+                } else if let Some(Ty::Struct(expected_id)) = expected {
+                    let ei = &self.out.structs[*expected_id as usize];
+                    if ei.template != tidx {
+                        return Err(CompileError::new(format!("expected struct '{}' but found literal for '{}'", ei.name, tmpl.name), span));
+                    }
+                    *expected_id
+                } else if tmpl.type_params.is_empty() {
+                    self.instantiate_struct(tidx, vec![], span)?
+                } else {
+                    return Err(CompileError::new(format!("struct '{}' needs type arguments; add a turbofish like {}::<...> or a type annotation", name, name), span));
+                };
+                let inst = self.out.structs[sid as usize].clone();
+                let mut seen = HashSet::new();
+                for (fname, fexpr) in fields {
+                    if !seen.insert(fname.clone()) {
+                        return Err(CompileError::new(format!("field '{fname}' is initialized more than once"), fexpr.span));
+                    }
+                    let Some((_, fty)) = inst.fields.iter().find(|(n, _)| n == fname) else {
+                        return Err(CompileError::new(format!("struct '{}' has no field '{fname}'", inst.name), fexpr.span));
+                    };
+                    let aty = self.check_expr(fexpr, Some(fty), false, ctx)?;
+                    if !ty_matches(&aty, fty) {
+                        return Err(CompileError::new(format!("field '{fname}' expects {} but got {}", display_ty(fty), display_ty(&aty)), fexpr.span));
+                    }
+                }
+                if seen.len() != inst.fields.len() {
+                    for (fname, _) in &inst.fields {
+                        if !seen.contains(fname) {
+                            return Err(CompileError::new(format!("missing field '{fname}' in literal for '{}'", inst.name), span));
+                        }
+                    }
+                }
+                self.out.struct_lit_ty.insert(e.id, sid);
+                Ty::Struct(sid)
+            }
+            ExprKind::ArrayLit(elems) => {
+                let expected_elem = match expected {
+                    Some(Ty::Array(e, _)) => Some((**e).clone()),
+                    Some(other) => return Err(CompileError::new(format!("array literal does not match expected type {}", display_ty(other)), span)),
+                    None => None,
+                };
+                let (elem_ty, n) = if elems.is_empty() {
+                    match expected_elem {
+                        Some(e) => (e, 0),
+                        None => return Err(CompileError::new("cannot infer the element type of an empty array; add a type annotation", span)),
+                    }
+                } else {
+                    let mut ty_opt = expected_elem.clone();
+                    for (i, el) in elems.iter().enumerate() {
+                        let t = self.check_expr(el, ty_opt.as_ref(), false, ctx)?;
+                        if let Some(et) = &ty_opt {
+                            if !ty_matches(&t, et) {
+                                return Err(CompileError::new(format!("array element {} has type {}, expected {}", i, display_ty(&t), display_ty(et)), el.span));
+                            }
+                        } else {
+                            ty_opt = Some(t);
+                        }
+                    }
+                    (ty_opt.unwrap(), elems.len())
+                };
+                if type_contains_ref(&elem_ty) {
+                    return Err(CompileError::new("arrays cannot store references in this version of FLUX", span));
+                }
+                if matches!(elem_ty, Ty::Unit | Ty::Never) {
+                    return Err(CompileError::new("array element type must be sized and non-unit", span));
+                }
+                let at = Ty::Array(Box::new(elem_ty), n);
+                if let Some(ex) = expected {
+                    if !ty_matches(&at, ex) {
+                        return Err(CompileError::new(format!("array literal has type {} but expected {}", display_ty(&at), display_ty(ex)), span));
+                    }
+                }
+                at
+            }
+            ExprKind::ArrayRepeat(value, count) => {
+                let expected_elem = match expected {
+                    Some(Ty::Array(e, _)) => Some((**e).clone()),
+                    Some(other) => return Err(CompileError::new(format!("array literal does not match expected type {}", display_ty(other)), span)),
+                    None => None,
+                };
+                let vty = self.check_expr(value, expected_elem.as_ref(), false, ctx)?;
+                if type_contains_ref(&vty) {
+                    return Err(CompileError::new("arrays cannot store references in this version of FLUX", span));
+                }
+                if matches!(vty, Ty::Unit | Ty::Never) {
+                    return Err(CompileError::new("array element type must be sized and non-unit", span));
+                }
+                if !is_copy_ty(&vty, &self.out.structs) {
+                    return Err(CompileError::new(
+                        format!(
+                            "array repeat [value; N] requires a Copy element type in this version of FLUX (got {}); use an array literal for owned elements",
+                            display_ty(&vty)
+                        ),
+                        value.span,
+                    ));
+                }
+                let cv = eval_const_expr(count, &self.out.const_vals, &self.comptime_fns)?;
+                let n = match cv {
+                    ConstVal::Int(i) if i >= 0 && i <= 1_000_000_000 => i as usize,
+                    _ => return Err(CompileError::new("array repeat count must be a non-negative compile-time integer", count.span)),
+                };
+                let at = Ty::Array(Box::new(vty), n);
+                if let Some(ex) = expected {
+                    if !ty_matches(&at, ex) {
+                        return Err(CompileError::new(format!("array literal has type {} but expected {}", display_ty(&at), display_ty(ex)), span));
+                    }
+                }
+                at
+            }
+            ExprKind::Block(b) => {
+                let t = self.check_block(b, expected, ctx)?;
+                if type_contains_ref(&t) {
+                    return Err(CompileError::new("references cannot be produced by a block expression", span));
+                }
+                t
+            }
+            ExprKind::If { cond, then_block, else_branch } => {
+                let cty = self.check_expr(cond, Some(&Ty::Bool), false, ctx)?;
+                if cty != Ty::Bool {
+                    return Err(CompileError::new(format!("if condition must be bool, found {}", display_ty(&cty)), cond.span));
+                }
+                let tty = self.check_block(then_block, expected, ctx)?;
+                let result = if let Some(eb) = else_branch {
+                    let ety = self.check_expr(eb, expected, false, ctx)?;
+                    if tty == Ty::Never {
+                        ety
+                    } else if ety == Ty::Never {
+                        tty
+                    } else if ty_matches(&tty, &ety) {
+                        tty
+                    } else {
+                        return Err(CompileError::new(format!("if branches have different types: {} and {}", display_ty(&tty), display_ty(&ety)), span));
+                    }
+                } else {
+                    if !matches!(tty, Ty::Unit | Ty::Never) {
+                        return Err(CompileError::new(format!("if without else must have unit type, found {}", display_ty(&tty)), then_block.span));
+                    }
+                    Ty::Unit
+                };
+                if type_contains_ref(&result) {
+                    return Err(CompileError::new("references cannot be produced by an if expression", span));
+                }
+                result
+            }
+            ExprKind::While { cond, body } => {
+                let cty = self.check_expr(cond, Some(&Ty::Bool), false, ctx)?;
+                if cty != Ty::Bool {
+                    return Err(CompileError::new(format!("while condition must be bool, found {}", display_ty(&cty)), cond.span));
+                }
+                ctx.loop_depth += 1;
+                let bty = self.check_block(body, None, ctx)?;
+                ctx.loop_depth -= 1;
+                if !matches!(bty, Ty::Unit | Ty::Never) {
+                    return Err(CompileError::new(format!("while body must have unit type, found {}", display_ty(&bty)), body.span));
+                }
+                Ty::Unit
+            }
+            ExprKind::For { var, start, end, body } => {
+                let ety = self.check_expr(end, None, false, ctx)?;
+                if !ety.is_int() {
+                    return Err(CompileError::new("for range bounds must be integers", end.span));
+                }
+                let sty = if matches!(&start.kind, ExprKind::Int(_, _)) {
+                    self.check_expr(start, Some(&ety), false, ctx)?
+                } else {
+                    self.check_expr(start, None, false, ctx)?
+                };
+                if !sty.is_int() {
+                    return Err(CompileError::new("for range bounds must be integers", start.span));
+                }
+                if sty != ety {
+                    return Err(CompileError::new(format!("for range bounds have different types: {} and {}", display_ty(&sty), display_ty(&ety)), start.span));
+                }
+                let bid = self.alloc_binding(var, sty, false, false, span);
+                self.out.for_binding.insert(e.id, bid);
+                ctx.push_scope();
+                ctx.scopes.last_mut().unwrap().insert(var.clone(), bid);
+                ctx.loop_depth += 1;
+                let bty = self.check_block(body, None, ctx)?;
+                ctx.loop_depth -= 1;
+                ctx.pop_scope();
+                if !matches!(bty, Ty::Unit | Ty::Never) {
+                    return Err(CompileError::new(format!("for body must have unit type, found {}", display_ty(&bty)), body.span));
+                }
+                Ty::Unit
+            }
+            ExprKind::Loop { body } => {
+                ctx.loop_depth += 1;
+                let bty = self.check_block(body, None, ctx)?;
+                ctx.loop_depth -= 1;
+                if !matches!(bty, Ty::Unit | Ty::Never) {
+                    return Err(CompileError::new(format!("loop body must have unit type, found {}", display_ty(&bty)), body.span));
+                }
+                Ty::Unit
+            }
+            ExprKind::Unsafe(b) => {
+                ctx.unsafe_depth += 1;
+                let t = self.check_block(b, expected, ctx)?;
+                ctx.unsafe_depth -= 1;
+                if type_contains_ref(&t) {
+                    return Err(CompileError::new("references cannot escape an unsafe block", span));
+                }
+                t
+            }
+            ExprKind::Return(value) => {
+                if ctx.in_kernel {
+                    if let Some(v) = value {
+                        return Err(CompileError::new("gpu functions cannot return a value", v.span));
+                    }
+                    Ty::Never
+                } else if ctx.ret == Ty::Unit {
+                    if let Some(v) = value {
+                        return Err(CompileError::new("return value in a function that returns unit", v.span));
+                    }
+                    Ty::Never
+                } else {
+                    let Some(v) = value else {
+                        return Err(CompileError::new(format!("missing return value of type {}", display_ty(&ctx.ret)), span));
+                    };
+                    let vt = self.check_expr(v, Some(&ctx.ret.clone()), false, ctx)?;
+                    if !ty_matches(&vt, &ctx.ret) {
+                        return Err(CompileError::new(format!("return value has type {} but function returns {}", display_ty(&vt), display_ty(&ctx.ret)), v.span));
+                    }
+                    Ty::Never
+                }
+            }
+            ExprKind::Break => {
+                if ctx.loop_depth == 0 {
+                    return Err(CompileError::new("'break' is only allowed inside a loop", span));
+                }
+                Ty::Never
+            }
+            ExprKind::Continue => {
+                if ctx.loop_depth == 0 {
+                    return Err(CompileError::new("'continue' is only allowed inside a loop", span));
+                }
+                Ty::Never
+            }
+            ExprKind::Spawn(inner) => self.check_spawn(e, inner, ctx)?,
+        };
+        if ctx.in_kernel && matches!(e.kind, ExprKind::If { .. }) && !matches!(ty, Ty::Unit | Ty::Never) {
+            return Err(CompileError::new("if expressions inside gpu functions must produce unit; use if as a statement", span));
+        }
+        if let Some(ex) = expected {
+            if !ty_matches(&ty, ex) {
+                return Err(CompileError::new(format!("expected {} but found expression of type {}", display_ty(ex), display_ty(&ty)), span));
+            }
+        }
+        self.out.expr_ty.insert(e.id, ty.clone());
+        Ok(ty)
+    }
+
+    // -------------------------------------------------------- expression parts
+
+    fn check_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        use BinOp::*;
+        match op {
+            And | Or => {
+                let lt = self.check_expr(lhs, Some(&Ty::Bool), false, ctx)?;
+                let rt = self.check_expr(rhs, Some(&Ty::Bool), false, ctx)?;
+                if lt != Ty::Bool || rt != Ty::Bool {
+                    return Err(CompileError::new("logical operators require bool operands", span));
+                }
+                Ok(Ty::Bool)
+            }
+            Add | Sub | Mul | Div | Rem => {
+                let lt = self.check_expr(lhs, None, false, ctx)?;
+                if !lt.is_numeric() {
+                    return Err(CompileError::new(format!("arithmetic requires numeric operands, found {}", display_ty(&lt)), lhs.span));
+                }
+                let rt = self.check_expr(rhs, Some(&lt), false, ctx)?;
+                if rt != lt {
+                    return Err(CompileError::new(format!("arithmetic operands must have the same type, found {} and {}", display_ty(&lt), display_ty(&rt)), span));
+                }
+                Ok(lt)
+            }
+            BitAnd | BitOr | BitXor => {
+                let lt = self.check_expr(lhs, None, false, ctx)?;
+                if !lt.is_int() {
+                    return Err(CompileError::new(format!("bitwise operators require integer operands, found {}", display_ty(&lt)), lhs.span));
+                }
+                let rt = self.check_expr(rhs, Some(&lt), false, ctx)?;
+                if rt != lt {
+                    return Err(CompileError::new(format!("bitwise operands must have the same type, found {} and {}", display_ty(&lt), display_ty(&rt)), span));
+                }
+                Ok(lt)
+            }
+            Shl | Shr => {
+                let lt = self.check_expr(lhs, None, false, ctx)?;
+                if !lt.is_int() {
+                    return Err(CompileError::new("shift operators require integer operands", lhs.span));
+                }
+                let rt = self.check_expr(rhs, Some(&lt), false, ctx)?;
+                if rt != lt {
+                    return Err(CompileError::new("shift operands must have the same integer type", span));
+                }
+                Ok(lt)
+            }
+            Eq | Ne | Lt | Le | Gt | Ge => {
+                let lt = self.check_expr(lhs, None, false, ctx)?;
+                let rt = self.check_expr(rhs, Some(&lt), false, ctx)?;
+                if rt != lt {
+                    return Err(CompileError::new(format!("comparison operands have different types: {} and {}", display_ty(&lt), display_ty(&rt)), span));
+                }
+                let ok = if matches!(op, Eq | Ne) {
+                    lt.is_numeric() || lt == Ty::Bool || matches!(lt, Ty::Ptr(_, _))
+                } else {
+                    lt.is_numeric()
+                };
+                if !ok {
+                    return Err(CompileError::new(format!("type {} does not support this comparison", display_ty(&lt)), span));
+                }
+                Ok(Ty::Bool)
+            }
+        }
+    }
+
+    fn check_compound_assign(&mut self, op: AssignOp, lty: &Ty, rhs: &Expr, span: Span, ctx: &mut FnCtx) -> Result<(), CompileError> {
+        if op == AssignOp::Assign {
+            return Ok(());
+        }
+        let ok = match op {
+            AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign | AssignOp::DivAssign | AssignOp::RemAssign => lty.is_numeric(),
+            AssignOp::BitAndAssign | AssignOp::BitOrAssign | AssignOp::BitXorAssign | AssignOp::ShlAssign | AssignOp::ShrAssign => lty.is_int(),
+            AssignOp::Assign => true,
+        };
+        if !ok {
+            return Err(CompileError::new(format!("compound assignment is not valid for type {}", display_ty(lty)), span));
+        }
+        let rty = self.check_expr(rhs, Some(lty), false, ctx)?;
+        if rty != *lty {
+            return Err(CompileError::new(format!("compound assignment operand has type {}, expected {}", display_ty(&rty), display_ty(lty)), rhs.span));
+        }
+        Ok(())
+    }
+
+    fn check_cast(&self, src: &Ty, target: &Ty, span: Span) -> Result<(), CompileError> {
+        let ok = if src == target && (src.is_numeric() || src == &Ty::Bool || matches!(src, Ty::Ptr(_, _) | Ty::Ref(_, _))) {
+            true
+        } else if src.is_numeric() && target.is_numeric() {
+            true
+        } else if src == &Ty::Bool && (target.is_int() || target == &Ty::Bool) {
+            true
+        } else if src.is_int() && target == &Ty::Bool {
+            true
+        } else if let (Ty::Ref(inner, m), Ty::Ptr(target_inner, tm)) = (src, target) {
+            inner == target_inner && (!*tm || *m)
+        } else if let (Ty::Ptr(inner, sm), Ty::Ptr(target_inner, tm)) = (src, target) {
+            inner == target_inner && (!*tm || *sm)
+        } else {
+            false
+        };
+        if !ok {
+            return Err(CompileError::new(format!("cannot cast {} to {}", display_ty(src), display_ty(target)), span));
+        }
+        Ok(())
+    }
+
+    fn kernel_place_is_mutable(&self, target: &Expr, ctx: &FnCtx) -> Result<bool, CompileError> {
+        match &target.kind {
+            ExprKind::Var(name) => {
+                let bid = ctx.lookup(name).ok_or_else(|| CompileError::new(format!("unknown variable '{name}'"), target.span))?;
+                Ok(self.out.bindings[bid as usize].mutable)
+            }
+            ExprKind::Index { base, .. } => {
+                let bt = self.out.expr_ty.get(&base.id).cloned().unwrap_or(Ty::Unit);
+                Ok(matches!(bt, Ty::Slice(_, true)))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn check_call(&mut self, e: &Expr, name: &str, type_args: &[TypeExpr], args: &[Expr], expected: Option<&Ty>, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        let span = e.span;
+        if ctx.in_kernel {
+            return Err(CompileError::new("calls are not supported inside gpu functions yet (only gpu.thread_id and method .len)", span));
+        }
+        // Builtins first.
+        match name {
+            "vec_new" => {
+                let elem = self.generic_elem(type_args, expected, ctx, "vec_new", span)?;
+                if !args.is_empty() {
+                    return Err(CompileError::new("vec_new expects no arguments", span));
+                }
+                let ret = Ty::Vec(Box::new(elem));
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::VecNew), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "vec_with_capacity" => {
+                let elem = self.generic_elem(type_args, expected, ctx, "vec_with_capacity", span)?;
+                if args.len() != 1 {
+                    return Err(CompileError::new("vec_with_capacity expects one argument", span));
+                }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                let ret = Ty::Vec(Box::new(elem));
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::VecWithCapacity), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "string_new" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("string_new expects no arguments or type arguments", span));
+                }
+                let ret = Ty::String;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::StringNew), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "string_from" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("string_from expects one argument of type str", span));
+                }
+                self.expect_arg(args, 0, &Ty::Str, ctx)?;
+                let ret = Ty::String;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::StringFrom), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "print" | "println" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new(format!("{name} expects exactly one argument (use print repeatedly for more)"), span));
+                }
+                let at = self.check_expr(&args[0], None, false, ctx)?;
+                let printable = at.is_numeric() || at == Ty::Bool || at == Ty::Str || at == Ty::String;
+                if !printable {
+                    return Err(CompileError::new(format!("{name} does not support values of type {} (supported: integers, floats, bool, str, String)", display_ty(&at)), args[0].span));
+                }
+                let kind = if name == "print" { Builtin::Print } else { Builtin::Println };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(kind), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
+            "ptr_read" => {
+                if args.len() != 1 {
+                    return Err(CompileError::new("ptr_read expects one raw pointer argument", span));
+                }
+                if ctx.unsafe_depth == 0 {
+                    return Err(CompileError::new("ptr_read is unsafe; call it inside an unsafe { ... } block", span));
+                }
+                let at = self.check_expr(&args[0], None, false, ctx)?;
+                let Ty::Ptr(inner, _) = at else {
+                    return Err(CompileError::new(format!("ptr_read expects a raw pointer, found {}", display_ty(&at)), args[0].span));
+                };
+                let t = if type_args.len() == 1 {
+                    let t = self.resolve_type(&type_args[0], &ctx.type_env, false)?;
+                    if *inner != t {
+                        return Err(CompileError::new(format!("raw pointer points to {} but ptr_read type argument is {}", display_ty(&inner), display_ty(&t)), span));
+                    }
+                    t
+                } else if type_args.is_empty() {
+                    (*inner).clone()
+                } else {
+                    return Err(CompileError::new("ptr_read takes at most one type argument", span));
+                };
+                if !is_ptr_scalar(&t) {
+                    return Err(CompileError::new("ptr_read supports only primitive numeric and bool pointees", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::PtrRead), ret: t.clone() });
+                return Ok(t);
+            }
+            "ptr_write" => {
+                if args.len() != 2 {
+                    return Err(CompileError::new("ptr_write expects a raw mutable pointer and a value", span));
+                }
+                if ctx.unsafe_depth == 0 {
+                    return Err(CompileError::new("ptr_write is unsafe; call it inside an unsafe { ... } block", span));
+                }
+                let at = self.check_expr(&args[0], None, false, ctx)?;
+                let Ty::Ptr(inner, mutable) = at else {
+                    return Err(CompileError::new(format!("ptr_write expects a raw pointer, found {}", display_ty(&at)), args[0].span));
+                };
+                if !mutable {
+                    return Err(CompileError::new("ptr_write requires a *mut T pointer, not *T", args[0].span));
+                }
+                let t = if type_args.len() == 1 {
+                    let t = self.resolve_type(&type_args[0], &ctx.type_env, false)?;
+                    if *inner != t {
+                        return Err(CompileError::new("ptr_write type argument does not match the pointer pointee type", span));
+                    }
+                    t
+                } else if type_args.is_empty() {
+                    (*inner).clone()
+                } else {
+                    return Err(CompileError::new("ptr_write takes at most one type argument", span));
+                };
+                if !is_ptr_scalar(&t) {
+                    return Err(CompileError::new("ptr_write supports only primitive numeric and bool pointees", span));
+                }
+                let vt = self.check_expr(&args[1], Some(&t), false, ctx)?;
+                if !ty_matches(&vt, &t) {
+                    return Err(CompileError::new(format!("ptr_write value has type {}, expected {}", display_ty(&vt), display_ty(&t)), args[1].span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::PtrWrite), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
+            "exit" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("exit expects one i32 status argument", span));
+                }
+                self.expect_arg(args, 0, &Ty::I32, ctx)?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Exit), ret: Ty::Never });
+                return Ok(Ty::Never);
+            }
+            "join" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("join expects one Task<T> argument", span));
+                }
+                let at = self.check_expr(&args[0], None, false, ctx)?;
+                let Ty::Task(inner) = at else {
+                    return Err(CompileError::new(format!("join expects a Task<T>, found {}", display_ty(&at)), args[0].span));
+                };
+                let ret = (*inner).clone();
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Join), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "time_ns" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("time_ns expects no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::TimeNs), ret: Ty::I64 });
+                return Ok(Ty::I64);
+            }
+            "threads" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("threads expects no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Threads), ret: Ty::Usize });
+                return Ok(Ty::Usize);
+            }
+            _ => {}
+        }
+
+        if self.out.kernel_by_name.contains_key(name) {
+            return Err(CompileError::new(format!("'{name}' is a gpu function; launch it with gpu.launch({name}, ...)"), span));
+        }
+        let Some(&tidx) = self.fn_template_by_name.get(name) else {
+            return Err(CompileError::new(format!("unknown function '{name}'"), span));
+        };
+        let decl = self.fn_templates[tidx].decl.clone();
+        if decl.type_params.is_empty() {
+            if !type_args.is_empty() {
+                return Err(CompileError::new(format!("function '{name}' is not generic"), span));
+            }
+            let env = HashMap::new();
+            let inst_idx = self.instantiate(tidx, &env)?;
+            let inst = self.out.functions[inst_idx].clone();
+            if args.len() != inst.params.len() {
+                return Err(CompileError::new(format!("function '{name}' expects {} arguments, got {}", inst.params.len(), args.len()), span));
+            }
+            for (i, a) in args.iter().enumerate() {
+                let pt = &inst.params[i].1;
+                let at = self.check_expr(a, Some(pt), true, ctx)?;
+                if !ty_matches(&at, pt) {
+                    return Err(CompileError::new(format!("argument {} to '{name}' has type {}, expected {}", i + 1, display_ty(&at), display_ty(pt)), a.span));
+                }
+            }
+            let kind = if inst.is_extern { CallKind::Extern(inst.name.clone()) } else { CallKind::Fn(inst.name.clone()) };
+            if inst.is_extern && ctx.unsafe_depth == 0 {
+                return Err(CompileError::new(format!("calling extern \"C\" function '{name}' is unsafe; wrap the call in unsafe {{ ... }}"), span));
+            }
+            let ret = inst.ret.clone();
+            self.out.call_info.insert(e.id, CallInfo { kind, ret: ret.clone() });
+            return Ok(ret);
+        }
+        // Generic function.
+        let mut fenv: HashMap<String, Ty> = HashMap::new();
+        let mut arg_tys: Vec<Ty> = Vec::new();
+        if !type_args.is_empty() {
+            if type_args.len() != decl.type_params.len() {
+                return Err(CompileError::new(format!("function '{name}' expects {} type arguments, got {}", decl.type_params.len(), type_args.len()), span));
+            }
+            let resolved = self.resolve_type_args(type_args, ctx)?;
+            for (p, t) in decl.type_params.iter().zip(resolved.iter()) {
+                fenv.insert(p.clone(), t.clone());
+            }
+        } else {
+            if args.len() != decl.params.len() {
+                return Err(CompileError::new(format!("function '{name}' expects {} arguments, got {}", decl.params.len(), args.len()), span));
+            }
+            for a in args {
+                arg_tys.push(self.check_expr(a, None, true, ctx)?);
+            }
+            let tp_index: HashMap<String, usize> = decl.type_params.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+            let mut binds: Vec<Option<Ty>> = vec![None; decl.type_params.len()];
+            for (i, p) in decl.params.iter().enumerate() {
+                let at = arg_tys[i].clone();
+                let te = p.ty.clone();
+                self.infer_pattern(&te, &at, &tp_index, &mut binds, span)?;
+            }
+            for (i, tp) in decl.type_params.iter().enumerate() {
+                match &binds[i] {
+                    Some(t) => {
+                        fenv.insert(tp.clone(), t.clone());
+                    }
+                    None => return Err(CompileError::new(format!("cannot infer type parameter '{tp}' for '{name}'; use a turbofish like {name}::<...>(...)"), span)),
+                }
+            }
+        }
+        let inst_idx = self.instantiate(tidx, &fenv)?;
+        let inst = self.out.functions[inst_idx].clone();
+        if args.len() != inst.params.len() {
+            return Err(CompileError::new(format!("function '{name}' expects {} arguments, got {}", inst.params.len(), args.len()), span));
+        }
+        for (i, a) in args.iter().enumerate() {
+            let pt = &inst.params[i].1;
+            let at = if type_args.is_empty() {
+                arg_tys[i].clone()
+            } else {
+                self.check_expr(a, Some(pt), true, ctx)?
+            };
+            if !ty_matches(&at, pt) {
+                return Err(CompileError::new(format!("argument {} to '{name}' has type {}, expected {}", i + 1, display_ty(&at), display_ty(pt)), a.span));
+            }
+        }
+        let kind = if inst.is_extern { CallKind::Extern(inst.name.clone()) } else { CallKind::Fn(inst.name.clone()) };
+        let ret = inst.ret.clone();
+        self.out.call_info.insert(e.id, CallInfo { kind, ret: ret.clone() });
+        Ok(ret)
+    }
+
+    fn expect_arg(&mut self, args: &[Expr], i: usize, ty: &Ty, ctx: &mut FnCtx) -> Result<(), CompileError> {
+        let at = self.check_expr(&args[i], Some(ty), false, ctx)?;
+        if !ty_matches(&at, ty) {
+            return Err(CompileError::new(format!("argument {} has type {}, expected {}", i + 1, display_ty(&at), display_ty(ty)), args[i].span));
+        }
+        Ok(())
+    }
+
+    fn generic_elem(&mut self, type_args: &[TypeExpr], expected: Option<&Ty>, ctx: &mut FnCtx, what: &str, span: Span) -> Result<Ty, CompileError> {
+        if type_args.len() == 1 {
+            return self.resolve_type(&type_args[0], &ctx.type_env, false);
+        }
+        if !type_args.is_empty() {
+            return Err(CompileError::new(format!("{what} expects one type argument"), span));
+        }
+        if let Some(Ty::Vec(elem)) = expected {
+            return Ok((**elem).clone());
+        }
+        Err(CompileError::new(format!("cannot infer the element type for {what}; write {what}::<T>() or add a type annotation"), span))
+    }
+
+    fn infer_pattern(&mut self, te: &TypeExpr, actual: &Ty, tp: &HashMap<String, usize>, binds: &mut Vec<Option<Ty>>, span: Span) -> Result<(), CompileError> {
+        match &te.kind {
+            TypeExprKind::Named(n, args) => {
+                if args.is_empty() {
+                    if let Some(&i) = tp.get(n) {
+                        if let Some(prev) = &binds[i] {
+                            if prev != actual {
+                                return Err(CompileError::new(format!("conflicting types for '{n}': {} and {}", display_ty(prev), display_ty(actual)), span));
+                            }
+                        } else {
+                            binds[i] = Some(actual.clone());
+                        }
+                        return Ok(());
+                    }
+                }
+                match n.as_str() {
+                    "Vec" if args.len() == 1 => {
+                        if let Ty::Vec(inner) = actual {
+                            return self.infer_pattern(&args[0], inner, tp, binds, span);
+                        }
+                    }
+                    "GpuBuf" if args.len() == 1 => {
+                        if let Ty::GpuBuf(inner) = actual {
+                            return self.infer_pattern(&args[0], inner, tp, binds, span);
+                        }
+                    }
+                    "Task" if args.len() == 1 => {
+                        if let Ty::Task(inner) = actual {
+                            return self.infer_pattern(&args[0], inner, tp, binds, span);
+                        }
+                    }
+                    _ => {
+                        if let Some(&tidx) = self.struct_by_name.get(n) {
+                            if let Ty::Struct(sid) = actual {
+                                let inst = self.out.structs[*sid as usize].clone();
+                                let tmpl = self.struct_templates[tidx].clone();
+                                if inst.template == tidx && inst.type_args.len() == args.len() && args.len() == tmpl.type_params.len() {
+                                    for (a, act) in args.iter().zip(inst.type_args.iter()) {
+                                        self.infer_pattern(a, act, tp, binds, span)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            TypeExprKind::Ref(m, inner) => {
+                if let Ty::Ref(actual_inner, am) = actual {
+                    if m == am {
+                        return self.infer_pattern(inner, actual_inner, tp, binds, span);
+                    }
+                }
+                Ok(())
+            }
+            TypeExprKind::Ptr(m, inner) => {
+                if let Ty::Ptr(actual_inner, am) = actual {
+                    if m == am {
+                        return self.infer_pattern(inner, actual_inner, tp, binds, span);
+                    }
+                }
+                Ok(())
+            }
+            TypeExprKind::Array(inner, len_expr) => {
+                if let Ty::Array(actual_elem, n) = actual {
+                    let cv = eval_const_expr(len_expr, &self.out.const_vals, &self.comptime_fns)?;
+                    if let ConstVal::Int(i) = cv {
+                        if i >= 0 && i as usize == *n {
+                            return self.infer_pattern(inner, actual_elem, tp, binds, span);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            TypeExprKind::Slice(_) => Ok(()),
+        }
+    }
+
+    fn check_method_call(&mut self, e: &Expr, receiver: &Expr, name: &str, type_args: &[TypeExpr], args: &[Expr], ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        let span = e.span;
+        if !type_args.is_empty() {
+            return Err(CompileError::new("builtin methods do not take type arguments", span));
+        }
+        let recv_ty = self.check_expr(receiver, None, false, ctx)?;
+        let mut peeled = recv_ty.clone();
+        while let Ty::Ref(inner, _) = peeled {
+            peeled = *inner;
+        }
+        if ctx.in_kernel {
+            if name == "len" && args.is_empty() && matches!(peeled, Ty::Slice(_, _)) {
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(BuiltinMethod::Len), ret: Ty::Usize });
+                return Ok(Ty::Usize);
+            }
+            return Err(CompileError::new("only slice.len() is supported as a method inside gpu functions", span));
+        }
+        match name {
+            "len" => {
+                if !args.is_empty() {
+                    return Err(CompileError::new("len() takes no arguments", span));
+                }
+                let ok = matches!(peeled, Ty::Vec(_) | Ty::String | Ty::Str | Ty::Array(_, _));
+                if !ok {
+                    return Err(CompileError::new(format!("len() is not available on type {}", display_ty(&recv_ty)), span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(BuiltinMethod::Len), ret: Ty::Usize });
+                Ok(Ty::Usize)
+            }
+            "push" => {
+                if args.len() != 1 {
+                    return Err(CompileError::new("push() takes one argument", span));
+                }
+                let Ty::Vec(elem) = peeled else {
+                    return Err(CompileError::new(format!("push() is only available on Vec<T>, found {}", display_ty(&recv_ty)), span));
+                };
+                let at = self.check_expr(&args[0], Some(&elem), false, ctx)?;
+                if !ty_matches(&at, &elem) {
+                    return Err(CompileError::new(format!("push() value has type {}, expected {}", display_ty(&at), display_ty(&elem)), args[0].span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(BuiltinMethod::Push), ret: Ty::Unit });
+                Ok(Ty::Unit)
+            }
+            "push_str" => {
+                if args.len() != 1 {
+                    return Err(CompileError::new("push_str() takes one argument", span));
+                }
+                if peeled != Ty::String {
+                    return Err(CompileError::new(format!("push_str() is only available on String, found {}", display_ty(&recv_ty)), span));
+                }
+                let at = self.check_expr(&args[0], Some(&Ty::Str), false, ctx)?;
+                if at != Ty::Str {
+                    return Err(CompileError::new(format!("push_str() expects str, found {}", display_ty(&at)), args[0].span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(BuiltinMethod::PushStr), ret: Ty::Unit });
+                Ok(Ty::Unit)
+            }
+            "to_string" => {
+                if !args.is_empty() {
+                    return Err(CompileError::new("to_string() takes no arguments", span));
+                }
+                if peeled != Ty::Str {
+                    return Err(CompileError::new(format!("to_string() is only available on str, found {}", display_ty(&recv_ty)), span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(BuiltinMethod::ToString), ret: Ty::String });
+                Ok(Ty::String)
+            }
+            _ => Err(CompileError::new(format!("unknown method '{name}' on type {}", display_ty(&recv_ty)), span)),
+        }
+    }
+
+    fn check_gpu_call(&mut self, e: &Expr, name: &str, type_args: &[TypeExpr], args: &[Expr], expected: Option<&Ty>, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        let span = e.span;
+        if ctx.in_kernel {
+            if name == "thread_id" {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("gpu.thread_id() takes no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::ThreadId), ret: Ty::Usize });
+                return Ok(Ty::Usize);
+            }
+            return Err(CompileError::new("only gpu.thread_id() is available inside gpu functions", span));
+        }
+        match name {
+            "alloc" => {
+                let elem = if type_args.len() == 1 {
+                    self.resolve_type(&type_args[0], &ctx.type_env, false)?
+                } else if type_args.is_empty() {
+                    match expected {
+                        Some(Ty::GpuBuf(inner)) => (**inner).clone(),
+                        _ => return Err(CompileError::new("gpu.alloc needs a type: use gpu.alloc::<f32>(len, fill) or a type annotation", span)),
+                    }
+                } else {
+                    return Err(CompileError::new("gpu.alloc takes one type argument", span));
+                };
+                if !is_gpu_elem(&elem) {
+                    return Err(CompileError::new("gpu.alloc supports f32 and i32 element types in this milestone (Metal has no f64)", span));
+                }
+                if args.len() != 2 {
+                    return Err(CompileError::new("gpu.alloc(len, fill) expects two arguments", span));
+                }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                self.expect_arg(args, 1, &elem, ctx)?;
+                let ret = Ty::GpuBuf(Box::new(elem));
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Alloc), ret: ret.clone() });
+                Ok(ret)
+            }
+            "read" => {
+                if !type_args.is_empty() || args.len() != 2 {
+                    return Err(CompileError::new("gpu.read(buffer, index) expects two arguments and no type arguments", span));
+                }
+                let bt = self.check_expr(&args[0], None, false, ctx)?;
+                let Ty::GpuBuf(elem) = bt else {
+                    return Err(CompileError::new(format!("gpu.read expects a GpuBuf<T> as its first argument, found {}", display_ty(&bt)), args[0].span));
+                };
+                self.expect_arg(args, 1, &Ty::Usize, ctx)?;
+                let ret = (*elem).clone();
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Read), ret: ret.clone() });
+                Ok(ret)
+            }
+            "write" => {
+                if !type_args.is_empty() || args.len() != 3 {
+                    return Err(CompileError::new("gpu.write(buffer, index, value) expects three arguments", span));
+                }
+                let bt = self.check_expr(&args[0], None, false, ctx)?;
+                let Ty::GpuBuf(elem) = bt else {
+                    return Err(CompileError::new(format!("gpu.write expects a GpuBuf<T> as its first argument, found {}", display_ty(&bt)), args[0].span));
+                };
+                self.expect_arg(args, 1, &Ty::Usize, ctx)?;
+                self.expect_arg(args, 2, &elem, ctx)?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Write), ret: Ty::Unit });
+                Ok(Ty::Unit)
+            }
+            "sync" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("gpu.sync() takes no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Sync), ret: Ty::Unit });
+                Ok(Ty::Unit)
+            }
+            "available" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("gpu.available() takes no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Available), ret: Ty::Bool });
+                Ok(Ty::Bool)
+            }
+            "launch" => {
+                if !type_args.is_empty() || args.is_empty() {
+                    return Err(CompileError::new("gpu.launch(kernel, args...) expects a kernel name and its arguments", span));
+                }
+                let kname = match &args[0].kind {
+                    ExprKind::Var(n) => n.clone(),
+                    _ => return Err(CompileError::new("the first argument of gpu.launch must be a gpu function name", args[0].span)),
+                };
+                let Some(&kid) = self.out.kernel_by_name.get(&kname) else {
+                    return Err(CompileError::new(format!("unknown gpu kernel '{kname}'"), args[0].span));
+                };
+                let kernel = self.out.kernels[kid].clone();
+                if args.len() - 1 != kernel.params.len() {
+                    return Err(CompileError::new(format!("gpu kernel '{kname}' expects {} arguments, got {}", kernel.params.len(), args.len() - 1), span));
+                }
+                let mut buffer_args = Vec::new();
+                let mut scalar_args = Vec::new();
+                let mut buffer_vars: Vec<(usize, String, bool)> = Vec::new();
+                for (i, param) in kernel.params.iter().enumerate() {
+                    let actual = &args[i + 1];
+                    match &param.ty {
+                        Ty::Slice(elem, mutable) => {
+                            let expected_ty = Ty::GpuBuf(elem.clone());
+                            let at = self.check_expr(actual, Some(&expected_ty), false, ctx)?;
+                            if at != expected_ty {
+                                return Err(CompileError::new(format!("kernel argument '{}' expects GpuBuf<{}>, found {}", param.name, display_ty(elem), display_ty(&at)), actual.span));
+                            }
+                            let vname = match &actual.kind {
+                                ExprKind::Var(n) => n.clone(),
+                                _ => return Err(CompileError::new("gpu.launch buffer arguments must be named GpuBuf variables", actual.span)),
+                            };
+                            buffer_vars.push((i, vname.clone(), *mutable));
+                            buffer_args.push(i);
+                        }
+                        scalar => {
+                            let at = self.check_expr(actual, Some(scalar), false, ctx)?;
+                            if !ty_matches(&at, scalar) {
+                                return Err(CompileError::new(format!("kernel argument '{}' expects {}, found {}", param.name, display_ty(scalar), display_ty(&at)), actual.span));
+                            }
+                            scalar_args.push(i);
+                        }
+                    }
+                }
+                // Aliasing check: a mutable slice argument must not share its
+                // buffer variable with any other kernel argument.
+                for (i, a, m) in &buffer_vars {
+                    if *m {
+                        for (j, b, _) in &buffer_vars {
+                            if i != j && a == b {
+                                return Err(CompileError::new(format!("gpu.launch passes buffer '{a}' more than once while one parameter is mutable"), args[i + 1].span));
+                            }
+                        }
+                    }
+                }
+                self.out.gpu_launch_info.insert(e.id, GpuLaunchInfo { kernel: kid, buffer_args, scalar_args });
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Launch), ret: Ty::Unit });
+                Ok(Ty::Unit)
+            }
+            _ => Err(CompileError::new(format!("unknown gpu operation 'gpu.{name}'"), span)),
+        }
+    }
+
+    fn check_spawn(&mut self, e: &Expr, inner: &Expr, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        if ctx.in_kernel || ctx.unsafe_depth > 0 {
+            // spawning from unsafe is allowed; only kernels cannot spawn
+        }
+        if ctx.in_kernel {
+            return Err(CompileError::new("spawn is not supported inside gpu functions", e.span));
+        }
+        let ExprKind::Call { args, .. } = &inner.kind else {
+            return Err(CompileError::new("spawn must be followed by a call, for example: spawn work(42)", inner.span));
+        };
+        let ret = self.check_expr(inner, None, false, ctx)?;
+        let info = self.out.call_info.get(&inner.id).cloned().ok_or_else(|| CompileError::new("spawn target must be a FLUX function", inner.span))?;
+        let CallKind::Fn(target) = info.kind else {
+            return Err(CompileError::new("spawn target must be a non-extern FLUX function", inner.span));
+        };
+        if target == "main" {
+            return Err(CompileError::new("cannot spawn main", inner.span));
+        }
+        let mut arg_tys = Vec::new();
+        for a in args {
+            let t = self.out.expr_ty.get(&a.id).cloned().ok_or_else(|| CompileError::new("internal error: missing argument type for spawn", a.span))?;
+            if !is_task_scalar(&t) {
+                return Err(CompileError::new(format!("spawn arguments must be Copy scalar values in this milestone (got {})", display_ty(&t)), a.span));
+            }
+            arg_tys.push(t);
+        }
+        if !is_task_scalar(&ret) {
+            return Err(CompileError::new(format!("spawn target must return a Copy scalar value in this milestone (got {})", display_ty(&ret)), inner.span));
+        }
+        let outline_name = format!("flux_spawn_outline_{}", e.id);
+        self.out.spawn_info.insert(
+            e.id,
+            SpawnInfo { outline_name, target_fn: target, arg_tys, ret_ty: ret.clone() },
+        );
+        Ok(Ty::Task(Box::new(ret)))
+    }
+}
+
+fn ty_matches(actual: &Ty, expected: &Ty) -> bool {
+    actual == expected || actual == &Ty::Never
+}
+
+fn parse_int_type(s: &str) -> Option<Ty> {
+    match s {
+        "i32" => Some(Ty::I32),
+        "i64" => Some(Ty::I64),
+        "u64" => Some(Ty::U64),
+        "usize" => Some(Ty::Usize),
+        _ => None,
+    }
+}
+
+fn check_int_range(v: i128, ty: &Ty, span: Span) -> Result<(), CompileError> {
+    let ok = match ty {
+        Ty::I32 => v >= i32::MIN as i128 && v <= i32::MAX as i128,
+        Ty::I64 => v >= i64::MIN as i128 && v <= i64::MAX as i128,
+        Ty::U64 | Ty::Usize => v >= 0 && v <= u64::MAX as i128,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(CompileError::new(format!("integer literal {v} is out of range for {}", display_ty(ty)), span))
+    }
+}
+
+fn is_ptr_scalar(ty: &Ty) -> bool {
+    matches!(ty, Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64)
+}
+
+fn is_gpu_scalar(ty: &Ty) -> bool {
+    matches!(ty, Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32)
+}
+
+fn is_kernel_local_ty(ty: &Ty) -> bool {
+    is_gpu_scalar(ty)
+}
+
+impl Ty {
+    fn contains_ref_type(&self) -> bool {
+        type_contains_ref(self)
+    }
+}

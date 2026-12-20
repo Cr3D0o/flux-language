@@ -1,0 +1,812 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::*;
+use crate::consteval::{eval_const_expr, ConstVal};
+use crate::diag::{CompileError, Span};
+
+pub type BindingId = u32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Ty {
+    Unit,
+    Never,
+    Bool,
+    I32,
+    I64,
+    U64,
+    Usize,
+    F32,
+    F64,
+    Str,
+    String,
+    Vec(Box<Ty>),
+    Array(Box<Ty>, usize),
+    Ref(Box<Ty>, bool),
+    Ptr(Box<Ty>, bool),
+    Slice(Box<Ty>, bool),
+    Struct(u32),
+    GpuBuf(Box<Ty>),
+    Task(Box<Ty>),
+}
+
+impl Ty {
+    pub fn is_int(&self) -> bool {
+        matches!(self, Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize)
+    }
+    pub fn is_float(&self) -> bool {
+        matches!(self, Ty::F32 | Ty::F64)
+    }
+    pub fn is_numeric(&self) -> bool {
+        self.is_int() || self.is_float()
+    }
+    pub fn is_signed_int(&self) -> bool {
+        matches!(self, Ty::I32 | Ty::I64)
+    }
+}
+
+pub fn is_gpu_elem(ty: &Ty) -> bool {
+    // Metal on Apple Silicon does not support double precision. GPU buffers
+    // support 32-bit float and 32-bit signed integer elements.
+    matches!(ty, Ty::F32 | Ty::I32)
+}
+
+pub fn is_int_ty(ty: &Ty) -> bool {
+    ty.is_int()
+}
+
+pub fn is_copy_ty(ty: &Ty, structs: &[StructInstance]) -> bool {
+    match ty {
+        Ty::Unit | Ty::Never | Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64 => true,
+        Ty::Str | Ty::Ptr(_, _) => true,
+        // Shared references are Copy. Mutable references are move-only so two
+        // live `&mut` handles to the same place cannot be copied (aliasing).
+        Ty::Ref(_, mutable) => !*mutable,
+        Ty::Array(inner, _) => is_copy_ty(inner, structs),
+        Ty::Struct(id) => structs[*id as usize].fields.iter().all(|(_, t)| is_copy_ty(t, structs)),
+        Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::Task(_) | Ty::Slice(_, _) => false,
+    }
+}
+
+pub fn mangle_ty(ty: &Ty) -> String {
+    match ty {
+        Ty::Unit => "unit".into(),
+        Ty::Never => "never".into(),
+        Ty::Bool => "bool".into(),
+        Ty::I32 => "i32".into(),
+        Ty::I64 => "i64".into(),
+        Ty::U64 => "u64".into(),
+        Ty::Usize => "usize".into(),
+        Ty::F32 => "f32".into(),
+        Ty::F64 => "f64".into(),
+        Ty::Str => "str".into(),
+        Ty::String => "string".into(),
+        Ty::Vec(t) => format!("vec_{}", mangle_ty(t)),
+        Ty::Array(t, n) => format!("arr_{}_{}", mangle_ty(t), n),
+        Ty::Ref(t, m) => format!("{}_{}", if *m { "refmut" } else { "ref" }, mangle_ty(t)),
+        Ty::Ptr(t, m) => format!("{}_{}", if *m { "ptrmut" } else { "ptr" }, mangle_ty(t)),
+        Ty::Slice(t, m) => format!("{}_{}", if *m { "slicemut" } else { "slice" }, mangle_ty(t)),
+        Ty::Struct(id) => format!("struct_{id}"),
+        Ty::GpuBuf(t) => format!("gpubuf_{}", mangle_ty(t)),
+        Ty::Task(t) => format!("task_{}", mangle_ty(t)),
+    }
+}
+
+pub fn display_ty(ty: &Ty) -> String {
+    match ty {
+        Ty::Unit => "()".into(),
+        Ty::Never => "!".into(),
+        Ty::Bool => "bool".into(),
+        Ty::I32 => "i32".into(),
+        Ty::I64 => "i64".into(),
+        Ty::U64 => "u64".into(),
+        Ty::Usize => "usize".into(),
+        Ty::F32 => "f32".into(),
+        Ty::F64 => "f64".into(),
+        Ty::Str => "str".into(),
+        Ty::String => "String".into(),
+        Ty::Vec(t) => format!("Vec<{}>", display_ty(t)),
+        Ty::Array(t, n) => format!("[{}; {}]", display_ty(t), n),
+        Ty::Ref(t, m) => format!("&{}{}", if *m { "mut " } else { "" }, display_ty(t)),
+        Ty::Ptr(t, m) => format!("*{}{}", if *m { "mut " } else { "" }, display_ty(t)),
+        Ty::Slice(t, m) => format!("&{}{}", if *m { "mut " } else { "" }, display_ty(t)),
+        Ty::Struct(id) => format!("struct#{id}"),
+        Ty::GpuBuf(t) => format!("GpuBuf<{}>", display_ty(t)),
+        Ty::Task(t) => format!("Task<{}>", display_ty(t)),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BindingInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub mutable: bool,
+    pub is_param: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum VarRes {
+    Local(BindingId),
+    Const(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    VecNew,
+    VecWithCapacity,
+    StringNew,
+    StringFrom,
+    Print,
+    Println,
+    PtrRead,
+    PtrWrite,
+    Exit,
+    Join,
+    TimeNs,
+    Threads,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinMethod {
+    Len,
+    Push,
+    PushStr,
+    ToString,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuBuiltin {
+    Alloc,
+    Read,
+    Write,
+    Launch,
+    Sync,
+    ThreadId,
+    Available,
+}
+
+#[derive(Clone, Debug)]
+pub enum CallKind {
+    Fn(String),
+    Extern(String),
+    Builtin(Builtin),
+    Method(BuiltinMethod),
+    Gpu(GpuBuiltin),
+}
+
+#[derive(Clone, Debug)]
+pub struct CallInfo {
+    pub kind: CallKind,
+    pub ret: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpawnInfo {
+    pub outline_name: String,
+    pub target_fn: String,
+    pub arg_tys: Vec<Ty>,
+    pub ret_ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub struct GpuLaunchInfo {
+    pub kernel: usize,
+    pub buffer_args: Vec<usize>,
+    pub scalar_args: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructInstance {
+    pub id: u32,
+    pub template: usize,
+    pub name: String,
+    pub type_args: Vec<Ty>,
+    pub fields: Vec<(String, Ty)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnInstance {
+    pub name: String,
+    pub orig_name: String,
+    pub is_generic: bool,
+    pub is_extern: bool,
+    pub params: Vec<(String, Ty)>,
+    pub param_bindings: Vec<BindingId>,
+    pub ret: Ty,
+    pub body: Option<Block>,
+    pub type_env: HashMap<String, Ty>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct KernelParam {
+    pub name: String,
+    pub ty: Ty, // Ty::Slice(elem, mutable) or a scalar type
+    pub binding: BindingId,
+}
+
+#[derive(Clone, Debug)]
+pub struct KernelInfo {
+    pub name: String,
+    pub index: usize,
+    pub params: Vec<KernelParam>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedProgram {
+    pub structs: Vec<StructInstance>,
+    pub functions: Vec<FnInstance>,
+    pub fn_by_name: HashMap<String, usize>,
+    pub functions_needed: Vec<String>,
+    pub kernels: Vec<KernelInfo>,
+    pub kernel_by_name: HashMap<String, usize>,
+    pub kernels_in_order: Vec<usize>,
+    pub const_vals: HashMap<String, ConstVal>,
+    pub const_types: HashMap<String, Ty>,
+    pub bindings: Vec<BindingInfo>,
+    pub expr_ty: HashMap<NodeId, Ty>,
+    pub var_res: HashMap<NodeId, VarRes>,
+    pub call_info: HashMap<NodeId, CallInfo>,
+    pub field_index: HashMap<NodeId, usize>,
+    pub struct_lit_ty: HashMap<NodeId, u32>,
+    pub let_binding: HashMap<NodeId, BindingId>,
+    pub for_binding: HashMap<NodeId, BindingId>,
+    pub spawn_info: HashMap<NodeId, SpawnInfo>,
+    pub gpu_launch_info: HashMap<NodeId, GpuLaunchInfo>,
+}
+
+struct FnTemplate {
+    decl: FnDecl,
+    is_extern: bool,
+}
+
+struct FnCtx {
+    scopes: Vec<HashMap<String, BindingId>>,
+    ret: Ty,
+    unsafe_depth: u32,
+    loop_depth: u32,
+    in_kernel: bool,
+    type_env: HashMap<String, Ty>,
+    current_fn: String,
+}
+
+impl FnCtx {
+    fn lookup(&self, name: &str) -> Option<BindingId> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(id) = scope.get(name) {
+                return Some(*id);
+            }
+        }
+        None
+    }
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+    fn depth(&self) -> usize {
+        self.scopes.len()
+    }
+}
+
+pub struct Checker {
+    pub out: CheckedProgram,
+    struct_templates: Vec<StructDecl>,
+    struct_by_name: HashMap<String, usize>,
+    struct_inst_by_key: HashMap<(usize, Vec<Ty>), u32>,
+    structs_in_progress: HashSet<(usize, Vec<Ty>)>,
+    fn_templates: Vec<FnTemplate>,
+    fn_template_by_name: HashMap<String, usize>,
+    comptime_fns: HashMap<String, FnDecl>,
+    const_decls: Vec<ConstDecl>,
+    kernel_decls: Vec<FnDecl>,
+    all_names: HashSet<String>,
+    pending: Vec<usize>,
+    checked_cursor: usize,
+    next_node: NodeId,
+}
+
+const RESERVED_FNS: &[&str] = &[
+    "vec_new", "vec_with_capacity", "string_new", "string_from", "print", "println",
+    "ptr_read", "ptr_write", "exit", "join", "time_ns", "threads",
+];
+
+impl Checker {
+    fn new() -> Self {
+        let mut structs_in_progress = HashSet::new();
+        structs_in_progress.clear();
+        Self {
+            out: CheckedProgram {
+                structs: Vec::new(),
+                functions: Vec::new(),
+                fn_by_name: HashMap::new(),
+                functions_needed: Vec::new(),
+                kernels: Vec::new(),
+                kernel_by_name: HashMap::new(),
+                kernels_in_order: Vec::new(),
+                const_vals: HashMap::new(),
+                const_types: HashMap::new(),
+                bindings: Vec::new(),
+                expr_ty: HashMap::new(),
+                var_res: HashMap::new(),
+                call_info: HashMap::new(),
+                field_index: HashMap::new(),
+                struct_lit_ty: HashMap::new(),
+                let_binding: HashMap::new(),
+                for_binding: HashMap::new(),
+                spawn_info: HashMap::new(),
+                gpu_launch_info: HashMap::new(),
+            },
+            struct_templates: Vec::new(),
+            struct_by_name: HashMap::new(),
+            struct_inst_by_key: HashMap::new(),
+            structs_in_progress,
+            fn_templates: Vec::new(),
+            fn_template_by_name: HashMap::new(),
+            comptime_fns: HashMap::new(),
+            const_decls: Vec::new(),
+            kernel_decls: Vec::new(),
+            all_names: HashSet::new(),
+            pending: Vec::new(),
+            checked_cursor: 0,
+            next_node: 0,
+        }
+    }
+
+    fn alloc_binding(&mut self, name: &str, ty: Ty, mutable: bool, is_param: bool, span: Span) -> BindingId {
+        let id = self.out.bindings.len() as BindingId;
+        self.out.bindings.push(BindingInfo { name: name.to_string(), ty, mutable, is_param, span });
+        id
+    }
+
+    // ------------------------------------------------------------- collection
+
+    fn collect(&mut self, program: &Program) -> Result<(), CompileError> {
+        let mut const_names = HashSet::new();
+        let mut comptime_names = HashSet::new();
+        for item in &program.items {
+            match item {
+                Item::Struct(s) => {
+                    if !self.all_names.insert(s.name.clone()) {
+                        return Err(CompileError::new(format!("duplicate item name '{}'", s.name), s.span));
+                    }
+                    if self.struct_by_name.contains_key(&s.name) {
+                        return Err(CompileError::new(format!("duplicate struct '{}'", s.name), s.span));
+                    }
+                    let mut tp = HashSet::new();
+                    for p in &s.type_params {
+                        if !tp.insert(p.clone()) {
+                            return Err(CompileError::new(format!("duplicate type parameter '{p}'"), s.span));
+                        }
+                    }
+                    let mut fnames = HashSet::new();
+                    for f in &s.fields {
+                        if !fnames.insert(f.name.clone()) {
+                            return Err(CompileError::new(format!("duplicate field '{}' in struct '{}'", f.name, s.name), f.span));
+                        }
+                    }
+                    let idx = self.struct_templates.len();
+                    self.struct_templates.push(s.clone());
+                    self.struct_by_name.insert(s.name.clone(), idx);
+                }
+                Item::Fn(f) => self.collect_fn(f.clone(), false)?,
+                Item::ExternFn(e) => {
+                    if RESERVED_FNS.contains(&e.name.as_str()) {
+                        return Err(CompileError::new(format!("'{}' is a reserved builtin name", e.name), e.span));
+                    }
+                    if !self.all_names.insert(e.name.clone()) {
+                        return Err(CompileError::new(format!("duplicate item name '{}'", e.name), e.span));
+                    }
+                    let idx = self.fn_templates.len();
+                    self.fn_template_by_name.insert(e.name.clone(), idx);
+                    self.fn_templates.push(FnTemplate {
+                        decl: FnDecl {
+                            name: e.name.clone(),
+                            type_params: vec![],
+                            params: e.params.clone(),
+                            ret: e.ret.clone(),
+                            body: Block { stmts: vec![], tail: None, span: e.span },
+                            span: e.span,
+                        },
+                        is_extern: true,
+                    });
+                }
+                Item::GpuFn(f) => {
+                    if RESERVED_FNS.contains(&f.name.as_str()) {
+                        return Err(CompileError::new(format!("'{}' is a reserved builtin name", f.name), f.span));
+                    }
+                    if !self.all_names.insert(f.name.clone()) {
+                        return Err(CompileError::new(format!("duplicate item name '{}'", f.name), f.span));
+                    }
+                    if !f.type_params.is_empty() {
+                        return Err(CompileError::new("generic gpu functions are not supported yet", f.span));
+                    }
+                    self.kernel_decls.push(f.clone());
+                }
+                Item::ComptimeFn(f) => {
+                    if !comptime_names.insert(f.name.clone()) {
+                        return Err(CompileError::new(format!("duplicate comptime function '{}'", f.name), f.span));
+                    }
+                    if !f.type_params.is_empty() {
+                        return Err(CompileError::new("generic comptime functions are not supported yet", f.span));
+                    }
+                    let mut pnames = HashSet::new();
+                    for p in &f.params {
+                        if !pnames.insert(p.name.clone()) {
+                            return Err(CompileError::new(format!("duplicate parameter '{}'", p.name), p.span));
+                        }
+                    }
+                    self.comptime_fns.insert(f.name.clone(), f.clone());
+                }
+                Item::Const(c) => {
+                    if !const_names.insert(c.name.clone()) {
+                        return Err(CompileError::new(format!("duplicate constant '{}'", c.name), c.span));
+                    }
+                    self.const_decls.push(c.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_fn(&mut self, f: FnDecl, is_extern: bool) -> Result<(), CompileError> {
+        let _ = is_extern;
+        if RESERVED_FNS.contains(&f.name.as_str()) {
+            return Err(CompileError::new(format!("'{}' is a reserved builtin name", f.name), f.span));
+        }
+        if !self.all_names.insert(f.name.clone()) {
+            return Err(CompileError::new(format!("duplicate item name '{}'", f.name), f.span));
+        }
+        let mut tp = HashSet::new();
+        for p in &f.type_params {
+            if !tp.insert(p.clone()) {
+                return Err(CompileError::new(format!("duplicate type parameter '{p}'"), f.span));
+            }
+        }
+        let mut pn = HashSet::new();
+        for p in &f.params {
+            if !pn.insert(p.name.clone()) {
+                return Err(CompileError::new(format!("duplicate parameter '{}'", p.name), p.span));
+            }
+        }
+        let idx = self.fn_templates.len();
+        self.fn_template_by_name.insert(f.name.clone(), idx);
+        self.fn_templates.push(FnTemplate { decl: f, is_extern: false });
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ const eval
+
+    fn eval_consts(&mut self) -> Result<(), CompileError> {
+        let decls = self.const_decls.clone();
+        // Comptime functions can refer to constants declared anywhere, so first
+        // evaluate constants without function calls in declaration order. A
+        // second pass handles constants that call comptime functions.
+        let empty_env: HashMap<String, Ty> = HashMap::new();
+        for c in &decls {
+            let ty = self.resolve_type(&c.ty, &empty_env, false)?;
+            match ty {
+                Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64 => {}
+                _ => return Err(CompileError::new("constants must have a primitive integer, float, or bool type", c.span)),
+            }
+            let val = self.eval_const_checked(&c.value, &ty)?;
+            self.out.const_vals.insert(c.name.clone(), val);
+            self.out.const_types.insert(c.name.clone(), ty);
+        }
+        Ok(())
+    }
+
+    fn eval_const_checked(&self, expr: &Expr, ty: &Ty) -> Result<ConstVal, CompileError> {
+        let val = eval_const_expr(expr, &self.out.const_vals, &self.comptime_fns)?;
+        convert_const(val, ty, expr.span)
+    }
+
+    // ------------------------------------------------------------- structs
+
+    fn instantiate_struct(&mut self, template_idx: usize, args: Vec<Ty>, span: Span) -> Result<u32, CompileError> {
+        let tmpl = self.struct_templates[template_idx].clone();
+        if tmpl.type_params.len() != args.len() {
+            return Err(CompileError::new(
+                format!("struct '{}' expects {} type arguments, got {}", tmpl.name, tmpl.type_params.len(), args.len()),
+                span,
+            ));
+        }
+        let key = (template_idx, args.clone());
+        if let Some(id) = self.struct_inst_by_key.get(&key) {
+            return Ok(*id);
+        }
+        if !self.structs_in_progress.insert(key.clone()) {
+            return Err(CompileError::new(format!("recursive struct '{}' has infinite size", tmpl.name), span));
+        }
+        let mut env = HashMap::new();
+        for (p, a) in tmpl.type_params.iter().zip(args.iter()) {
+            env.insert(p.clone(), a.clone());
+        }
+        let mut fields = Vec::new();
+        for f in &tmpl.fields {
+            let t = self.resolve_type(&f.ty, &env, false)?;
+            if type_contains_ref(&t) {
+                return Err(CompileError::new("struct fields cannot contain references in this version of FLUX", f.span));
+            }
+            if matches!(t, Ty::Never | Ty::Unit) {
+                return Err(CompileError::new("struct fields must have a sized, non-unit type", f.span));
+            }
+            fields.push((f.name.clone(), t));
+        }
+        self.structs_in_progress.remove(&key);
+        let id = self.out.structs.len() as u32;
+        let name = if tmpl.type_params.is_empty() {
+            tmpl.name.clone()
+        } else {
+            format!("{}<{}>", tmpl.name, args.iter().map(display_ty).collect::<Vec<_>>().join(", "))
+        };
+        self.out.structs.push(StructInstance { id, template: template_idx, name, type_args: args, fields, span });
+        self.struct_inst_by_key.insert(key, id);
+        Ok(id)
+    }
+
+    // --------------------------------------------------------------- types
+
+    fn resolve_type(&mut self, te: &TypeExpr, env: &HashMap<String, Ty>, allow_slice: bool) -> Result<Ty, CompileError> {
+        let span = te.span;
+        match &te.kind {
+            TypeExprKind::Named(name, args) => {
+                if args.is_empty() {
+                    if let Some(t) = env.get(name) {
+                        return Ok(t.clone());
+                    }
+                }
+                let prim = match name.as_str() {
+                    "unit" | "()" => Some(Ty::Unit),
+                    "bool" => Some(Ty::Bool),
+                    "i32" => Some(Ty::I32),
+                    "i64" => Some(Ty::I64),
+                    "u64" => Some(Ty::U64),
+                    "usize" => Some(Ty::Usize),
+                    "f32" => Some(Ty::F32),
+                    "f64" => Some(Ty::F64),
+                    "str" => Some(Ty::Str),
+                    "String" => Some(Ty::String),
+                    _ => None,
+                };
+                if let Some(p) = prim {
+                    if !args.is_empty() {
+                        return Err(CompileError::new(format!("type '{name}' does not take type arguments"), span));
+                    }
+                    return Ok(p);
+                }
+                if name == "never" {
+                    return Err(CompileError::new("the never type is not accepted in type annotations", span));
+                }
+                if name == "Vec" {
+                    if args.len() != 1 {
+                        return Err(CompileError::new("Vec expects exactly one type argument", span));
+                    }
+                    let inner = self.resolve_type(&args[0], env, false)?;
+                    if type_contains_ref(&inner) {
+                        return Err(CompileError::new("Vec cannot store references in this version of FLUX", span));
+                    }
+                    return Ok(Ty::Vec(Box::new(inner)));
+                }
+                if name == "GpuBuf" {
+                    if args.len() != 1 {
+                        return Err(CompileError::new("GpuBuf expects exactly one type argument", span));
+                    }
+                    let inner = self.resolve_type(&args[0], env, false)?;
+                    if !is_gpu_elem(&inner) {
+                        return Err(CompileError::new("GpuBuf element type must be f32 or i32 (Metal does not support f64)", span));
+                    }
+                    return Ok(Ty::GpuBuf(Box::new(inner)));
+                }
+                if name == "Task" {
+                    if args.len() != 1 {
+                        return Err(CompileError::new("Task expects exactly one type argument", span));
+                    }
+                    let inner = self.resolve_type(&args[0], env, false)?;
+                    if !is_task_scalar(&inner) {
+                        return Err(CompileError::new("Task payload must be a Copy scalar type", span));
+                    }
+                    return Ok(Ty::Task(Box::new(inner)));
+                }
+                if let Some(&tidx) = self.struct_by_name.get(name) {
+                    let resolved_args = args
+                        .iter()
+                        .map(|a| self.resolve_type(a, env, false))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let id = self.instantiate_struct(tidx, resolved_args, span)?;
+                    return Ok(Ty::Struct(id));
+                }
+                Err(CompileError::new(format!("unknown type '{name}'"), span))
+            }
+            TypeExprKind::Ref(mutable, inner) => {
+                if let TypeExprKind::Slice(elem_te) = &inner.kind {
+                    let elem = self.resolve_type(elem_te, env, false)?;
+                    if !allow_slice {
+                        return Err(CompileError::new("slice types &[T] are only supported in gpu function parameters in this milestone", span));
+                    }
+                    if !is_gpu_elem(&elem) {
+                        return Err(CompileError::new("GPU slice element type must be f32 or i32 (Metal does not support f64)", span));
+                    }
+                    return Ok(Ty::Slice(Box::new(elem), *mutable));
+                }
+                let inner_ty = self.resolve_type(inner, env, false)?;
+                if matches!(inner_ty, Ty::Never | Ty::Unit) {
+                    return Err(CompileError::new("cannot take a reference to this type", span));
+                }
+                if type_contains_ref(&inner_ty) {
+                    return Err(CompileError::new("nested references are not supported", span));
+                }
+                if matches!(inner_ty, Ty::Task(_)) {
+                    return Err(CompileError::new("cannot borrow a task handle; pass it by value to join", span));
+                }
+                Ok(Ty::Ref(Box::new(inner_ty), *mutable))
+            }
+            TypeExprKind::Ptr(mutable, inner) => {
+                let inner_ty = self.resolve_type(inner, env, false)?;
+                if type_contains_ref(&inner_ty) {
+                    return Err(CompileError::new("raw pointers cannot point to references", span));
+                }
+                Ok(Ty::Ptr(Box::new(inner_ty), *mutable))
+            }
+            TypeExprKind::Slice(_) => {
+                Err(CompileError::new("bare slice type is not supported; write &[T] or &mut [T] as a gpu kernel parameter", span))
+            }
+            TypeExprKind::Array(inner, len_expr) => {
+                let elem = self.resolve_type(inner, env, false)?;
+                if type_contains_ref(&elem) {
+                    return Err(CompileError::new("arrays cannot store references in this version of FLUX", span));
+                }
+                if matches!(elem, Ty::Never | Ty::Unit) {
+                    return Err(CompileError::new("array element type must be sized and non-unit", span));
+                }
+                let cv = eval_const_expr(len_expr, &self.out.const_vals, &self.comptime_fns)?;
+                let n = match cv {
+                    ConstVal::Int(i) if i >= 0 && i <= usize::MAX as i128 => i as usize,
+                    _ => return Err(CompileError::new("array length must be a non-negative compile-time integer", len_expr.span)),
+                };
+                if n > 1_000_000_000 {
+                    return Err(CompileError::new("array length is too large", len_expr.span));
+                }
+                Ok(Ty::Array(Box::new(elem), n))
+            }
+        }
+    }
+
+    fn resolve_type_args(&mut self, tes: &[TypeExpr], ctx: &FnCtx) -> Result<Vec<Ty>, CompileError> {
+        let mut out = Vec::new();
+        for t in tes {
+            out.push(self.resolve_type(t, &ctx.type_env, false)?);
+        }
+        Ok(out)
+    }
+}
+
+// Helper used by the ty checks above. GPU buffers support f32, f64, i32 and
+// u32; the AST type system has no u32 primitive yet, so the supported set in
+// this milestone is f32, f64 and i32 plus unsigned 32-bit values only through
+// raw GPU work later.
+fn is_task_scalar(ty: &Ty) -> bool {
+    matches!(ty, Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64)
+}
+
+fn type_contains_ref(ty: &Ty) -> bool {
+    match ty {
+        Ty::Ref(_, _) => true,
+        Ty::Vec(t) | Ty::Array(t, _) | Ty::GpuBuf(t) | Ty::Task(t) | Ty::Slice(t, _) => type_contains_ref(t),
+        Ty::Ptr(_, _) => false,
+        _ => false,
+    }
+}
+
+fn convert_const(val: ConstVal, ty: &Ty, span: Span) -> Result<ConstVal, CompileError> {
+    match (val, ty) {
+        (ConstVal::Bool(b), Ty::Bool) => Ok(ConstVal::Bool(b)),
+        (ConstVal::Int(i), Ty::I32) => {
+            if i < i32::MIN as i128 || i > i32::MAX as i128 {
+                Err(CompileError::new("constant out of range for i32", span))
+            } else {
+                Ok(ConstVal::Int(i))
+            }
+        }
+        (ConstVal::Int(i), Ty::I64) => {
+            if i < i64::MIN as i128 || i > i64::MAX as i128 {
+                Err(CompileError::new("constant out of range for i64", span))
+            } else {
+                Ok(ConstVal::Int(i))
+            }
+        }
+        (ConstVal::Int(i), Ty::U64 | Ty::Usize) => {
+            if i < 0 || i > u64::MAX as i128 {
+                Err(CompileError::new("constant out of range for unsigned 64-bit type", span))
+            } else {
+                Ok(ConstVal::Int(i))
+            }
+        }
+        (ConstVal::Float(f), Ty::F32 | Ty::F64) => Ok(ConstVal::Float(f)),
+        (ConstVal::Int(i), Ty::F32 | Ty::F64) => Ok(ConstVal::Float(i as f64)),
+        (_, t) => Err(CompileError::new(
+            format!("compile-time value does not match declared type {}", display_ty(t)),
+            span,
+        )),
+    }
+}
+
+pub fn check_program(program: &Program) -> Result<CheckedProgram, CompileError> {
+    let mut c = Checker::new();
+    let mut max_id: NodeId = 0;
+    for item in &program.items {
+        match item {
+            Item::Fn(d) | Item::ComptimeFn(d) | Item::GpuFn(d) => block_max_id(&d.body, &mut max_id),
+            Item::Const(cd) => expr_max_id(&cd.value, &mut max_id),
+            Item::Struct(_) | Item::ExternFn(_) => {}
+        }
+    }
+    c.next_node = max_id.saturating_add(1);
+    c.collect(program)?;
+    c.eval_consts()?;
+    c.check_kernels()?;
+    c.register_toplevel()?;
+    c.check_pending()?;
+    c.ensure_main()?;
+    Ok(c.out)
+}
+
+fn block_max_id(b: &Block, m: &mut NodeId) {
+    for s in &b.stmts {
+        if s.id > *m { *m = s.id; }
+        match &s.kind {
+            StmtKind::Let { init, .. } => expr_max_id(init, m),
+            StmtKind::Expr(e) => expr_max_id(e, m),
+        }
+    }
+    if let Some(t) = &b.tail { expr_max_id(t, m); }
+}
+
+fn expr_max_id(e: &Expr, m: &mut NodeId) {
+    if e.id > *m { *m = e.id; }
+    match &e.kind {
+        ExprKind::Int(_, _) | ExprKind::Float(_, _) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Var(_)
+        | ExprKind::Break | ExprKind::Continue => {}
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Field { base: expr, .. }
+        | ExprKind::Spawn(expr) => expr_max_id(expr, m),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Assign { lhs, rhs, .. }
+        | ExprKind::Index { base: lhs, index: rhs } | ExprKind::ArrayRepeat(lhs, rhs) => {
+            expr_max_id(lhs, m);
+            expr_max_id(rhs, m);
+        }
+        ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::ArrayLit(args) => {
+            for a in args { expr_max_id(a, m); }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_max_id(receiver, m);
+            for a in args { expr_max_id(a, m); }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields { expr_max_id(v, m); }
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Loop { body: b } => block_max_id(b, m),
+        ExprKind::While { cond, body } => {
+            expr_max_id(cond, m);
+            block_max_id(body, m);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            expr_max_id(cond, m);
+            block_max_id(then_block, m);
+            if let Some(eb) = else_branch { expr_max_id(eb, m); }
+        }
+        ExprKind::For { start, end, body, .. } => {
+            expr_max_id(start, m);
+            expr_max_id(end, m);
+            block_max_id(body, m);
+        }
+        ExprKind::Return(v) => { if let Some(v) = v { expr_max_id(v, m); } }
+    }
+}
+
+// The remaining implementation lives in sema_check.rs to keep this file
+// readable. Rust includes it as a module of the same crate.
+include!("sema_check.rs");

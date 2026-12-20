@@ -1,0 +1,167 @@
+use crate::diag::Span;
+
+pub type NodeId = u32;
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Item {
+    Fn(FnDecl),
+    ComptimeFn(FnDecl),
+    GpuFn(FnDecl),
+    Struct(StructDecl),
+    Const(ConstDecl),
+    ExternFn(ExternFnDecl),
+}
+
+#[derive(Clone, Debug)]
+pub struct FnDecl {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDecl {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternFnDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeExpr {
+    pub kind: TypeExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeExprKind {
+    Named(String, Vec<TypeExpr>),
+    Ref(bool, Box<TypeExpr>),
+    Slice(Box<TypeExpr>),
+    Array(Box<TypeExpr>, Box<Expr>),
+    Ptr(bool, Box<TypeExpr>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub id: NodeId,
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    Let { name: String, mutable: bool, ty: Option<TypeExpr>, init: Expr },
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub id: NodeId,
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+    Borrow,
+    BorrowMut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add, Sub, Mul, Div, Rem,
+    BitAnd, BitOr, BitXor, Shl, Shr,
+    And, Or,
+    Eq, Ne, Lt, Le, Gt, Ge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign, AddAssign, SubAssign, MulAssign, DivAssign, RemAssign,
+    BitAndAssign, BitOrAssign, BitXorAssign, ShlAssign, ShrAssign,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Int(i128, Option<String>),
+    Float(f64, Option<String>),
+    Bool(bool),
+    Str(String),
+    Var(String),
+    Unary { op: UnOp, expr: Box<Expr> },
+    Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    Assign { op: AssignOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    Cast { expr: Box<Expr>, ty: TypeExpr },
+    Call { name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },
+    MethodCall { receiver: Box<Expr>, name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },
+    GpuCall { name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },
+    Field { base: Box<Expr>, name: String },
+    Index { base: Box<Expr>, index: Box<Expr> },
+    StructLit { name: String, type_args: Vec<TypeExpr>, fields: Vec<(String, Expr)> },
+    ArrayLit(Vec<Expr>),
+    ArrayRepeat(Box<Expr>, Box<Expr>),
+    Block(Block),
+    If { cond: Box<Expr>, then_block: Block, else_branch: Option<Box<Expr>> },
+    While { cond: Box<Expr>, body: Block },
+    For { var: String, start: Box<Expr>, end: Box<Expr>, body: Block },
+    Loop { body: Block },
+    Unsafe(Block),
+    Return(Option<Box<Expr>>),
+    Break,
+    Continue,
+    Spawn(Box<Expr>),
+}
+
+impl Expr {
+    pub fn new(id: NodeId, kind: ExprKind, span: Span) -> Self {
+        Self { id, kind, span }
+    }
+}

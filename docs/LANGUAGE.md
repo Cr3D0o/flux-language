@@ -1,0 +1,194 @@
+# FLUX Language Reference (v0.1.0)
+
+This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all.
+
+## Program structure
+
+A program is a sequence of top-level items:
+
+- `fn name<T, ...>(params) -> ReturnType { ... }` — function
+- `comptime fn name(params) -> ReturnType { ... }` — compile-time function, usable in `const` expressions and array lengths
+- `gpu fn name(params) { ... }` — GPU kernel (see [GPU.md](GPU.md))
+- `struct Name<T, ...> { field: Type, ... }` — struct
+- `const NAME: Type = expr;` — compile-time constant
+- `extern "C" fn name(params) -> ReturnType;` — C ABI declaration
+
+Every program must define `fn main() -> i32`. `return 0;` is the normal exit. There are no modules or imports yet; all items live in one file.
+
+Comments: `// line comments`. Identifiers are ASCII letters, digits, and `_`, not starting with a digit.
+
+## Types
+
+| Type | Notes |
+|---|---|
+| `bool` | `true`, `false`; `!`, `&&`, `||` |
+| `i32`, `i64` | Signed integers. `+`, `-`, `*` wrap in two's complement; division/remainder by zero and `MIN / -1` trap. Literals must fit in the target type. |
+| `u64`, `usize` | Unsigned 64-bit integers; `usize` is the index/length type |
+| `f32`, `f64` | IEEE-754 floats |
+| `str` | Static string slice `{ptr, len}`; `Copy` |
+| `String` | Owned growable UTF-8 byte string; runtime layout `{ptr, len, cap}`; movable, not `Copy`, freed at end of scope |
+| `Vec<T>` | Owned growable vector; runtime layout `{ptr, len, cap}`; movable, not `Copy`, element destructors run on drop |
+| `[T; N]` | Fixed-size array; `N` is a compile-time constant; `Copy` if `T` is `Copy`; movable/dropped by value |
+| `struct` | Named product type with fields; generic structs are monomorphized; `Copy` iff all fields are `Copy`; no recursive structs |
+| `&T`, `&mut T` | References; allowed as function parameters, local borrow bindings, call arguments, and cast to raw pointers. `&T` is `Copy`; `&mut T` is move-only. No reference fields, arrays, `Vec` elements, or return values. |
+| `*T`, `*mut T` | Raw pointers; created with `&place as *T` / `&mut place as *mut T`; read/write only with `ptr_read`/`ptr_write` inside `unsafe` |
+| `Task<T>` | Handle returned by `spawn`; move-only; consumed by `join` |
+| `GpuBuf<T>` | Handle returned by `gpu.alloc`; move-only; `T` is `f32` or `i32` |
+| `()` (`unit`) | Return type of functions without `->`; not storable in variables or fields |
+| `!` (`never`) | Result of `exit`/`return`/`break`/`continue` in typing; not allowed in annotations |
+
+Integer literals accept optional type suffixes written directly after the digits: `1i32`, `2i64`, `3u64`, `4usize`, `5f32`, `6f64`. Underscores are allowed in literals. Without a suffix, a literal takes the expected type when one exists, otherwise `i64` for integers and `f64` for floats. Literal range is checked against the chosen type.
+
+## Declarations and statements
+
+```flux
+let x = 10;              // immutable
+let mut total: i64 = 0;  // mutable, explicit type
+let v = vec_new::<i64>();
+```
+
+`let` requires an initializer. A `let` without a type annotation infers it from the initializer; some initializers need a type annotation or turbofish (for example `vec_new::<T>()`). Immutable variables and immutable parameters cannot be assigned.
+
+Statements are `let`, expression statements ending with `;`, and block-like expressions (`if`, `while`, `for`, `loop`, `unsafe`, blocks) which do not need a trailing `;`. The last expression of a block without `;` is the block's value.
+
+## Expressions and operators
+
+Precedence low to high: assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`), `||`, `&&`, `|`, `^`, `&`, `==`/`!=`, `<`/`<=`/`>`/`>=`, `<<`/`>>`, `+`/`-`, `*`/`/`/`%`, unary `-`/`!`/`&`/`&mut`, `as` casts, postfix calls/indexing/field access.
+
+- Arithmetic `+ - * / %` requires both operands to have the same numeric type; an unsuffixed literal on the right is coerced to the left type.
+- Integer `/`, `%`, and compound `/=`/`%=` guard against zero divisor and `MIN / -1` signed overflow; failures print a bounds-check message and exit.
+- Shift counts are checked: counts `< 0` or `>= bit width` abort with a diagnostic message.
+- Integer `+`, `-`, `*` use two's-complement wrapping; FLUX does not trap on signed overflow. Only division/remainder and shifts are guarded.
+- Comparisons require matching operand types; results are `bool`.
+- `as` casts between scalars, bool, and raw pointers. Reference-to-raw-pointer cast is allowed only directly on a borrow expression inside `as` (`&x as *T`). Float-to-integer and integer-to-float casts follow LLVM truncation/conversion rules.
+- Field access `p.x` peels references automatically for reading. Indexing `v[i]` works on arrays, `Vec<T>`, and GPU slices. The index may be any integer type; arrays and `Vec` bounds-check and abort on out-of-range (negative signed indices become huge unsigned and fail).
+- No tuple expressions, no string formatting macros, no operator overloading, no `impl` methods.
+
+## Control flow
+
+```flux
+if cond { ... } else if other { ... } else { ... }
+let y = if cond { 1 } else { 2 }; // both branches must match
+while cond { ... }
+for i in 0..n { ... }            // i is immutable; bounds must be integer, matching types
+loop { if done { break; } }
+return expr;
+break;
+continue;
+```
+
+`if` without `else` has unit type and requires unit branches. `if` with both branches can produce a value. `break`/`continue` are only valid in loops. `for` evaluates the end bound once before the loop. A literal start bound (`0`) takes the end bound's integer type; otherwise both bounds must have the same integer type. The loop variable is not mutable.
+
+## Functions, generics, and comptime
+
+- Functions are checked and compiled per concrete instantiation. Generic functions `fn add<T>(a: T, b: T) -> T` are monomorphized for each type used. Type arguments are given with turbofish `add::<i64>(1, 2)` or inferred from argument types. There are no trait bounds: a generic body is checked against each concrete instantiation, so `+` works for types that support `+`.
+- Generic structs `struct Pair<T> { a: T, b: T }` are monomorphized: `Pair::<i64> { a: 1, b: 2 }` or by expected type from a `let` annotation/function parameter.
+- `comptime fn` calls and pure constant expressions are evaluated by FLUX's own constant evaluator for `const` declarations, array lengths, and repeat counts `[value; N]`. Comptime functions support parameters, arithmetic, comparisons, `if`/`else`, and recursion. The evaluator has a step budget to stop runaway evaluation.
+- Functions without an explicit return type return `()`; falling off the end is allowed only for unit functions. Missing a return value in a non-unit function is a compile error.
+- No closures, function pointers as values, variadics, default arguments, or overloading.
+
+## Structs
+
+```flux
+struct Point { x: i64, y: i64 }
+let mut p = Point { x: 3, y: 4 };
+p.x = 10;
+let Line { ... } // no destructuring
+```
+
+All fields must be initialized exactly once in a struct literal; field order does not matter; missing/unknown/duplicate fields are errors. Struct values are aggregates in memory; passing by value copies `Copy` structs, moves non-`Copy` structs, and callee parameters are immutable. Fields are read/written with `.field`; nested field access works.
+
+## Generics restrictions
+
+- Generic instantiations share no runtime code; each instantiation is a separate function/struct.
+- Type parameters can appear in parameter types, return types, local type annotations, struct fields, `Vec<T>`, arrays, and references.
+- Only `E` in `Vec`, `GpuBuf`, `Task`, struct, array, reference and pointer types are supported; no higher-kinded types, associated types, or const generics beyond array length expressions.
+
+## Ownership and moves
+
+- `Copy` types: scalars, `bool`, `str`, raw pointers, shared references `&T`, arrays of `Copy`, structs whose fields are all `Copy`.
+- Move-only types: `String`, `Vec<T>`, `Task<T>`, `GpuBuf<T>`, `&mut T`, slices, arrays/structs containing any move-only type.
+- Assigning a move-only value to a new binding, passing it by value, returning it, or storing it in an aggregate moves it. Using a moved binding afterwards is a compile error. Reinitializing a moved mutable binding is allowed when the borrow checker can track it locally.
+- `Vec`, `String`, and `GpuBuf` free their resources at end of scope, on early `return`, and along drop-flag-aware branches. Element destructors for `Vec<T>`, arrays, and structs run on drop. `join` consumes a `Task<T>` and retrieves its result.
+- Arrays of owned values are built with array literals (`[a, b]`) and drop each element. The repeat form `[value; N]` requires a `Copy` element type in v0.1; repeating a non-`Copy` value such as `String` or `Vec` is a compile error because it would share one owned buffer between elements.
+- Raw pointers are not tracked by the borrow checker after creation; dereferencing them is `unsafe` and the programmer is responsible for validity.
+
+## Borrow checker
+
+The checker is deliberately simple and conservative: loans last until the end of the lexical scope (no non-lexical lifetimes yet).
+
+- A borrow `&place` / `&mut place` can only be used directly as a `let` initializer, a call argument, or on the left of a cast to a raw pointer.
+- While a place has an active shared loan, mutating it is an error. While it has an active mutable loan, both mutating it and creating another loan are errors.
+- Borrowing a moved value or mutating through a shared reference is an error.
+- References cannot escape a function, be stored in fields/arrays/`Vec`, or be borrowed again.
+- `&mut` handles are move-only to prevent duplicating unique access.
+- Reference parameters are immutable bindings; mutating through `&mut T` is allowed for fields/indexed places of the pointee, and kernel `&mut [T]` slices can be assigned.
+- To let a kernel or `gpu.write` mutate a `GpuBuf`, its binding must be declared `let mut`.
+
+Compile-fail tests in [tests/compile_fail](../tests/compile_fail) demonstrate use-after-move, double mutable borrow, mutation while borrowed, `unsafe` requirements, and GPU `f64` rejection.
+
+## `unsafe` and FFI
+
+```flux
+unsafe {
+    ptr_write(p, 42);
+    println(ptr_read(p));
+}
+```
+
+- `ptr_read(ptr)` and `ptr_write(ptr, value)` require `unsafe` and operate only on primitive scalar pointees (`bool`, integers, floats).
+- `ptr_read` needs `*T` or `*mut T`; `ptr_write` needs `*mut T`; optional type arguments are checked against the pointee type.
+- `extern "C" fn name(params) -> Ret;` may only use scalar, raw pointer, and unit ABI types. Calling an `extern "C"` function requires an `unsafe` block. `abs`/`llabs` from libc are used in examples.
+- `unsafe` does not disable the type checker; `unsafe` blocks cannot return references.
+
+## Built-in functions and methods
+
+Builtins (not user-definable; reserved names):
+
+| Call | Effect |
+|---|---|
+| `vec_new::<T>()` | New empty `Vec<T>` |
+| `vec_with_capacity::<T>(n)` | New `Vec<T>` with capacity `n` (`usize`-like integer) |
+| `string_new()` | Empty `String` |
+| `string_from(s)` | `String` copied from `str` |
+| `print(x)`, `println(x)` | Write one value (`bool`, integers, floats, `str`, `String`) to stdout; `println` adds `\n`. No varargs/formatting. |
+| `ptr_read(p)`, `ptr_write(p, v)` | Raw pointer access; `unsafe` only |
+| `exit(code: i32)` | Flush and exit process; type `!` |
+| `join(task)` | Wait for a spawned task and return `T`; consumes `Task<T>` |
+| `time_ns()` | Monotonic-ish wall clock nanoseconds (`i64`) |
+| `threads()` | Worker thread count (`usize`) |
+
+Methods (built-in only):
+
+- `.len()` on `Vec<T>`, `String`, `str`, arrays, and GPU slices (in kernels)
+- `.push(x)` on `Vec<T>`; mutable receiver required
+- `.push_str(s)` on `String`; mutable receiver required
+- `.to_string()` on `str` (also through `&str`)
+
+`println` supports a single argument. There is no `print` formatting syntax, no string concatenation operator, no `.pop()`, `.clear()`, `.get()`, iteration protocol, or indexing of strings.
+
+## Concurrency
+
+```flux
+fn square(x: i64) -> i64 { return x * x; }
+let t = spawn square(12);
+let r = join(t);
+```
+
+- `spawn f(args...)` calls a non-generic FLUX function with `Copy` scalar arguments and a `Copy` scalar return type. The call is queued to a work-stealing pool; the task begins concurrently.
+- `join(t)` waits and returns the result. The task handle is consumed. A spawned function may itself spawn and join other tasks; `join` helps run queued work while waiting, so nested spawn/join completes. Unjoined task handles leak their allocation because `Task<T>` has no destructor yet.
+- The pool is created lazily on first `spawn`/`threads()` with one worker per CPU (up to a fixed cap) using pthreads; work-stealing deques plus a global queue.
+- There are no channels, mutexes, atomics, `async`/`await`, or shared-memory APIs beyond raw pointers in `unsafe` (data races are the programmer's responsibility there).
+
+## GPU subset
+
+See [GPU.md](GPU.md) for the full description. In short:
+
+- Kernel: `gpu fn name(slice params..., scalar params...) { ... }`, slice types `&[f32]`, `&mut [f32]`, `&[i32]`, `&mut [i32]`.
+- Inside kernels only scalars, slice indexing/length, arithmetic, casts, `let`, assignment, `if`/`else`, `while`, `for`, `loop`, `break`/`continue`, `return`, `gpu.thread_id()` are supported. Calls to normal functions, structs, `Vec`, `String`, nested blocks as expressions, and non-unit `if` expressions are rejected.
+- `gpu.alloc::<f32|i32>(len, fill)`, `gpu.launch(kernel, args...)`, `gpu.read(buf, i)`, `gpu.write(buf, i, v)`, `gpu.sync()`, `gpu.available()` are host-side only. `gpu.alloc` checks `len * element_size` overflow, stores the element count with the buffer, and host `gpu.read`/`gpu.write`/fill check indices against that stored count; out-of-range host access is a fatal runtime error, not memory access beyond the buffer.
+- Element type `f64` is rejected because Metal on Apple Silicon does not support `double`.
+
+## Not supported yet
+
+Enums and `match`; traits, interfaces, and generic bounds; closures and function values; user-defined `impl` methods; modules, imports, visibility; `for` over iterators or ranges as values; tuple types; enums with payloads; pattern matching/destructuring; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/time APIs (only `time_ns`); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; incremental compilation or package manager; threads/channels beyond `spawn`/`join`.

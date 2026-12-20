@@ -1,0 +1,218 @@
+{
+  "benchmarks": {
+    "fib": {
+      "flux": {
+        "output": "39088169",
+        "median_ms": 100.896,
+        "min_ms": 100.622,
+        "max_ms": 101.771,
+        "compile_s": 0.049,
+        "peak_rss_bytes": 1671168,
+        "binary_bytes": 54304,
+        "runs_ms": [
+          101.771,
+          100.622,
+          101.201,
+          100.666,
+          100.896
+        ]
+      },
+      "rust": {
+        "output": "39088169",
+        "median_ms": 100.883,
+        "min_ms": 100.058,
+        "max_ms": 101.607,
+        "compile_s": 0.105,
+        "peak_rss_bytes": 1851392,
+        "binary_bytes": 436640,
+        "runs_ms": [
+          100.928,
+          100.058,
+          100.883,
+          100.136,
+          101.607
+        ]
+      },
+      "c": {
+        "output": "39088169",
+        "median_ms": 104.022,
+        "min_ms": 102.615,
+        "max_ms": 105.831,
+        "compile_s": 0.054,
+        "peak_rss_bytes": 1671168,
+        "binary_bytes": 33440,
+        "runs_ms": [
+          105.831,
+          104.022,
+          104.27,
+          102.615,
+          103.664
+        ]
+      },
+      "cpp": {
+        "output": "39088169",
+        "median_ms": 104.29,
+        "min_ms": 102.777,
+        "max_ms": 106.232,
+        "compile_s": 0.053,
+        "peak_rss_bytes": 1671168,
+        "binary_bytes": 33440,
+        "runs_ms": [
+          104.427,
+          106.232,
+          104.29,
+          102.963,
+          102.777
+        ]
+      }
+    },
+    "sieve": {
+      "flux": {
+        "output": "348513",
+        "median_ms": 26.062,
+        "min_ms": 24.09,
+        "max_ms": 29.263,
+        "compile_s": 0.046,
+        "peak_rss_bytes": 21725184,
+        "binary_bytes": 54296,
+        "runs_ms": [
+          29.263,
+          25.695,
+          27.125,
+          24.09,
+          26.532,
+          24.168,
+          26.062
+        ]
+      },
+      "rust": {
+        "output": "348513",
+        "median_ms": 18.832,
+        "min_ms": 17.373,
+        "max_ms": 21.112,
+        "compile_s": 0.097,
+        "peak_rss_bytes": 21889024,
+        "binary_bytes": 436984,
+        "runs_ms": [
+          20.929,
+          21.112,
+          19.846,
+          18.027,
+          18.832,
+          17.373,
+          17.501
+        ]
+      },
+      "c": {
+        "output": "348513",
+        "median_ms": 16.54,
+        "min_ms": 15.947,
+        "max_ms": 18.518,
+        "compile_s": 0.061,
+        "peak_rss_bytes": 21692416,
+        "binary_bytes": 33576,
+        "runs_ms": [
+          18.518,
+          15.947,
+          16.32,
+          16.696,
+          16.237,
+          16.741,
+          16.54
+        ]
+      },
+      "cpp": {
+        "output": "348513",
+        "median_ms": 17.572,
+        "min_ms": 16.756,
+        "max_ms": 20.195,
+        "compile_s": 0.337,
+        "peak_rss_bytes": 21692416,
+        "binary_bytes": 33576,
+        "runs_ms": [
+          20.195,
+          18.283,
+          18.434,
+          17.572,
+          17.073,
+          16.816,
+          16.756
+        ]
+      }
+    },
+    "matmul": {
+      "flux": {
+        "output": "63691599",
+        "median_ms": 14.24,
+        "min_ms": 13.169,
+        "max_ms": 17.582,
+        "compile_s": 0.049,
+        "peak_rss_bytes": 3309568,
+        "binary_bytes": 54296,
+        "runs_ms": [
+          17.582,
+          15.426,
+          14.24,
+          14.093,
+          13.169
+        ]
+      },
+      "rust": {
+        "output": "63691599",
+        "median_ms": 6.586,
+        "min_ms": 5.702,
+        "max_ms": 7.862,
+        "compile_s": 0.118,
+        "peak_rss_bytes": 3457024,
+        "binary_bytes": 436984,
+        "runs_ms": [
+          7.862,
+          6.876,
+          6.23,
+          6.586,
+          5.702
+        ]
+      },
+      "c": {
+        "output": "63691599",
+        "median_ms": 6.969,
+        "min_ms": 5.822,
+        "max_ms": 9.499,
+        "compile_s": 0.059,
+        "peak_rss_bytes": 3260416,
+        "binary_bytes": 33560,
+        "runs_ms": [
+          9.499,
+          8.174,
+          6.969,
+          6.921,
+          5.822
+        ]
+      },
+      "cpp": {
+        "output": "63691599",
+        "median_ms": 6.737,
+        "min_ms": 5.53,
+        "max_ms": 9.827,
+        "compile_s": 0.25,
+        "peak_rss_bytes": 3260416,
+        "binary_bytes": 33720,
+        "runs_ms": [
+          9.827,
+          7.387,
+          6.737,
+          6.624,
+          5.53
+        ]
+      }
+    }
+  },
+  "system": {
+    "platform": "darwin",
+    "fluxc": "fluxc 0.1.0",
+    "uname": "Darwin Kanishks-MacBook-Pro.local 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:43:44 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8122 arm64",
+    "cpu": "Apple M3",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.4.1.1)"
+  }
+}

@@ -1,0 +1,145 @@
+# FLUX
+
+**FLUX is an experimental systems programming language and compiler written from scratch.** It aims at fast native code, real GPU compute, low memory use, compile-time evaluation, and memory safety with an explicit `unsafe` boundary.
+
+Version: **0.1.0** (December 2026). This is a working foundation, not a production-ready language. Everything below marked "implemented" was compiled and run on the test machine; items under "not yet" are not implemented.
+
+## From scratch, honestly
+
+The compiler (`fluxc`) has its own:
+
+- lexer, parser, AST, and source spans
+- type checker with generic monomorphization and compile-time function evaluation
+- ownership, move, drop, and lexical borrow checker
+- typed SSA intermediate representation (IR)
+- optimizer passes (constant folding, algebraic simplification, mem2reg, DCE, CSE, inlining, LICM, CFG cleanup, IR verifier)
+- LLVM IR emitter for CPU code
+- Metal Shading Language (MSL) emitter for GPU kernels
+- command-line driver
+- C runtime and Objective-C Metal bridge
+
+FLUX is **not** a wrapper around Rust, a Rust transpiler, or a modified Rust compiler. For the first CPU backend, FLUX's own IR is lowered to textual LLVM IR, and the system `clang` is used for LLVM optimization, object code, and linking. On GPU programs, `clang` links Foundation/Metal and FLUX compiles MSL kernels at runtime with the Metal framework because the optional Metal command-line toolchain is not installed on this machine.
+
+## Status
+
+| Area | State |
+|---|---|
+| Functions, recursion, `let`/`let mut`, `if`/`else`, `while`, `for a..b`, `loop`, `break`, `continue`, `return` | Implemented and tested |
+| Types: `bool`, `i32`, `i64`, `u64`, `usize`, `f32`, `f64`, `str`, `String`, `Vec<T>`, arrays `[T; N]`, structs, raw pointers `*T`/`*mut T`, references `&T`/`&mut T`, `Task<T>`, `GpuBuf<T>` | Implemented; see limits in [docs/LANGUAGE.md](docs/LANGUAGE.md) |
+| Generic functions and structs (monomorphized), explicit turbofish or inferred type parameters | Implemented and tested |
+| `comptime fn`, `const`, compile-time array lengths | Implemented and tested |
+| Ownership: move semantics, destructors for `Vec`/`String`/`GpuBuf`, drop flags, use-after-move errors | Implemented and tested |
+| Borrow checker: lexical loans, double-mutable-borrow and mutate-while-borrowed errors | Implemented and tested; intentionally conservative |
+| Memory safety: bounds checks, division/remainder guards, shift-count guards, GPU host read/write bounds and allocation-overflow checks, raw pointers only via `unsafe` | Implemented and tested |
+| `unsafe { ... }`, `ptr_read`, `ptr_write`, `extern "C"` calls | Implemented and tested |
+| `spawn`/`join`, `threads()`, `time_ns()` with a work-stealing pthread pool | Implemented and tested |
+| GPU kernels (`gpu fn`), `gpu.alloc::<T>`, `gpu.launch`, `gpu.read`, `gpu.write`, `gpu.sync`, `gpu.available`, `gpu.thread_id` | Implemented and tested on the real Apple M3 GPU via Metal; elements `f32` and `i32` only; host read/write/fill bounds and alloc overflow are checked |
+| Benchmarks against Rust, C, C++ | Implemented; measured results below |
+| Enums, `match`, traits/interfaces, closures, user-defined methods/`impl`, modules/imports, standard library I/O and process arguments, debug info | **Not implemented** |
+| Non-lexical lifetimes (NLL), returning references, references in fields/arrays/`Vec` | **Not implemented** (rejected with diagnostics) |
+| GPU `f64`, explicit grid/threadgroup controls, MSL compiler CLI, CUDA/other GPU APIs | **Not implemented** (`f64` is rejected because Metal does not support `double`) |
+| Bounds-check elimination, loop optimizations beyond LLVM, auto-vectorization pass in `fluxc` | **Not implemented yet** |
+| Linux/x86-64 support | Code paths exist, but only arm64 macOS was built and tested |
+
+## Quick start
+
+Requirements on macOS: Rust/Cargo, `clang`, and the Xcode SDK frameworks for GPU programs. The build also needs `ar` and `pthreads`. GPU programs use Metal at runtime.
+
+```sh
+cargo build --release
+./target/release/fluxc version
+./target/release/fluxc run examples/hello.flux
+./target/release/fluxc run examples/gpu_add.flux
+```
+
+CLI:
+
+```text
+fluxc check <file.flux> [--opt 0|1|2]
+fluxc build <file.flux> [-o <output>] [--opt 0|1|2] [--emit-llvm] [--emit-msl] [--stats]
+fluxc run <file.flux> [--opt 0|1|2] [--stats] [-- <program args...>]
+fluxc version
+```
+
+Run the tests and benchmarks:
+
+```sh
+python3 tests/run.py        # examples, opt0-vs-opt2, runtime and compile-fail safety tests
+python3 benchmarks/run.py   # builds and times FLUX, Rust, C, C++ versions
+./target/release/fluxc run benchmarks/gpu_bandwidth.flux
+```
+
+## A small FLUX program
+
+```flux
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn sum(p: &Point) -> i64 {
+    return p.x + p.y;
+}
+
+gpu fn add(a: &[f32], b: &[f32], out: &mut [f32]) {
+    let i = gpu.thread_id();
+    if i < a.len() {
+        out[i] = a[i] + b[i];
+    }
+}
+
+fn main() -> i32 {
+    let mut p = Point { x: 3, y: 4 };
+    let mut v = vec_new::<i64>();
+    v.push(10);
+    v.push(20);
+    println(sum(&p));      // 7
+    println(v[0] + v[1]);  // 30
+    return 0;
+}
+```
+
+See [examples/](examples/) for working programs, including [`gpu_add.flux`](examples/gpu_add.flux), [`threads.flux`](examples/threads.flux), [`borrow_refs.flux`](examples/borrow_refs.flux), [`comptime.flux`](examples/comptime.flux), [`vec_push_alias.flux`](examples/vec_push_alias.flux), and [`owned_array.flux`](examples/owned_array.flux).
+
+## Benchmarks (measured on this machine)
+
+Machine: Apple M3, 8 GB unified memory, 8 CPU cores (4P + 4E), 10-core GPU, macOS 27.2.0 (Darwin 27.2.0), `rustc 1.100.1`, Apple `clang 21.0.0`. FLUX and Rust were built with `-O2`-class optimization; C/C++ with `clang -O2`. Each number is the median wall time of repeated process runs; all variants print the same verified output. Full data and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md), raw data: [benchmarks/results/latest.json](benchmarks/results/latest.json).
+
+| Benchmark | FLUX | Rust | C | C++ |
+|---|---:|---:|---:|---:|
+| `fib(38)` recursive (`i64`) | 100.9 ms | 100.9 ms | 104.0 ms | 104.3 ms |
+| Sieve of Eratosthenes to 5,000,000 (`Vec<i32>`) | 26.1 ms | 18.8 ms | 16.5 ms | 17.6 ms |
+| 256×256 `f64` matrix multiply (`Vec<f64>`) | 14.2 ms | 6.6 ms | 7.0 ms | 6.7 ms |
+
+| Benchmark | FLUX compile | Rust compile | FLUX peak RSS | Rust peak RSS | FLUX binary | Rust binary |
+|---|---:|---:|---:|---:|---:|---:|
+| `fib` | 0.049 s | 0.105 s | 1.67 MB | 1.85 MB | 54 KB | 437 KB |
+| `sieve` | 0.046 s | 0.097 s | 21.7 MB | 21.9 MB | 54 KB | 437 KB |
+| `matmul` | 0.049 s | 0.118 s | 3.3 MB | 3.5 MB | 54 KB | 437 KB |
+
+**What this means:** FLUX currently ties Rust on the call-heavy `fib` benchmark and uses comparable or slightly lower memory. It is slower than Rust on the array/vector loops (`sieve` about 1.38× slower, `matmul` about 2.16× slower) because every `Vec` index carries a bounds check and the current optimizer has no bounds-check elimination or loop-vectorization pass. FLUX compiles these small programs faster than `rustc` and produces much smaller binaries. **We do not claim FLUX outperforms Rust overall yet.** Closing the bounds-checked-loop gap is the top performance item on the roadmap.
+
+Real GPU result on the same machine: `examples/gpu_add.flux` computes float vector add, SAXPY with an `f32` scalar argument, and `i32` scaling on the M3 GPU and prints `3, 3, 10.5, 7, 42`. A 16,777,216-element `f32` vector-add loop (20 launches, 64 MB per buffer) took 57.2–60.1 ms across three runs, about 67–70 GB/s effective bandwidth including launch/sync overhead (`benchmarks/gpu_bandwidth.flux`).
+
+## Repository layout
+
+```text
+src/            fluxc compiler (lexer, parser, sema, borrow, IR, opt, LLVM and MSL emitters, driver)
+runtime/        C runtime (flux_rt.c) and Objective-C Metal bridge (flux_metal.m)
+examples/       working FLUX programs
+tests/          example runner, opt0-vs-opt2 checks, runtime-fail/GPU tests, compile-fail safety tests
+benchmarks/     FLUX/Rust/C/C++ benchmark sources, runner, and recorded results
+docs/           language, architecture, GPU, benchmarks, and roadmap documentation
+```
+
+## Documentation
+
+- [docs/LANGUAGE.md](docs/LANGUAGE.md) — syntax, types, ownership, builtins, GPU restrictions
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — compiler pipeline, IR, optimizer, runtime ABI
+- [docs/GPU.md](docs/GPU.md) — real Metal execution model and supported kernel subset
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — methodology, full results, analysis
+- [docs/ROADMAP.md](docs/ROADMAP.md) — what is needed to beat Rust safely
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

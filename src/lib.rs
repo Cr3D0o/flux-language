@@ -1,0 +1,14 @@
+pub mod ast;
+pub mod borrow;
+pub mod consteval;
+pub mod diag;
+pub mod driver;
+pub mod ir;
+pub mod layout;
+pub mod lexer;
+pub mod llvm;
+pub mod lower;
+pub mod metal;
+pub mod opt;
+pub mod parser;
+pub mod sema;

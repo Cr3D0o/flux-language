@@ -1,0 +1,22 @@
+[package]
+name = "fluxc"
+version = "0.1.0"
+edition = "2021"
+description = "FLUX: an independent systems programming language and compiler"
+license = "Apache-2.0"
+repository = "https://github.com/Cr3D0o/flux-language"
+build = "build.rs"
+
+[[bin]]
+name = "fluxc"
+path = "src/main.rs"
+
+[lib]
+name = "fluxc"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true

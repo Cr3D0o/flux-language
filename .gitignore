@@ -1,0 +1,9 @@
+/target
+/build
+*.o
+*.a
+*.out
+*.dSYM/
+.DS_Store
+benchmarks/results/raw/
+benchmarks/build/

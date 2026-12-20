@@ -1,0 +1,2141 @@
+use std::collections::HashMap;
+
+use crate::ast::*;
+use crate::consteval::ConstVal;
+use crate::diag::{CompileError, Span};
+use crate::ir::{
+    BinOp as IrBinOp, BlockId, CastOp, CmpOp, Const, Inst, IrBlock, IrFunction, IrModule, IrParam, IrTy, Operand, Term,
+    UnOp as IrUnOp, Val,
+};
+use crate::layout::{align_of, field_offset, is_aggregate, layout, needs_drop, size_of};
+use crate::sema::*;
+
+#[derive(Clone, Debug)]
+pub struct PendingOutline {
+    pub name: String,
+    pub target_fn: String,
+    pub arg_tys: Vec<Ty>,
+    pub ret_ty: Ty,
+}
+
+#[derive(Clone)]
+struct BindingLoc {
+    ptr: Val,
+    ty: Ty,
+    flag: Option<Val>,
+    #[allow(dead_code)]
+    mutable: bool,
+}
+
+#[derive(Clone)]
+struct Cleanup {
+    ptr: Val,
+    ty: Ty,
+    flag: Val,
+}
+
+#[derive(Clone, Copy)]
+enum Owner {
+    None,
+    Binding(BindingId),
+    Flag(Val),
+}
+
+#[derive(Clone)]
+struct Place {
+    ptr: Val,
+    ty: Ty,
+    owner: Owner,
+}
+
+enum Value {
+    Unit,
+    Scalar(Operand, IrTy),
+    Place(Place),
+}
+
+struct LoopCtx {
+    break_bb: BlockId,
+    continue_bb: BlockId,
+    cleanup_depth: usize,
+}
+
+struct BlockOutcome {
+    value: Option<Value>,
+    terminated: bool,
+}
+
+pub fn lower_program(checked: &CheckedProgram, msl_source: Option<String>) -> Result<IrModule, CompileError> {
+    let mut module = IrModule::new();
+    module.msl_source = msl_source;
+    module.kernel_count = checked.kernels.len();
+    let mut outlines: Vec<PendingOutline> = Vec::new();
+    for idx in 0..checked.functions.len() {
+        if checked.functions[idx].body.is_some() {
+            let f = lower_function(checked, idx, &mut module, &mut outlines)?;
+            module.functions.push(f);
+        }
+    }
+    let mut cursor = 0usize;
+    while cursor < outlines.len() {
+        let spec = outlines[cursor].clone();
+        cursor += 1;
+        let f = lower_outline(checked, &spec, &mut module, &mut outlines)?;
+        module.functions.push(f);
+    }
+    Ok(module)
+}
+
+fn ir_scalar_ty(ty: &Ty) -> Option<IrTy> {
+    Some(match ty {
+        Ty::Bool => IrTy::Bool,
+        Ty::I32 => IrTy::I32,
+        Ty::I64 | Ty::U64 | Ty::Usize => IrTy::I64,
+        Ty::F32 => IrTy::F32,
+        Ty::F64 => IrTy::F64,
+        Ty::Ref(_, _) | Ty::Ptr(_, _) => IrTy::Ptr,
+        _ => return None,
+    })
+}
+
+fn scalar_size_align(ty: &Ty) -> (u64, u64) {
+    match ty {
+        Ty::Bool => (1, 1),
+        Ty::I32 | Ty::F32 => (4, 4),
+        Ty::I64 | Ty::U64 | Ty::Usize | Ty::F64 | Ty::Ref(_, _) | Ty::Ptr(_, _) => (8, 8),
+        _ => (8, 8),
+    }
+}
+
+struct FnLower<'a> {
+    checked: &'a CheckedProgram,
+    module: &'a mut IrModule,
+    outlines: &'a mut Vec<PendingOutline>,
+    name: String,
+    ret_ty: Ty,
+    sret: Option<Val>,
+    is_main: bool,
+    next_val: Val,
+    blocks: Vec<IrBlock>,
+    cur: Option<BlockId>,
+    allocas: Vec<Inst>,
+    cleanup_scopes: Vec<Vec<Cleanup>>,
+    binding_locs: HashMap<BindingId, BindingLoc>,
+    loop_stack: Vec<LoopCtx>,
+}
+
+impl<'a> FnLower<'a> {
+    fn new(checked: &'a CheckedProgram, module: &'a mut IrModule, outlines: &'a mut Vec<PendingOutline>, name: String, ret_ty: Ty, is_main: bool) -> Self {
+        let blocks = vec![IrBlock { id: 0, insts: Vec::new(), term: Term::Unreachable }];
+        Self {
+            checked,
+            module,
+            outlines,
+            name,
+            ret_ty,
+            sret: None,
+            is_main,
+            next_val: 0,
+            blocks,
+            cur: Some(0),
+            allocas: Vec::new(),
+            cleanup_scopes: Vec::new(),
+            binding_locs: HashMap::new(),
+            loop_stack: Vec::new(),
+        }
+    }
+
+    fn fresh(&mut self) -> Val {
+        let v = self.next_val;
+        self.next_val += 1;
+        v
+    }
+
+    fn new_block(&mut self) -> BlockId {
+        let id = self.blocks.len() as BlockId;
+        self.blocks.push(IrBlock { id, insts: Vec::new(), term: Term::Unreachable });
+        id
+    }
+
+    fn switch(&mut self, bb: BlockId) {
+        self.cur = Some(bb);
+    }
+
+    fn emit(&mut self, inst: Inst) {
+        if let Some(b) = self.cur {
+            self.blocks[b as usize].insts.push(inst);
+        }
+    }
+
+    fn terminate(&mut self, term: Term) {
+        if let Some(b) = self.cur.take() {
+            self.blocks[b as usize].term = term;
+        }
+    }
+
+    fn new_alloca(&mut self, size: u64, align: u64, scalar: Option<IrTy>) -> Val {
+        let dst = self.fresh();
+        let (s, a) = if scalar.is_some() { (size.max(1), align.max(1)) } else { (size.max(1), align.max(1)) };
+        self.allocas.push(Inst::Alloca { dst, size: s, align: a, scalar });
+        dst
+    }
+
+    fn new_flag(&mut self, initial: i64) -> Val {
+        let slot = self.new_alloca(8, 8, Some(IrTy::I64));
+        self.store(Operand::Val(slot), Operand::int(initial as i128), IrTy::I64);
+        slot
+    }
+
+    fn load(&mut self, ptr: Operand, ty: IrTy) -> Val {
+        let dst = self.fresh();
+        self.emit(Inst::Load { dst, ptr, ty });
+        dst
+    }
+
+    fn store(&mut self, ptr: Operand, val: Operand, ty: IrTy) {
+        self.emit(Inst::Store { ptr, val, ty });
+    }
+
+    fn load_i64(&mut self, ptr: Val, offset: u64) -> Val {
+        let p = self.addr(ptr, offset);
+        self.load(Operand::Val(p), IrTy::I64)
+    }
+
+    fn store_i64(&mut self, ptr: Val, offset: u64, val: Operand) {
+        let p = self.addr(ptr, offset);
+        self.store(Operand::Val(p), val, IrTy::I64);
+    }
+
+    fn addr(&mut self, base: Val, offset: u64) -> Val {
+        if offset == 0 {
+            return base;
+        }
+        let dst = self.fresh();
+        self.emit(Inst::Addr { dst, base: Operand::Val(base), offset });
+        dst
+    }
+
+    fn addr_index(&mut self, base: Operand, index: Operand, stride: u64) -> Val {
+        let dst = self.fresh();
+        self.emit(Inst::AddrIndex { dst, base, index, stride });
+        dst
+    }
+
+    fn bin(&mut self, op: IrBinOp, lhs: Operand, rhs: Operand, ty: IrTy) -> Operand {
+        let dst = self.fresh();
+        self.emit(Inst::Bin { dst, op, lhs, rhs, ty });
+        Operand::Val(dst)
+    }
+
+    fn un(&mut self, op: IrUnOp, val: Operand, ty: IrTy) -> Operand {
+        let dst = self.fresh();
+        self.emit(Inst::Un { dst, op, val, ty });
+        Operand::Val(dst)
+    }
+
+    fn cmp(&mut self, op: CmpOp, lhs: Operand, rhs: Operand, ty: IrTy) -> Operand {
+        let dst = self.fresh();
+        self.emit(Inst::Cmp { dst, op, lhs, rhs, ty });
+        Operand::Val(dst)
+    }
+
+    fn cast(&mut self, op: CastOp, val: Operand, from: IrTy, to: IrTy) -> Operand {
+        let dst = self.fresh();
+        self.emit(Inst::Cast { dst, op, val, from, to });
+        Operand::Val(dst)
+    }
+
+    fn bitcast(&mut self, val: Operand, from: IrTy, to: IrTy) -> Operand {
+        let dst = self.fresh();
+        self.emit(Inst::BitCast { dst, val, from, to });
+        Operand::Val(dst)
+    }
+
+    fn memcpy(&mut self, dst: Val, src: Val, size: u64) {
+        if size > 0 {
+            self.emit(Inst::Memcpy { dst: Operand::Val(dst), src: Operand::Val(src), size });
+        }
+    }
+
+    fn extern_call(&mut self, name: &str, params: Vec<IrTy>, sig_ret: IrTy, args: Vec<Operand>, ret: IrTy) -> Option<Val> {
+        self.module.declare_extern(name, params, sig_ret);
+        let dst = if ret == IrTy::Unit { None } else { Some(self.fresh()) };
+        self.emit(Inst::Call { dst, callee: name.to_string(), args, ret });
+        dst
+    }
+
+    fn decl_runtime(&mut self, name: &str, params: Vec<IrTy>, ret: IrTy) {
+        self.module.declare_extern(name, params, ret);
+    }
+
+    fn as_scalar(v: Value) -> Result<(Operand, IrTy), CompileError> {
+        match v {
+            Value::Scalar(op, ty) => Ok((op, ty)),
+            _ => Err(CompileError::new("internal lowering error: expected a scalar value", Span::default())),
+        }
+    }
+
+    fn as_place(v: Value) -> Result<Place, CompileError> {
+        match v {
+            Value::Place(p) => Ok(p),
+            _ => Err(CompileError::new("internal lowering error: expected an aggregate value in memory", Span::default())),
+        }
+    }
+
+    fn alloc_scalar_slot(&mut self, ty: &Ty) -> Val {
+        let (sz, al) = scalar_size_align(ty);
+        let irty = ir_scalar_ty(ty).unwrap_or(IrTy::I64);
+        self.new_alloca(sz, al, Some(irty))
+    }
+
+    fn load_scalar_at(&mut self, ptr: Val, ty: &Ty) -> Value {
+        match ir_scalar_ty(ty) {
+            Some(irty) => Value::Scalar(Operand::Val(self.load(Operand::Val(ptr), irty)), irty),
+            None => Value::Unit,
+        }
+    }
+
+    fn store_scalar_at(&mut self, ptr: Val, val: Operand, irty: IrTy) {
+        self.store(Operand::Val(ptr), val, irty);
+    }
+
+    // ------------------------------------------------------------- allocation
+
+    fn make_temp(&mut self, ty: &Ty) -> Place {
+        let (sz, al) = if is_aggregate(ty) {
+            (size_of(ty, &self.checked.structs), align_of(ty, &self.checked.structs))
+        } else {
+            scalar_size_align(ty)
+        };
+        let ptr = self.new_alloca(sz.max(1), al.max(1), None);
+        if needs_drop(ty, &self.checked.structs) {
+            let flag = self.new_flag(1);
+            self.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr, ty: ty.clone(), flag });
+            Place { ptr, ty: ty.clone(), owner: Owner::Flag(flag) }
+        } else {
+            Place { ptr, ty: ty.clone(), owner: Owner::None }
+        }
+    }
+
+    fn make_temp_with_zero_flag(&mut self, ty: &Ty) -> (Val, Option<Val>) {
+        let (sz, al) = (size_of(ty, &self.checked.structs), align_of(ty, &self.checked.structs));
+        let ptr = self.new_alloca(sz.max(1), al.max(1), None);
+        let flag = if needs_drop(ty, &self.checked.structs) { Some(self.new_flag(0)) } else { None };
+        (ptr, flag)
+    }
+
+    fn register_escaped_temp(&mut self, ptr: Val, ty: &Ty) -> Place {
+        if needs_drop(ty, &self.checked.structs) {
+            let flag = self.new_flag(1);
+            self.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr, ty: ty.clone(), flag });
+            Place { ptr, ty: ty.clone(), owner: Owner::Flag(flag) }
+        } else {
+            Place { ptr, ty: ty.clone(), owner: Owner::None }
+        }
+    }
+
+    fn kill_place(&mut self, p: &Place) {
+        match p.owner {
+            Owner::Binding(bid) => {
+                if let Some(flag) = self.binding_locs.get(&bid).and_then(|l| l.flag) {
+                    self.store(Operand::Val(flag), Operand::int(0), IrTy::I64);
+                }
+            }
+            Owner::Flag(flag) => {
+                self.store(Operand::Val(flag), Operand::int(0), IrTy::I64);
+            }
+            Owner::None => {}
+        }
+    }
+
+    fn mark_owner_alive(&mut self, p: &Place) {
+        match p.owner {
+            Owner::Binding(bid) => {
+                if let Some(flag) = self.binding_locs.get(&bid).and_then(|l| l.flag) {
+                    self.store(Operand::Val(flag), Operand::int(1), IrTy::I64);
+                }
+            }
+            Owner::Flag(flag) => {
+                self.store(Operand::Val(flag), Operand::int(1), IrTy::I64);
+            }
+            Owner::None => {}
+        }
+    }
+
+    // --------------------------------------------------------------- cleanup
+
+    fn finish_scope(&mut self) {
+        if let Some(entries) = self.cleanup_scopes.pop() {
+            self.emit_cleanup_entries(entries);
+        }
+    }
+
+    fn emit_cleanup_until(&mut self, min_depth: usize) {
+        if self.cur.is_none() {
+            return;
+        }
+        let mut all: Vec<Cleanup> = Vec::new();
+        for sc in self.cleanup_scopes.iter().skip(min_depth).rev() {
+            for c in sc.iter().rev() {
+                all.push(c.clone());
+            }
+        }
+        self.emit_cleanup_entries(all);
+    }
+
+    fn emit_cleanup_entries(&mut self, entries: Vec<Cleanup>) {
+        for c in entries {
+            if self.cur.is_none() {
+                return;
+            }
+            let flagv = self.load(Operand::Val(c.flag), IrTy::I64);
+            let cond = self.cmp(CmpOp::Ne, Operand::Val(flagv), Operand::int(0), IrTy::I64);
+            let drop_bb = self.new_block();
+            let cont_bb = self.new_block();
+            self.terminate(Term::CondBr { cond, t: drop_bb, f: cont_bb });
+            self.switch(drop_bb);
+            self.emit_drop_value(c.ptr, &c.ty);
+            if self.cur.is_some() {
+                self.terminate(Term::Br(cont_bb));
+            }
+            self.switch(cont_bb);
+        }
+    }
+
+    fn emit_drop_value(&mut self, ptr: Val, ty: &Ty) {
+        match ty {
+            Ty::String => {
+                self.extern_call("__flux_string_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(ptr)], IrTy::Unit);
+            }
+            Ty::GpuBuf(_) => {
+                let handle = self.load(Operand::Val(ptr), IrTy::I64);
+                self.extern_call("__flux_gpu_free", vec![IrTy::I64], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
+            }
+            Ty::Vec(elem) => {
+                if needs_drop(elem, &self.checked.structs) {
+                    let len = self.load_i64(ptr, 8);
+                    let data = self.load(Operand::Val(ptr), IrTy::Ptr);
+                    let (esize, _) = (size_of(elem, &self.checked.structs), align_of(elem, &self.checked.structs));
+                    let idx_slot = self.new_alloca(8, 8, Some(IrTy::I64));
+                    self.store(Operand::Val(idx_slot), Operand::int(0), IrTy::I64);
+                    let cond_bb = self.new_block();
+                    let body_bb = self.new_block();
+                    let exit_bb = self.new_block();
+                    self.terminate(Term::Br(cond_bb));
+                    self.switch(cond_bb);
+                    let iv = self.load(Operand::Val(idx_slot), IrTy::I64);
+                    let c = self.cmp(CmpOp::LtU, Operand::Val(iv), Operand::Val(len), IrTy::I64);
+                    self.terminate(Term::CondBr { cond: c, t: body_bb, f: exit_bb });
+                    self.switch(body_bb);
+                    let iv2 = self.load(Operand::Val(idx_slot), IrTy::I64);
+                    let eptr = self.addr_index(Operand::Val(data), Operand::Val(iv2), esize);
+                    self.emit_drop_value(eptr, elem);
+                    if self.cur.is_some() {
+                        let iv3 = self.load(Operand::Val(idx_slot), IrTy::I64);
+                        let next = self.bin(IrBinOp::Add, Operand::Val(iv3), Operand::int(1), IrTy::I64);
+                        self.store(Operand::Val(idx_slot), next, IrTy::I64);
+                        self.terminate(Term::Br(cond_bb));
+                    }
+                    self.switch(exit_bb);
+                }
+                self.extern_call("__flux_vec_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(ptr)], IrTy::Unit);
+            }
+            Ty::Array(elem, n) => {
+                if *n > 0 && needs_drop(elem, &self.checked.structs) {
+                    let esz = size_of(elem, &self.checked.structs);
+                    let idx_slot = self.new_alloca(8, 8, Some(IrTy::I64));
+                    self.store(Operand::Val(idx_slot), Operand::int(0), IrTy::I64);
+                    let cond_bb = self.new_block();
+                    let body_bb = self.new_block();
+                    let exit_bb = self.new_block();
+                    self.terminate(Term::Br(cond_bb));
+                    self.switch(cond_bb);
+                    let iv = self.load(Operand::Val(idx_slot), IrTy::I64);
+                    let c = self.cmp(CmpOp::LtU, Operand::Val(iv), Operand::int(*n as i128), IrTy::I64);
+                    self.terminate(Term::CondBr { cond: c, t: body_bb, f: exit_bb });
+                    self.switch(body_bb);
+                    let iv2 = self.load(Operand::Val(idx_slot), IrTy::I64);
+                    let eptr = self.addr_index(Operand::Val(ptr), Operand::Val(iv2), esz);
+                    self.emit_drop_value(eptr, elem);
+                    if self.cur.is_some() {
+                        let iv3 = self.load(Operand::Val(idx_slot), IrTy::I64);
+                        let next = self.bin(IrBinOp::Add, Operand::Val(iv3), Operand::int(1), IrTy::I64);
+                        self.store(Operand::Val(idx_slot), next, IrTy::I64);
+                        self.terminate(Term::Br(cond_bb));
+                    }
+                    self.switch(exit_bb);
+                }
+            }
+            Ty::Struct(id) => {
+                let inst = &self.checked.structs[*id as usize];
+                let fields = inst.fields.clone();
+                let lay = layout(ty, &self.checked.structs);
+                for (i, (_, fty)) in fields.iter().enumerate() {
+                    if needs_drop(fty, &self.checked.structs) {
+                        let off = lay.fields[i];
+                        let fp = self.addr(ptr, off);
+                        self.emit_drop_value(fp, fty);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // --------------------------------------------------------------- returns
+
+    fn lower_return(&mut self, value: Option<&Expr>) -> Result<Value, CompileError> {
+        if self.cur.is_none() {
+            return Ok(Value::Unit);
+        }
+        match self.ret_ty.clone() {
+            Ty::Unit => {
+                if let Some(e) = value {
+                    self.lower_value(e)?;
+                    if self.cur.is_none() {
+                        return Ok(Value::Unit);
+                    }
+                }
+                self.emit_cleanup_until(0);
+                self.terminate(Term::Return(None));
+            }
+            ref rt if is_aggregate(rt) => {
+                let Some(e) = value else {
+                    return Err(CompileError::new("missing return value", Span::default()));
+                };
+                let v = self.lower_value(e)?;
+                if self.cur.is_none() {
+                    return Ok(Value::Unit);
+                }
+                let p = Self::as_place(v)?;
+                let sret = self.sret.unwrap();
+                let size = size_of(&self.ret_ty, &self.checked.structs);
+                self.memcpy(sret, p.ptr, size);
+                self.kill_place(&p);
+                self.emit_cleanup_until(0);
+                self.terminate(Term::Return(None));
+            }
+            _ => {
+                let Some(e) = value else {
+                    return Err(CompileError::new("missing return value", Span::default()));
+                };
+                let v = self.lower_value(e)?;
+                if self.cur.is_none() {
+                    return Ok(Value::Unit);
+                }
+                let (op, _) = Self::as_scalar(v)?;
+                self.emit_cleanup_until(0);
+                self.terminate(Term::Return(Some(op)));
+            }
+        }
+        Ok(Value::Unit)
+    }
+
+    fn finish(mut self) -> IrFunction {
+        let allocas = std::mem::take(&mut self.allocas);
+        self.blocks[0].insts.splice(0..0, allocas);
+        // Drop allocas that were appended while lowering but are still in the
+        // entry vector only; blocks[0] now owns them.
+        IrFunction { name: self.name, params: Vec::new(), ret: IrTy::Unit, blocks: self.blocks, entry: 0 }
+    }
+
+    // ----------------------------------------------------------- statements
+
+    fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), CompileError> {
+        if self.cur.is_none() {
+            return Ok(());
+        }
+        match &stmt.kind {
+            StmtKind::Let { init, .. } => {
+                let ty = self.checked.expr_ty[&init.id].clone();
+                let v = self.lower_value(init)?;
+                if self.cur.is_none() {
+                    return Ok(());
+                }
+                let bid = *self.checked.let_binding.get(&stmt.id).ok_or_else(|| CompileError::new("internal error: missing let binding", stmt.span))?;
+                match (&v, is_aggregate(&ty)) {
+                    (Value::Place(p), true) => {
+                        let (sz, al) = (size_of(&ty, &self.checked.structs), align_of(&ty, &self.checked.structs));
+                        let slot = self.new_alloca(sz.max(1), al.max(1), None);
+                        self.memcpy(slot, p.ptr, sz);
+                        self.kill_place(p);
+                        let flag = if needs_drop(&ty, &self.checked.structs) {
+                            let fl = self.new_flag(1);
+                            self.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr: slot, ty: ty.clone(), flag: fl });
+                            Some(fl)
+                        } else {
+                            None
+                        };
+                        self.binding_locs.insert(bid, BindingLoc { ptr: slot, ty: ty.clone(), flag, mutable: true });
+                    }
+                    (Value::Scalar(op, irty), false) => {
+                        let slot = self.alloc_scalar_slot(&ty);
+                        self.store(Operand::Val(slot), op.clone(), *irty);
+                        self.binding_locs.insert(bid, BindingLoc { ptr: slot, ty: ty.clone(), flag: None, mutable: true });
+                    }
+                    _ => {
+                        return Err(CompileError::new("internal lowering error: initializer does not match binding type", init.span));
+                    }
+                }
+            }
+            StmtKind::Expr(e) => {
+                self.lower_value(e)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_block_value(&mut self, block: &Block) -> Result<BlockOutcome, CompileError> {
+        if self.cur.is_none() {
+            return Ok(BlockOutcome { value: None, terminated: true });
+        }
+        self.cleanup_scopes.push(Vec::new());
+        for stmt in &block.stmts {
+            if self.cur.is_none() {
+                break;
+            }
+            self.lower_stmt(stmt)?;
+        }
+        if self.cur.is_none() {
+            self.cleanup_scopes.pop();
+            return Ok(BlockOutcome { value: None, terminated: true });
+        }
+        let tail = match &block.tail {
+            Some(t) => Some(self.lower_value(t)?),
+            None => None,
+        };
+        if self.cur.is_none() {
+            self.cleanup_scopes.pop();
+            return Ok(BlockOutcome { value: None, terminated: true });
+        }
+        let val = tail.unwrap_or(Value::Unit);
+        let ty = self.value_ty(&val);
+        if let Value::Place(p) = &val {
+            if is_aggregate(&p.ty) && !is_copy_ty(&p.ty, &self.checked.structs) && needs_drop(&p.ty, &self.checked.structs) {
+                // Escape the owned result to the outer scope before inner
+                // cleanup runs. The inner owner is killed so it will not be
+                // dropped twice.
+                let (sz, al) = (size_of(&p.ty, &self.checked.structs), align_of(&p.ty, &self.checked.structs));
+                let esc = self.new_alloca(sz.max(1), al.max(1), None);
+                let src = p.ptr;
+                let pty = p.ty.clone();
+                let p_owner = p.owner;
+                self.memcpy(esc, src, sz);
+                self.kill_place(&Place { ptr: src, ty: pty.clone(), owner: p_owner });
+                self.finish_scope();
+                let newp = self.register_escaped_temp(esc, &pty);
+                return Ok(BlockOutcome { value: Some(Value::Place(newp)), terminated: false });
+            }
+            if is_aggregate(&p.ty) && !is_copy_ty(&p.ty, &self.checked.structs) && !needs_drop(&p.ty, &self.checked.structs) {
+                // Task handles have no destructor; their stack slot stays valid
+                // for the whole function, so ownership can pass through.
+                let pty = p.ty.clone();
+                let ptr = p.ptr;
+                self.finish_scope();
+                return Ok(BlockOutcome { value: Some(Value::Place(Place { ptr, ty: pty, owner: Owner::None })), terminated: false });
+            }
+        }
+        let _ = ty;
+        self.finish_scope();
+        Ok(BlockOutcome { value: Some(val), terminated: false })
+    }
+
+    fn value_ty(&self, v: &Value) -> Ty {
+        match v {
+            Value::Unit => Ty::Unit,
+            Value::Scalar(_, _) => Ty::Unit,
+            Value::Place(p) => p.ty.clone(),
+        }
+    }
+
+    // --------------------------------------------------------------- places
+
+    fn lower_place_any(&mut self, e: &Expr) -> Result<Place, CompileError> {
+        match &e.kind {
+            ExprKind::Var(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => self.lower_place(e),
+            _ => {
+                let v = self.lower_value(e)?;
+                Self::as_place(v)
+            }
+        }
+    }
+
+    fn lower_place(&mut self, e: &Expr) -> Result<Place, CompileError> {
+        let ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(Ty::Unit);
+        match &e.kind {
+            ExprKind::Var(_) => {
+                let Some(VarRes::Local(bid)) = self.checked.var_res.get(&e.id) else {
+                    return Err(CompileError::new("internal lowering error: constant used as a place", e.span));
+                };
+                let loc = self.binding_locs.get(bid).cloned().ok_or_else(|| CompileError::new("internal lowering error: missing binding slot", e.span))?;
+                let owner = if needs_drop(&ty, &self.checked.structs) { Owner::Binding(*bid) } else { Owner::None };
+                Ok(Place { ptr: loc.ptr, ty, owner })
+            }
+            ExprKind::Field { base, .. } => {
+                let base_ty = self.checked.expr_ty[&base.id].clone();
+                let (base_ptr, peeled) = if let Ty::Ref(inner, _) = &base_ty {
+                    let (op, _) = Self::as_scalar(self.lower_value(base)?)?;
+                    let p = match op {
+                        Operand::Val(v) => v,
+                        _ => return Err(CompileError::new("internal lowering error: reference is not a value", base.span)),
+                    };
+                    (p, (**inner).clone())
+                } else {
+                    let bp = self.lower_place_any(base)?;
+                    (bp.ptr, bp.ty)
+                };
+                let fidx = *self.checked.field_index.get(&e.id).ok_or_else(|| CompileError::new("internal lowering error: missing field index", e.span))?;
+                let off = field_offset(&peeled, fidx, &self.checked.structs);
+                let ptr = self.addr(base_ptr, off);
+                Ok(Place { ptr, ty, owner: Owner::None })
+            }
+            ExprKind::Index { base, index } => {
+                let base_ty = self.checked.expr_ty[&base.id].clone();
+                let (base_ptr, peeled) = if let Ty::Ref(inner, _) = &base_ty {
+                    let (op, _) = Self::as_scalar(self.lower_value(base)?)?;
+                    let p = match op {
+                        Operand::Val(v) => v,
+                        _ => return Err(CompileError::new("internal lowering error: reference is not a value", base.span)),
+                    };
+                    (p, (**inner).clone())
+                } else {
+                    let bp = self.lower_place_any(base)?;
+                    (bp.ptr, bp.ty)
+                };
+                let (elem_ty, data_ptr, len) = match &peeled {
+                    Ty::Vec(elem) => {
+                        let dptr = self.load(Operand::Val(base_ptr), IrTy::Ptr);
+                        let len = self.load_i64(base_ptr, 8);
+                        ((**elem).clone(), dptr, len)
+                    }
+                    Ty::Array(elem, n) => {
+                        ((**elem).clone(), base_ptr, {
+                            // represent a constant length as an operand handled below
+                            let _ = n;
+                            0
+                        })
+                    }
+                    _ => return Err(CompileError::new("internal lowering error: indexing a non-indexable type", e.span)),
+                };
+                let (iop, ity) = Self::as_scalar(self.lower_value(index)?)?;
+                let idx_i64 = self.to_index_i64(iop, ity, &self.checked.expr_ty[&index.id].clone());
+                let elem_size = size_of(&elem_ty, &self.checked.structs);
+                match &peeled {
+                    Ty::Vec(_) => {
+                        let ok = self.emit_bounds_check(idx_i64.clone(), Operand::Val(len));
+                        let _ = ok;
+                        let ep = self.addr_index(Operand::Val(data_ptr), idx_i64, elem_size);
+                        Ok(Place { ptr: ep, ty: elem_ty, owner: Owner::None })
+                    }
+                    Ty::Array(_, n) => {
+                        let const_idx = self.const_int_of_expr(index);
+                        if !matches!(const_idx, Some(i) if i >= 0 && (i as u64) < *n as u64) {
+                            if *n > 0 {
+                                let ok = self.emit_bounds_check(idx_i64.clone(), Operand::int(*n as i128));
+                                let _ = ok;
+                            } else {
+                                self.emit_always_fail(idx_i64.clone(), Operand::int(0));
+                            }
+                        }
+                        let ep = self.addr_index(Operand::Val(data_ptr), idx_i64, elem_size);
+                        Ok(Place { ptr: ep, ty: elem_ty, owner: Owner::None })
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => {
+                let v = self.lower_value(e)?;
+                Self::as_place(v)
+            }
+        }
+    }
+
+    fn const_int_of_expr(&self, e: &Expr) -> Option<i128> {
+        match &e.kind {
+            ExprKind::Int(v, _) => Some(*v),
+            ExprKind::Var(_) => match self.checked.var_res.get(&e.id) {
+                Some(VarRes::Const(name)) => match self.checked.const_vals.get(name) {
+                    Some(ConstVal::Int(v)) => Some(*v),
+                    _ => None,
+                },
+                _ => None,
+            },
+            ExprKind::Unary { op: UnOp::Neg, expr } => self.const_int_of_expr(expr).map(|v| -v),
+            _ => None,
+        }
+    }
+
+    fn to_index_i64(&mut self, op: Operand, irty: IrTy, ty: &Ty) -> Operand {
+        match (irty, ty) {
+            (IrTy::I64, _) => op,
+            (IrTy::I32, Ty::I32) => self.cast(CastOp::SExt, op, IrTy::I32, IrTy::I64),
+            (IrTy::I32, _) => self.cast(CastOp::ZExt, op, IrTy::I32, IrTy::I64),
+            _ => op,
+        }
+    }
+
+    fn emit_bounds_check(&mut self, index: Operand, len: Operand) -> Val {
+        let cond = self.cmp(CmpOp::LtU, index.clone(), len.clone(), IrTy::I64);
+        let ok_bb = self.new_block();
+        let fail_bb = self.new_block();
+        self.terminate(Term::CondBr { cond, t: ok_bb, f: fail_bb });
+        self.switch(fail_bb);
+        self.decl_runtime("__flux_bounds_fail", vec![IrTy::I64, IrTy::I64], IrTy::Unit);
+        self.emit(Inst::Call { dst: None, callee: "__flux_bounds_fail".into(), args: vec![index, len], ret: IrTy::Unit });
+        self.terminate(Term::Unreachable);
+        self.switch(ok_bb);
+        ok_bb
+    }
+
+    fn emit_always_fail(&mut self, index: Operand, len: Operand) {
+        self.decl_runtime("__flux_bounds_fail", vec![IrTy::I64, IrTy::I64], IrTy::Unit);
+        self.emit(Inst::Call { dst: None, callee: "__flux_bounds_fail".into(), args: vec![index, len], ret: IrTy::Unit });
+        self.terminate(Term::Unreachable);
+    }
+
+    // -------------------------------------------------------------- values
+
+    fn lower_scalar(&mut self, e: &Expr) -> Result<(Operand, IrTy), CompileError> {
+        let v = self.lower_value(e)?;
+        Self::as_scalar(v)
+    }
+
+    fn lower_value(&mut self, e: &Expr) -> Result<Value, CompileError> {
+        let ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(Ty::Unit);
+        if is_aggregate(&ty) {
+            match &e.kind {
+                ExprKind::Var(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                    return Ok(Value::Place(self.lower_place(e)?));
+                }
+                _ => {}
+            }
+        }
+        match &e.kind {
+            ExprKind::Int(v, _) => {
+                let irty = ir_scalar_ty(&ty).unwrap_or(IrTy::I64);
+                Ok(Value::Scalar(Operand::Const(Const::Int(*v)), irty))
+            }
+            ExprKind::Float(v, _) => {
+                let irty = ir_scalar_ty(&ty).unwrap_or(IrTy::F64);
+                Ok(Value::Scalar(Operand::Const(Const::Float(*v)), irty))
+            }
+            ExprKind::Bool(b) => Ok(Value::Scalar(Operand::Const(Const::Bool(*b)), IrTy::Bool)),
+            ExprKind::Str(s) => {
+                let g = self.module.add_string(s.as_bytes());
+                let p = self.make_temp(&Ty::Str);
+                self.store(Operand::Val(p.ptr), Operand::Const(Const::GlobalPtr(g)), IrTy::Ptr);
+                self.store_i64(p.ptr, 8, Operand::int(s.len() as i128));
+                Ok(Value::Place(p))
+            }
+            ExprKind::Var(name) => {
+                match self.checked.var_res.get(&e.id) {
+                    Some(VarRes::Const(cname)) => {
+                        let cv = self.checked.const_vals.get(cname).cloned().unwrap_or(ConstVal::Int(0));
+                        let cty = self.checked.const_types.get(cname).cloned().unwrap_or(ty.clone());
+                        Ok(self.const_value(cv, &cty))
+                    }
+                    Some(VarRes::Local(bid)) => {
+                        if is_aggregate(&ty) {
+                            return Ok(Value::Place(self.lower_place(e)?));
+                        }
+                        let loc = self.binding_locs.get(bid).cloned().ok_or_else(|| CompileError::new(format!("internal error: missing slot for '{}'", name), e.span))?;
+                        let irty = ir_scalar_ty(&ty).ok_or_else(|| CompileError::new("internal lowering error: unknown scalar type", e.span))?;
+                        let v = self.load(Operand::Val(loc.ptr), irty);
+                        Ok(Value::Scalar(Operand::Val(v), irty))
+                    }
+                    None => Err(CompileError::new("internal lowering error: unresolved variable", e.span)),
+                }
+            }
+            ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                let p = self.lower_place(e)?;
+                if is_aggregate(&ty) {
+                    Ok(Value::Place(p))
+                } else {
+                    let irty = ir_scalar_ty(&ty).ok_or_else(|| CompileError::new("internal lowering error: unknown field/index type", e.span))?;
+                    let v = self.load(Operand::Val(p.ptr), irty);
+                    Ok(Value::Scalar(Operand::Val(v), irty))
+                }
+            }
+            ExprKind::Unary { op, expr } => match op {
+                UnOp::Neg => {
+                    let (o, irty) = self.lower_scalar(expr)?;
+                    if irty.is_float() {
+                        Ok(Value::Scalar(self.un(IrUnOp::FNeg, o, irty), irty))
+                    } else {
+                        let zero = Operand::int(0);
+                        let r = self.bin(IrBinOp::Sub, zero, o, irty);
+                        Ok(Value::Scalar(r, irty))
+                    }
+                }
+                UnOp::Not => {
+                    let (o, irty) = self.lower_scalar(expr)?;
+                    if irty == IrTy::Bool {
+                        let r = self.un(IrUnOp::Not, o, irty);
+                        Ok(Value::Scalar(r, irty))
+                    } else {
+                        let ones = Operand::int(-1);
+                        let r = self.bin(IrBinOp::Xor, o, ones, irty);
+                        Ok(Value::Scalar(r, irty))
+                    }
+                }
+                UnOp::Borrow | UnOp::BorrowMut => {
+                    let p = self.lower_place(expr)?;
+                    Ok(Value::Scalar(Operand::Val(p.ptr), IrTy::Ptr))
+                }
+            },
+            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, &ty),
+            ExprKind::Assign { op, lhs, rhs } => {
+                self.lower_assign(*op, lhs, rhs, &ty)?;
+                Ok(Value::Unit)
+            }
+            ExprKind::Cast { expr, .. } => self.lower_cast(expr, &ty),
+            ExprKind::Call { name, args, .. } => self.lower_call(e, name, args),
+            ExprKind::MethodCall { receiver, args, .. } => self.lower_method(e, receiver, args),
+            ExprKind::GpuCall { args, .. } => self.lower_gpu(e, args),
+            ExprKind::StructLit { fields, .. } => self.lower_struct_lit(e, fields),
+            ExprKind::ArrayLit(elems) => self.lower_array_lit(elems, &ty),
+            ExprKind::ArrayRepeat(value, _) => self.lower_array_repeat(value, &ty),
+            ExprKind::Block(b) => {
+                let out = self.lower_block_value(b)?;
+                Ok(if out.terminated { Value::Unit } else { out.value.unwrap_or(Value::Unit) })
+            }
+            ExprKind::If { cond, then_block, else_branch } => self.lower_if(e, cond, then_block, else_branch.as_deref()),
+            ExprKind::While { cond, body } => {
+                self.lower_while(cond, body)?;
+                Ok(Value::Unit)
+            }
+            ExprKind::For { var, start, end, body } => {
+                let _ = var;
+                self.lower_for(e, start, end, body)?;
+                Ok(Value::Unit)
+            }
+            ExprKind::Loop { body } => {
+                self.lower_loop(body)?;
+                Ok(Value::Unit)
+            }
+            ExprKind::Unsafe(b) => {
+                let out = self.lower_block_value(b)?;
+                Ok(if out.terminated { Value::Unit } else { out.value.unwrap_or(Value::Unit) })
+            }
+            ExprKind::Return(v) => self.lower_return(v.as_deref()),
+            ExprKind::Break => {
+                let Some(ctx) = self.loop_stack.last() else { return Err(CompileError::new("internal error: break outside loop", e.span)); };
+                let target = ctx.break_bb;
+                let depth = ctx.cleanup_depth;
+                self.emit_cleanup_until(depth);
+                if self.cur.is_some() {
+                    self.terminate(Term::Br(target));
+                }
+                Ok(Value::Unit)
+            }
+            ExprKind::Continue => {
+                let Some(ctx) = self.loop_stack.last() else { return Err(CompileError::new("internal error: continue outside loop", e.span)); };
+                let target = ctx.continue_bb;
+                let depth = ctx.cleanup_depth;
+                self.emit_cleanup_until(depth);
+                if self.cur.is_some() {
+                    self.terminate(Term::Br(target));
+                }
+                Ok(Value::Unit)
+            }
+            ExprKind::Spawn(inner) => self.lower_spawn(e, inner),
+        }
+    }
+
+    fn const_value(&self, cv: ConstVal, ty: &Ty) -> Value {
+        let irty = ir_scalar_ty(ty).unwrap_or(IrTy::I64);
+        match cv {
+            ConstVal::Int(i) => Value::Scalar(Operand::Const(Const::Int(i)), irty),
+            ConstVal::Float(f) => Value::Scalar(Operand::Const(Const::Float(f)), irty),
+            ConstVal::Bool(b) => Value::Scalar(Operand::Const(Const::Bool(b)), IrTy::Bool),
+            ConstVal::Unit => Value::Unit,
+        }
+    }
+
+    // ------------------------------------------------------------- operators
+
+    fn lower_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, result_ty: &Ty) -> Result<Value, CompileError> {
+        if matches!(op, BinOp::And | BinOp::Or) {
+            let (lo, _) = self.lower_scalar(lhs)?;
+            let rhs_bb = self.new_block();
+            let short_bb = self.new_block();
+            let merge_bb = self.new_block();
+            let slot = self.new_alloca(1, 1, Some(IrTy::Bool));
+            if op == BinOp::And {
+                self.terminate(Term::CondBr { cond: lo, t: rhs_bb, f: short_bb });
+                self.switch(short_bb);
+                self.store(Operand::Val(slot), Operand::Const(Const::Bool(false)), IrTy::Bool);
+                self.terminate(Term::Br(merge_bb));
+            } else {
+                self.terminate(Term::CondBr { cond: lo, t: short_bb, f: rhs_bb });
+                self.switch(short_bb);
+                self.store(Operand::Val(slot), Operand::Const(Const::Bool(true)), IrTy::Bool);
+                self.terminate(Term::Br(merge_bb));
+            }
+            self.switch(rhs_bb);
+            let (ro, _) = self.lower_scalar(rhs)?;
+            if self.cur.is_some() {
+                self.store(Operand::Val(slot), ro, IrTy::Bool);
+                self.terminate(Term::Br(merge_bb));
+            }
+            self.switch(merge_bb);
+            let v = self.load(Operand::Val(slot), IrTy::Bool);
+            return Ok(Value::Scalar(Operand::Val(v), IrTy::Bool));
+        }
+        let (lo, lty) = self.lower_scalar(lhs)?;
+        let (ro, _rty) = self.lower_scalar(rhs)?;
+        let lft = self.checked.expr_ty[&lhs.id].clone();
+        let out = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                if lty.is_float() {
+                    let bop = match op {
+                        BinOp::Add => IrBinOp::FAdd,
+                        BinOp::Sub => IrBinOp::FSub,
+                        _ => IrBinOp::FMul,
+                    };
+                    self.bin(bop, lo, ro, lty)
+                } else {
+                    let bop = match op {
+                        BinOp::Add => IrBinOp::Add,
+                        BinOp::Sub => IrBinOp::Sub,
+                        _ => IrBinOp::Mul,
+                    };
+                    self.bin(bop, lo, ro, lty)
+                }
+            }
+            BinOp::Div | BinOp::Rem => {
+                if lty.is_float() {
+                    let bop = if op == BinOp::Div { IrBinOp::FDiv } else { IrBinOp::FRem };
+                    self.bin(bop, lo, ro, lty)
+                } else {
+                    self.emit_int_div_guard(&lo, &ro, &lft, lty, op == BinOp::Rem);
+                    let bop = match (op, lft.is_signed_int()) {
+                        (BinOp::Div, true) => IrBinOp::DivS,
+                        (BinOp::Div, false) => IrBinOp::DivU,
+                        (BinOp::Rem, true) => IrBinOp::RemS,
+                        _ => IrBinOp::RemU,
+                    };
+                    self.bin(bop, lo, ro, lty)
+                }
+            }
+            BinOp::BitAnd => self.bin(IrBinOp::And, lo, ro, lty),
+            BinOp::BitOr => self.bin(IrBinOp::Or, lo, ro, lty),
+            BinOp::BitXor => self.bin(IrBinOp::Xor, lo, ro, lty),
+            BinOp::Shl => {
+                self.emit_shift_guard(&ro, lty);
+                self.bin(IrBinOp::Shl, lo, ro, lty)
+            }
+            BinOp::Shr => {
+                self.emit_shift_guard(&ro, lty);
+                self.bin(if lft.is_signed_int() { IrBinOp::ShrS } else { IrBinOp::ShrU }, lo, ro, lty)
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let cop = if lty.is_float() {
+                    match op {
+                        BinOp::Eq => CmpOp::FEq,
+                        BinOp::Ne => CmpOp::FNe,
+                        BinOp::Lt => CmpOp::FLt,
+                        BinOp::Le => CmpOp::FLe,
+                        BinOp::Gt => CmpOp::FGt,
+                        _ => CmpOp::FGe,
+                    }
+                } else if lty == IrTy::Bool || lty == IrTy::Ptr {
+                    match op {
+                        BinOp::Eq => CmpOp::Eq,
+                        BinOp::Ne => CmpOp::Ne,
+                        _ => CmpOp::Eq,
+                    }
+                } else if lft.is_signed_int() {
+                    match op {
+                        BinOp::Eq => CmpOp::Eq,
+                        BinOp::Ne => CmpOp::Ne,
+                        BinOp::Lt => CmpOp::LtS,
+                        BinOp::Le => CmpOp::LeS,
+                        BinOp::Gt => CmpOp::GtS,
+                        _ => CmpOp::GeS,
+                    }
+                } else {
+                    match op {
+                        BinOp::Eq => CmpOp::Eq,
+                        BinOp::Ne => CmpOp::Ne,
+                        BinOp::Lt => CmpOp::LtU,
+                        BinOp::Le => CmpOp::LeU,
+                        BinOp::Gt => CmpOp::GtU,
+                        _ => CmpOp::GeU,
+                    }
+                };
+                self.cmp(cop, lo, ro, lty)
+            }
+            BinOp::And | BinOp::Or => unreachable!(),
+        };
+        let out_ty = ir_scalar_ty(result_ty).unwrap_or(IrTy::I64);
+        Ok(Value::Scalar(out, out_ty))
+    }
+
+    fn emit_shift_guard(&mut self, rhs: &Operand, irty: IrTy) {
+        // Shift counts at or above the bit width are UB in hardware/LLVM.
+        // Unsigned comparison also rejects negative signed counts.
+        let bits = if irty == IrTy::I32 { 32 } else { 64 };
+        let bad = self.cmp(CmpOp::GeU, rhs.clone(), Operand::int(bits), irty);
+        let ok = self.new_block();
+        let fail = self.new_block();
+        self.terminate(Term::CondBr { cond: bad, t: fail, f: ok });
+        self.switch(fail);
+        self.decl_runtime("__flux_bounds_fail", vec![IrTy::I64, IrTy::I64], IrTy::Unit);
+        self.emit(Inst::Call {
+            dst: None,
+            callee: "__flux_bounds_fail".into(),
+            args: vec![Operand::int(0), Operand::int(0)],
+            ret: IrTy::Unit,
+        });
+        self.terminate(Term::Unreachable);
+        self.switch(ok);
+    }
+
+    fn emit_int_div_guard(&mut self, lhs: &Operand, rhs: &Operand, lft: &Ty, irty: IrTy, is_rem: bool) {
+        // Division by zero panics through the runtime instead of trapping with
+        // undefined behavior. Signed overflow (MIN / -1) is guarded too.
+        let zero_cmp = self.cmp(CmpOp::Eq, rhs.clone(), Operand::int(0), irty);
+        let ok1 = self.new_block();
+        let fail = self.new_block();
+        self.terminate(Term::CondBr { cond: zero_cmp, t: fail, f: ok1 });
+        self.switch(fail);
+        self.decl_runtime("__flux_bounds_fail", vec![IrTy::I64, IrTy::I64], IrTy::Unit);
+        self.emit(Inst::Call { dst: None, callee: "__flux_bounds_fail".into(), args: vec![Operand::int(0), Operand::int(0)], ret: IrTy::Unit });
+        self.terminate(Term::Unreachable);
+        self.switch(ok1);
+        if lft.is_signed_int() {
+            let _ = is_rem;
+            let min = if irty == IrTy::I32 { i32::MIN as i128 } else { i64::MIN as i128 };
+            let lhs_min = self.cmp(CmpOp::Eq, lhs.clone(), Operand::int(min), irty);
+            let rhs_m1 = self.cmp(CmpOp::Eq, rhs.clone(), Operand::int(-1), irty);
+            let both = self.bin(IrBinOp::And, lhs_min, rhs_m1, IrTy::Bool);
+            let ok2 = self.new_block();
+            let fail2 = self.new_block();
+            self.terminate(Term::CondBr { cond: both, t: fail2, f: ok2 });
+            self.switch(fail2);
+            self.decl_runtime("__flux_bounds_fail", vec![IrTy::I64, IrTy::I64], IrTy::Unit);
+            self.emit(Inst::Call { dst: None, callee: "__flux_bounds_fail".into(), args: vec![Operand::int(0), Operand::int(0)], ret: IrTy::Unit });
+            self.terminate(Term::Unreachable);
+            self.switch(ok2);
+        }
+    }
+
+    fn lower_assign(&mut self, op: AssignOp, lhs: &Expr, rhs: &Expr, _ty: &Ty) -> Result<(), CompileError> {
+        if self.cur.is_none() {
+            return Ok(());
+        }
+        let lty = self.checked.expr_ty[&lhs.id].clone();
+        if op == AssignOp::Assign {
+            let rv = self.lower_value(rhs)?;
+            if self.cur.is_none() {
+                return Ok(());
+            }
+            let lp = self.lower_place(lhs)?;
+            if is_aggregate(&lty) {
+                let p = Self::as_place(rv)?;
+                let sz = size_of(&lty, &self.checked.structs);
+                if needs_drop(&lty, &self.checked.structs) {
+                    self.emit_drop_value(lp.ptr, &lty);
+                }
+                self.memcpy(lp.ptr, p.ptr, sz);
+                self.kill_place(&p);
+                self.mark_owner_alive(&lp);
+            } else {
+                let (o, irty) = Self::as_scalar(rv)?;
+                self.store(Operand::Val(lp.ptr), o, irty);
+            }
+            return Ok(());
+        }
+        // Compound assignment: read, compute, write.
+        let lp = self.lower_place(lhs)?;
+        let irty = ir_scalar_ty(&lty).ok_or_else(|| CompileError::new("compound assignment on non-scalar type", lhs.span))?;
+        let old = self.load(Operand::Val(lp.ptr), irty);
+        let (ro, _) = self.lower_scalar(rhs)?;
+        let bop = match op {
+            AssignOp::AddAssign => if irty.is_float() { IrBinOp::FAdd } else { IrBinOp::Add },
+            AssignOp::SubAssign => if irty.is_float() { IrBinOp::FSub } else { IrBinOp::Sub },
+            AssignOp::MulAssign => if irty.is_float() { IrBinOp::FMul } else { IrBinOp::Mul },
+            AssignOp::DivAssign => if irty.is_float() { IrBinOp::FDiv } else if lty.is_signed_int() { IrBinOp::DivS } else { IrBinOp::DivU },
+            AssignOp::RemAssign => if irty.is_float() { IrBinOp::FRem } else if lty.is_signed_int() { IrBinOp::RemS } else { IrBinOp::RemU },
+            AssignOp::BitAndAssign => IrBinOp::And,
+            AssignOp::BitOrAssign => IrBinOp::Or,
+            AssignOp::BitXorAssign => IrBinOp::Xor,
+            AssignOp::ShlAssign => IrBinOp::Shl,
+            AssignOp::ShrAssign => if lty.is_signed_int() { IrBinOp::ShrS } else { IrBinOp::ShrU },
+            AssignOp::Assign => unreachable!(),
+        };
+        if matches!(op, AssignOp::DivAssign | AssignOp::RemAssign) && !irty.is_float() {
+            self.emit_int_div_guard(&Operand::Val(old), &ro, &lty, irty, op == AssignOp::RemAssign);
+        }
+        if matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign) {
+            self.emit_shift_guard(&ro, irty);
+        }
+        let res = self.bin(bop, Operand::Val(old), ro, irty);
+        self.store(Operand::Val(lp.ptr), res, irty);
+        Ok(())
+    }
+
+    fn lower_cast(&mut self, inner: &Expr, target_ty: &Ty) -> Result<Value, CompileError> {
+        if let ExprKind::Unary { op: UnOp::Borrow | UnOp::BorrowMut, expr } = &inner.kind {
+            let p = self.lower_place(expr)?;
+            return Ok(Value::Scalar(Operand::Val(p.ptr), IrTy::Ptr));
+        }
+        let src_ty = self.checked.expr_ty[&inner.id].clone();
+        let (op, from) = self.lower_scalar(inner)?;
+        let to = ir_scalar_ty(target_ty).ok_or_else(|| CompileError::new("cast target must be a scalar type", inner.span))?;
+        if from == to {
+            return Ok(Value::Scalar(op, to));
+        }
+        let out = match (from, to) {
+            (IrTy::Ptr, IrTy::Ptr) => op,
+            (IrTy::Bool, IrTy::I32 | IrTy::I64) => self.cast(CastOp::ZExt, op, from, to),
+            (IrTy::I32, IrTy::Bool) | (IrTy::I64, IrTy::Bool) => self.cmp(CmpOp::Ne, op, Operand::int(0), from),
+            (IrTy::I32, IrTy::I64) => self.cast(if src_ty.is_signed_int() { CastOp::SExt } else { CastOp::ZExt }, op, from, to),
+            (IrTy::I64, IrTy::I32) => self.cast(CastOp::Trunc, op, from, to),
+            (a, b) if a.is_int() && b.is_int() => self.cast(CastOp::Trunc, op, from, to),
+            (a, b) if a.is_int() && b.is_float() => {
+                let cop = if src_ty.is_signed_int() { CastOp::SIToFP } else { CastOp::UIToFP };
+                self.cast(cop, op, from, to)
+            }
+            (a, b) if a.is_float() && b.is_int() => {
+                let cop = if target_ty.is_signed_int() { CastOp::FPToSI } else { CastOp::FPToUI };
+                self.cast(cop, op, from, to)
+            }
+            (IrTy::F32, IrTy::F64) => self.cast(CastOp::FPExt, op, from, to),
+            (IrTy::F64, IrTy::F32) => self.cast(CastOp::FPTrunc, op, from, to),
+            _ => return Err(CompileError::new("unsupported cast in lowering", inner.span)),
+        };
+        Ok(Value::Scalar(out, to))
+    }
+
+    // ---------------------------------------------------------- control flow
+
+    fn lower_if(&mut self, e: &Expr, cond: &Expr, then_block: &Block, else_branch: Option<&Expr>) -> Result<Value, CompileError> {
+        if self.cur.is_none() {
+            return Ok(Value::Unit);
+        }
+        let result_ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(Ty::Unit);
+        let (co, _) = self.lower_scalar(cond)?;
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let merge_bb = self.new_block();
+        let mut slot: Option<Val> = None;
+        let mut flag: Option<Val> = None;
+        if is_aggregate(&result_ty) {
+            let (ptr, fl) = self.make_temp_with_zero_flag(&result_ty);
+            slot = Some(ptr);
+            flag = fl;
+        } else if result_ty != Ty::Unit && result_ty != Ty::Never {
+            let (sz, al) = scalar_size_align(&result_ty);
+            let irty = ir_scalar_ty(&result_ty).unwrap_or(IrTy::I64);
+            slot = Some(self.new_alloca(sz, al, Some(irty)));
+        }
+        self.terminate(Term::CondBr { cond: co, t: then_bb, f: else_bb });
+
+        // then
+        self.switch(then_bb);
+        let tout = self.lower_block_value(then_block)?;
+        let mut then_reaches = false;
+        if !tout.terminated {
+            if self.cur.is_some() {
+                self.store_if_result(&result_ty, slot, flag, tout.value)?;
+                self.terminate(Term::Br(merge_bb));
+                then_reaches = true;
+            }
+        }
+        // else
+        self.switch(else_bb);
+        let mut else_reaches = false;
+        let eout = if let Some(eb) = else_branch {
+            match &eb.kind {
+                ExprKind::Block(b) => self.lower_block_value(b)?,
+                _ => {
+                    let v = self.lower_value(eb)?;
+                    if self.cur.is_none() {
+                        BlockOutcome { value: None, terminated: true }
+                    } else {
+                        BlockOutcome { value: Some(v), terminated: false }
+                    }
+                }
+            }
+        } else {
+            BlockOutcome { value: Some(Value::Unit), terminated: false }
+        };
+        if !eout.terminated && self.cur.is_some() {
+            self.store_if_result(&result_ty, slot, flag, eout.value)?;
+            self.terminate(Term::Br(merge_bb));
+            else_reaches = true;
+        }
+        if !then_reaches && !else_reaches {
+            self.cur = None;
+            return Ok(Value::Unit);
+        }
+        self.switch(merge_bb);
+        if result_ty == Ty::Unit || result_ty == Ty::Never {
+            return Ok(Value::Unit);
+        }
+        if is_aggregate(&result_ty) {
+            let ptr = slot.unwrap();
+            if let Some(fl) = flag {
+                self.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr, ty: result_ty.clone(), flag: fl });
+                Ok(Value::Place(Place { ptr, ty: result_ty, owner: Owner::Flag(fl) }))
+            } else {
+                Ok(Value::Place(Place { ptr, ty: result_ty, owner: Owner::None }))
+            }
+        } else {
+            let irty = ir_scalar_ty(&result_ty).unwrap_or(IrTy::I64);
+            let v = self.load(Operand::Val(slot.unwrap()), irty);
+            Ok(Value::Scalar(Operand::Val(v), irty))
+        }
+    }
+
+    fn store_if_result(&mut self, result_ty: &Ty, slot: Option<Val>, flag: Option<Val>, value: Option<Value>) -> Result<(), CompileError> {
+        if result_ty == &Ty::Unit || result_ty == &Ty::Never {
+            if let Some(v) = value {
+                let _ = v;
+            }
+            return Ok(());
+        }
+        let Some(slot) = slot else { return Ok(()) };
+        let Some(v) = value else {
+            return Err(CompileError::new("internal lowering error: if branch did not produce a value", Span::default()));
+        };
+        if is_aggregate(result_ty) {
+            let p = Self::as_place(v)?;
+            let sz = size_of(result_ty, &self.checked.structs);
+            self.memcpy(slot, p.ptr, sz);
+            self.kill_place(&p);
+            if let Some(fl) = flag {
+                self.store(Operand::Val(fl), Operand::int(1), IrTy::I64);
+            }
+        } else {
+            let (op, irty) = Self::as_scalar(v)?;
+            self.store(Operand::Val(slot), op, irty);
+        }
+        Ok(())
+    }
+
+    fn lower_while(&mut self, cond: &Expr, body: &Block) -> Result<(), CompileError> {
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.terminate(Term::Br(cond_bb));
+        self.switch(cond_bb);
+        // Temporaries in the condition are dropped after each evaluation.
+        self.cleanup_scopes.push(Vec::new());
+        let (co, _) = self.lower_scalar(cond)?;
+        self.finish_scope();
+        if self.cur.is_none() {
+            return Ok(());
+        }
+        self.terminate(Term::CondBr { cond: co, t: body_bb, f: exit_bb });
+        self.switch(body_bb);
+        self.loop_stack.push(LoopCtx { break_bb: exit_bb, continue_bb: cond_bb, cleanup_depth: self.cleanup_scopes.len() });
+        let out = self.lower_block_value(body)?;
+        self.loop_stack.pop();
+        if !out.terminated && self.cur.is_some() {
+            self.terminate(Term::Br(cond_bb));
+        }
+        self.switch(exit_bb);
+        Ok(())
+    }
+
+    fn lower_loop(&mut self, body: &Block) -> Result<(), CompileError> {
+        let body_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.terminate(Term::Br(body_bb));
+        self.switch(body_bb);
+        self.loop_stack.push(LoopCtx { break_bb: exit_bb, continue_bb: body_bb, cleanup_depth: self.cleanup_scopes.len() });
+        let out = self.lower_block_value(body)?;
+        self.loop_stack.pop();
+        if !out.terminated && self.cur.is_some() {
+            self.terminate(Term::Br(body_bb));
+        }
+        self.switch(exit_bb);
+        Ok(())
+    }
+
+    fn lower_for(&mut self, e: &Expr, start: &Expr, end: &Expr, body: &Block) -> Result<(), CompileError> {
+        let sty = self.checked.expr_ty[&start.id].clone();
+        let bid = *self.checked.for_binding.get(&e.id).ok_or_else(|| CompileError::new("internal error: missing for binding", e.span))?;
+        let (so, sirty) = self.lower_scalar(start)?;
+        let (eo, _) = self.lower_scalar(end)?;
+        let i_slot = self.new_alloca(8, 8, Some(sirty));
+        let end_slot = self.new_alloca(8, 8, Some(sirty));
+        self.store(Operand::Val(i_slot), so, sirty);
+        self.store(Operand::Val(end_slot), eo, sirty);
+        self.binding_locs.insert(bid, BindingLoc { ptr: i_slot, ty: sty.clone(), flag: None, mutable: false });
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let inc_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.terminate(Term::Br(cond_bb));
+        self.switch(cond_bb);
+        let cur_i = self.load(Operand::Val(i_slot), sirty);
+        let cur_end = self.load(Operand::Val(end_slot), sirty);
+        let cmp_op = if sty.is_signed_int() { CmpOp::LtS } else { CmpOp::LtU };
+        let c = self.cmp(cmp_op, Operand::Val(cur_i), Operand::Val(cur_end), sirty);
+        self.terminate(Term::CondBr { cond: c, t: body_bb, f: exit_bb });
+        self.switch(body_bb);
+        self.loop_stack.push(LoopCtx { break_bb: exit_bb, continue_bb: inc_bb, cleanup_depth: self.cleanup_scopes.len() });
+        let out = self.lower_block_value(body)?;
+        self.loop_stack.pop();
+        if !out.terminated && self.cur.is_some() {
+            self.terminate(Term::Br(inc_bb));
+        }
+        self.switch(inc_bb);
+        let iv = self.load(Operand::Val(i_slot), sirty);
+        let next = self.bin(IrBinOp::Add, Operand::Val(iv), Operand::int(1), sirty);
+        self.store(Operand::Val(i_slot), next, sirty);
+        self.terminate(Term::Br(cond_bb));
+        self.switch(exit_bb);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- literals
+
+    fn lower_struct_lit(&mut self, e: &Expr, fields: &[(String, Expr)]) -> Result<Value, CompileError> {
+        let sid = *self.checked.struct_lit_ty.get(&e.id).ok_or_else(|| CompileError::new("internal error: missing struct literal type", e.span))?;
+        let ty = Ty::Struct(sid);
+        let inst = self.checked.structs[sid as usize].clone();
+        let mut vals: Vec<(usize, Value)> = Vec::new();
+        for (fname, fexpr) in fields {
+            let idx = inst.fields.iter().position(|(n, _)| n == fname).ok_or_else(|| CompileError::new("internal error: unknown struct field", fexpr.span))?;
+            let v = self.lower_value(fexpr)?;
+            vals.push((idx, v));
+        }
+        let p = self.make_temp(&ty);
+        let lay = layout(&ty, &self.checked.structs);
+        for (idx, v) in vals {
+            let (_, fty) = &inst.fields[idx];
+            let fp = self.addr(p.ptr, lay.fields[idx]);
+            if is_aggregate(fty) {
+                let sp = Self::as_place(v)?;
+                let sz = size_of(fty, &self.checked.structs);
+                self.memcpy(fp, sp.ptr, sz);
+                self.kill_place(&sp);
+            } else {
+                let (op, irty) = Self::as_scalar(v)?;
+                self.store(Operand::Val(fp), op, irty);
+            }
+        }
+        Ok(Value::Place(p))
+    }
+
+    fn lower_array_lit(&mut self, elems: &[Expr], ty: &Ty) -> Result<Value, CompileError> {
+        let Ty::Array(elem_ty, _) = ty else { return Err(CompileError::new("internal error: array literal without array type", Span::default())); };
+        let mut vals = Vec::new();
+        for el in elems {
+            vals.push((self.lower_value(el)?, self.checked.expr_ty[&el.id].clone()));
+        }
+        let p = self.make_temp(ty);
+        let esz = size_of(elem_ty, &self.checked.structs);
+        for (i, (v, ety)) in vals.into_iter().enumerate() {
+            let ep = self.addr(p.ptr, i as u64 * esz);
+            if is_aggregate(&ety) {
+                let sp = Self::as_place(v)?;
+                self.memcpy(ep, sp.ptr, esz);
+                self.kill_place(&sp);
+            } else {
+                let (op, irty) = Self::as_scalar(v)?;
+                self.store(Operand::Val(ep), op, irty);
+            }
+        }
+        Ok(Value::Place(p))
+    }
+
+    fn lower_array_repeat(&mut self, value: &Expr, ty: &Ty) -> Result<Value, CompileError> {
+        let Ty::Array(elem_ty, n) = ty else { return Err(CompileError::new("internal error: array repeat without array type", Span::default())); };
+        let n = *n;
+        let v = self.lower_value(value)?;
+        let p = self.make_temp(ty);
+        let esz = size_of(elem_ty, &self.checked.structs);
+        if n == 0 {
+            return Ok(Value::Place(p));
+        }
+        if n <= 8 {
+            for i in 0..n {
+                let ep = self.addr(p.ptr, i as u64 * esz);
+                self.store_repeated_element(ep, &v, elem_ty, esz);
+            }
+            return Ok(Value::Place(p));
+        }
+        // Loop for large repeat counts: evaluate the value once, then copy.
+        let idx_slot = self.new_alloca(8, 8, Some(IrTy::I64));
+        self.store(Operand::Val(idx_slot), Operand::int(0), IrTy::I64);
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.terminate(Term::Br(cond_bb));
+        self.switch(cond_bb);
+        let iv = self.load(Operand::Val(idx_slot), IrTy::I64);
+        let c = self.cmp(CmpOp::LtU, Operand::Val(iv), Operand::int(n as i128), IrTy::I64);
+        self.terminate(Term::CondBr { cond: c, t: body_bb, f: exit_bb });
+        self.switch(body_bb);
+        let iv2 = self.load(Operand::Val(idx_slot), IrTy::I64);
+        let ep = self.addr_index(Operand::Val(p.ptr), Operand::Val(iv2), esz);
+        self.store_repeated_element(ep, &v, elem_ty, esz);
+        let iv3 = self.load(Operand::Val(idx_slot), IrTy::I64);
+        let next = self.bin(IrBinOp::Add, Operand::Val(iv3), Operand::int(1), IrTy::I64);
+        self.store(Operand::Val(idx_slot), next, IrTy::I64);
+        self.terminate(Term::Br(cond_bb));
+        self.switch(exit_bb);
+        Ok(Value::Place(p))
+    }
+
+    fn store_repeated_element(&mut self, ep: Val, v: &Value, elem_ty: &Ty, esz: u64) {
+        if is_aggregate(elem_ty) {
+            if let Value::Place(sp) = v {
+                self.memcpy(ep, sp.ptr, esz);
+            }
+        } else if let Value::Scalar(op, irty) = v {
+            self.store(Operand::Val(ep), op.clone(), *irty);
+        }
+    }
+
+    // ---------------------------------------------------------------- calls
+
+    fn lower_call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> Result<Value, CompileError> {
+        let info = self.checked.call_info.get(&e.id).cloned().ok_or_else(|| CompileError::new("internal error: missing call info", e.span))?;
+        match info.kind {
+            CallKind::Fn(target) | CallKind::Extern(target) => {
+                let idx = *self.checked.fn_by_name.get(&target).ok_or_else(|| CompileError::new(format!("internal error: missing function '{target}'"), e.span))?;
+                let inst = self.checked.functions[idx].clone();
+                let mut arg_vals = Vec::new();
+                for a in args {
+                    arg_vals.push(self.lower_value(a)?);
+                }
+                let mut call_args: Vec<Operand> = Vec::new();
+                let mut sret_place: Option<Place> = None;
+                let ret_ty = inst.ret.clone();
+                if is_aggregate(&ret_ty) {
+                    let p = self.make_temp(&ret_ty);
+                    call_args.push(Operand::Val(p.ptr));
+                    sret_place = Some(p);
+                }
+                for (i, (pname, pty)) in inst.params.iter().enumerate() {
+                    let _ = pname;
+                    let v = std::mem::replace(&mut arg_vals[i], Value::Unit);
+                    if let Ty::Ref(_, _) = pty {
+                        let (op, _) = Self::as_scalar(v)?;
+                        call_args.push(op);
+                    } else if is_aggregate(pty) {
+                        let p = Self::as_place(v)?;
+                        let (sz, al) = (size_of(pty, &self.checked.structs), align_of(pty, &self.checked.structs));
+                        let slot = self.new_alloca(sz.max(1), al.max(1), None);
+                        self.memcpy(slot, p.ptr, sz);
+                        self.kill_place(&p);
+                        call_args.push(Operand::Val(slot));
+                    } else {
+                        let (op, _) = Self::as_scalar(v)?;
+                        call_args.push(op);
+                    }
+                }
+                let ret_ir = if is_aggregate(&ret_ty) { IrTy::Unit } else { ir_scalar_ty(&ret_ty).unwrap_or(IrTy::Unit) };
+                if inst.is_extern {
+                    let params_ir: Vec<IrTy> = inst.params.iter().filter_map(|(_, t)| ir_scalar_ty(t)).collect();
+                    self.module.declare_extern(&target, params_ir, ret_ir);
+                }
+                let dst = if ret_ir == IrTy::Unit { None } else { Some(self.fresh()) };
+                self.emit(Inst::Call { dst, callee: target, args: call_args, ret: ret_ir });
+                if let Some(p) = sret_place {
+                    Ok(Value::Place(p))
+                } else if ret_ir == IrTy::Unit {
+                    Ok(Value::Unit)
+                } else {
+                    Ok(Value::Scalar(Operand::Val(dst.unwrap()), ret_ir))
+                }
+            }
+            CallKind::Builtin(b) => self.lower_builtin(e, b, args, info.ret),
+            CallKind::Method(_) | CallKind::Gpu(_) => Err(CompileError::new(format!("internal error: unexpected call kind for '{name}'"), e.span)),
+        }
+    }
+
+    fn lower_builtin(&mut self, e: &Expr, b: Builtin, args: &[Expr], ret_ty: Ty) -> Result<Value, CompileError> {
+        match b {
+            Builtin::VecNew => {
+                let p = self.make_temp(&ret_ty);
+                self.extern_call("__flux_vec_new", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(p.ptr)], IrTy::Unit);
+                Ok(Value::Place(p))
+            }
+            Builtin::VecWithCapacity => {
+                let (n, nty) = self.lower_scalar(&args[0])?;
+                let n64 = self.to_index_i64(n, nty, &self.checked.expr_ty[&args[0].id].clone());
+                let Ty::Vec(elem) = &ret_ty else { return Err(CompileError::new("internal error: vec_with_capacity return type", e.span)); };
+                let esz = size_of(elem, &self.checked.structs);
+                let eal = align_of(elem, &self.checked.structs);
+                let p = self.make_temp(&ret_ty);
+                self.extern_call(
+                    "__flux_vec_with_capacity",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(p.ptr), n64, Operand::int(esz as i128), Operand::int(eal as i128)],
+                    IrTy::Unit,
+                );
+                Ok(Value::Place(p))
+            }
+            Builtin::StringNew => {
+                let p = self.make_temp(&ret_ty);
+                self.extern_call("__flux_string_new", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(p.ptr)], IrTy::Unit);
+                Ok(Value::Place(p))
+            }
+            Builtin::StringFrom => {
+                let sp = Self::as_place(self.lower_value(&args[0])?)?;
+                let ptr = self.load(Operand::Val(sp.ptr), IrTy::Ptr);
+                let len = self.load_i64(sp.ptr, 8);
+                let p = self.make_temp(&ret_ty);
+                self.extern_call(
+                    "__flux_string_from",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(ptr), Operand::Val(len), Operand::Val(p.ptr)],
+                    IrTy::Unit,
+                );
+                Ok(Value::Place(p))
+            }
+            Builtin::Print | Builtin::Println => {
+                let aty = self.checked.expr_ty[&args[0].id].clone();
+                self.lower_print_arg(&args[0], &aty)?;
+                if b == Builtin::Println {
+                    self.extern_call("__flux_print_newline", vec![], IrTy::Unit, vec![], IrTy::Unit);
+                }
+                Ok(Value::Unit)
+            }
+            Builtin::PtrRead => {
+                let (ptrop, _) = self.lower_scalar(&args[0])?;
+                let irty = ir_scalar_ty(&ret_ty).ok_or_else(|| CompileError::new("internal error: ptr_read return type", e.span))?;
+                let v = self.load(ptrop, irty);
+                Ok(Value::Scalar(Operand::Val(v), irty))
+            }
+            Builtin::PtrWrite => {
+                let (ptrop, _) = self.lower_scalar(&args[0])?;
+                let (vo, irty) = self.lower_scalar(&args[1])?;
+                self.store(ptrop, vo, irty);
+                Ok(Value::Unit)
+            }
+            Builtin::Exit => {
+                let (co, cty) = self.lower_scalar(&args[0])?;
+                let c32 = if cty == IrTy::I32 { co } else { self.cast(CastOp::Trunc, co, cty, IrTy::I32) };
+                self.decl_runtime("__flux_exit", vec![IrTy::I32], IrTy::Unit);
+                self.emit(Inst::Call { dst: None, callee: "__flux_exit".into(), args: vec![c32], ret: IrTy::Unit });
+                self.terminate(Term::Unreachable);
+                Ok(Value::Unit)
+            }
+            Builtin::Join => {
+                let tp = Self::as_place(self.lower_value(&args[0])?)?;
+                let handle = self.load(Operand::Val(tp.ptr), IrTy::Ptr);
+                let out_slot = self.new_alloca(8, 8, Some(IrTy::I64));
+                self.store(Operand::Val(out_slot), Operand::int(0), IrTy::I64);
+                self.extern_call(
+                    "__flux_task_join",
+                    vec![IrTy::Ptr, IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(handle), Operand::Val(out_slot)],
+                    IrTy::Unit,
+                );
+                let irty = ir_scalar_ty(&ret_ty).ok_or_else(|| CompileError::new("internal error: join return type", e.span))?;
+                let slot_val = self.load(Operand::Val(out_slot), IrTy::I64);
+                let res = self.decode_slot_i64(Operand::Val(slot_val), &ret_ty, irty);
+                Ok(Value::Scalar(res, irty))
+            }
+            Builtin::TimeNs => {
+                let v = self.extern_call("__flux_time_ns", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            Builtin::Threads => {
+                let v = self.extern_call("__flux_threads", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+        }
+    }
+
+    fn lower_print_arg(&mut self, arg: &Expr, ty: &Ty) -> Result<(), CompileError> {
+        match ty {
+            Ty::Str | Ty::String => {
+                let p = self.lower_place_any(arg)?;
+                let ptr = self.load(Operand::Val(p.ptr), IrTy::Ptr);
+                let len = self.load_i64(p.ptr, 8);
+                self.extern_call("__flux_write", vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(ptr), Operand::Val(len)], IrTy::Unit);
+            }
+            _ => {
+                let (o, irty) = self.lower_scalar(arg)?;
+                match ty {
+                    Ty::Bool => {
+                        let z = self.cast(CastOp::ZExt, o, IrTy::Bool, IrTy::I32);
+                        self.extern_call("__flux_print_bool", vec![IrTy::I32], IrTy::Unit, vec![z], IrTy::Unit);
+                    }
+                    Ty::I32 => {
+                        let z = self.cast(CastOp::SExt, o, IrTy::I32, IrTy::I64);
+                        self.extern_call("__flux_print_i64", vec![IrTy::I64], IrTy::Unit, vec![z], IrTy::Unit);
+                    }
+                    Ty::I64 => {
+                        self.extern_call("__flux_print_i64", vec![IrTy::I64], IrTy::Unit, vec![o], IrTy::Unit);
+                    }
+                    Ty::U64 | Ty::Usize => {
+                        self.extern_call("__flux_print_u64", vec![IrTy::I64], IrTy::Unit, vec![o], IrTy::Unit);
+                    }
+                    Ty::F32 => {
+                        let d = self.cast(CastOp::FPExt, o, IrTy::F32, IrTy::F64);
+                        self.extern_call("__flux_print_f64", vec![IrTy::F64], IrTy::Unit, vec![d], IrTy::Unit);
+                    }
+                    Ty::F64 => {
+                        self.extern_call("__flux_print_f64", vec![IrTy::F64], IrTy::Unit, vec![o], IrTy::Unit);
+                    }
+                    _ => {
+                        let _ = irty;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_method(&mut self, e: &Expr, receiver: &Expr, args: &[Expr]) -> Result<Value, CompileError> {
+        let info = self.checked.call_info.get(&e.id).cloned().ok_or_else(|| CompileError::new("internal error: missing method info", e.span))?;
+        let CallKind::Method(m) = info.kind else { return Err(CompileError::new("internal error: not a method call", e.span)); };
+        let recv_raw_ty = self.checked.expr_ty[&receiver.id].clone();
+        let mut peeled = recv_raw_ty.clone();
+        while let Ty::Ref(inner, _) = peeled {
+            peeled = *inner;
+        }
+        let recv_ptr = |this: &mut Self| -> Result<Val, CompileError> {
+            if matches!(recv_raw_ty, Ty::Ref(_, _)) {
+                let (op, _) = Self::as_scalar(this.lower_value(receiver)?)?;
+                match op {
+                    Operand::Val(v) => Ok(v),
+                    _ => Err(CompileError::new("internal error: reference receiver is not a pointer", receiver.span)),
+                }
+            } else {
+                Ok(this.lower_place_any(receiver)?.ptr)
+            }
+        };
+        match m {
+            BuiltinMethod::Len => match &peeled {
+                Ty::Str | Ty::String | Ty::Vec(_) => {
+                    let ptr = recv_ptr(self)?;
+                    let len = self.load_i64(ptr, 8);
+                    Ok(Value::Scalar(Operand::Val(len), IrTy::I64))
+                }
+                Ty::Array(_, n) => Ok(Value::Scalar(Operand::int(*n as i128), IrTy::I64)),
+                _ => Err(CompileError::new("internal error: len on unsupported receiver", e.span)),
+            },
+            BuiltinMethod::Push => {
+                let Ty::Vec(elem) = peeled.clone() else { return Err(CompileError::new("internal error: push on non-Vec", e.span)); };
+                let rp = recv_ptr(self)?;
+                let ev = self.lower_value(&args[0])?;
+                let esz = size_of(&elem, &self.checked.structs);
+                let eal = align_of(&elem, &self.checked.structs);
+                let elem_ptr = if is_aggregate(&elem) {
+                    let p = Self::as_place(ev)?;
+                    // Always spill the element to a fresh temporary first. If
+                    // the argument is `v[i]` from the same vector, the slow
+                    // path may reallocate and free the old buffer before
+                    // copying the element.
+                    let tmp = self.new_alloca(esz.max(1), eal.max(1), None);
+                    self.memcpy(tmp, p.ptr, esz);
+                    if needs_drop(&elem, &self.checked.structs) {
+                        self.kill_place(&p);
+                    }
+                    tmp
+                } else {
+                    let (op, irty) = Self::as_scalar(ev)?;
+                    let slot = self.new_alloca(esz.max(1), eal.max(1), Some(irty));
+                    self.store(Operand::Val(slot), op, irty);
+                    slot
+                };
+                // Inline the common push fast path (len < cap): copy the
+                // element directly and bump len. Fall back to the runtime for
+                // growth so reallocation and diagnostics stay in one place.
+                let ptr = self.load(Operand::Val(rp), IrTy::Ptr);
+                let len = self.load_i64(rp, 8);
+                let cap = self.load_i64(rp, 16);
+                let room = self.cmp(CmpOp::LtU, Operand::Val(len), Operand::Val(cap), IrTy::I64);
+                let fast_bb = self.new_block();
+                let slow_bb = self.new_block();
+                let merge_bb = self.new_block();
+                self.terminate(Term::CondBr { cond: room, t: fast_bb, f: slow_bb });
+                self.switch(fast_bb);
+                if esz > 0 {
+                    let dst = self.addr_index(Operand::Val(ptr), Operand::Val(len), esz);
+                    self.memcpy(dst, elem_ptr, esz);
+                }
+                let newlen = self.bin(IrBinOp::Add, Operand::Val(len), Operand::int(1), IrTy::I64);
+                let len_slot = self.addr(rp, 8);
+                self.store(Operand::Val(len_slot), newlen, IrTy::I64);
+                self.terminate(Term::Br(merge_bb));
+                self.switch(slow_bb);
+                self.extern_call(
+                    "__flux_vec_push",
+                    vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(rp), Operand::Val(elem_ptr), Operand::int(esz as i128), Operand::int(eal as i128)],
+                    IrTy::Unit,
+                );
+                self.terminate(Term::Br(merge_bb));
+                self.switch(merge_bb);
+                Ok(Value::Unit)
+            }
+            BuiltinMethod::PushStr => {
+                let rp = recv_ptr(self)?;
+                let sp = Self::as_place(self.lower_value(&args[0])?)?;
+                let ptr = self.load(Operand::Val(sp.ptr), IrTy::Ptr);
+                let len = self.load_i64(sp.ptr, 8);
+                self.extern_call(
+                    "__flux_string_push_str",
+                    vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(rp), Operand::Val(ptr), Operand::Val(len)],
+                    IrTy::Unit,
+                );
+                Ok(Value::Unit)
+            }
+            BuiltinMethod::ToString => {
+                let rp = recv_ptr(self)?;
+                let ptr = self.load(Operand::Val(rp), IrTy::Ptr);
+                let len = self.load_i64(rp, 8);
+                let p = self.make_temp(&Ty::String);
+                self.extern_call(
+                    "__flux_string_from",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(ptr), Operand::Val(len), Operand::Val(p.ptr)],
+                    IrTy::Unit,
+                );
+                Ok(Value::Place(p))
+            }
+        }
+    }
+
+    fn encode_slot_i64(&mut self, op: Operand, irty: IrTy, ty: &Ty, for_scalar: bool) -> Operand {
+        let _ = for_scalar;
+        match ty {
+            Ty::Bool => self.cast(CastOp::ZExt, op, IrTy::Bool, IrTy::I64),
+            Ty::I32 => self.cast(CastOp::SExt, op, IrTy::I32, IrTy::I64),
+            Ty::I64 | Ty::U64 | Ty::Usize => op,
+            Ty::F32 => {
+                let bits = self.bitcast(op, IrTy::F32, IrTy::I32);
+                self.cast(CastOp::ZExt, bits, IrTy::I32, IrTy::I64)
+            }
+            Ty::F64 => self.bitcast(op, IrTy::F64, IrTy::I64),
+            _ => {
+                let _ = irty;
+                op
+            }
+        }
+    }
+
+    fn decode_slot_i64(&mut self, slot_i64: Operand, ty: &Ty, irty: IrTy) -> Operand {
+        match ty {
+            Ty::Bool => self.cmp(CmpOp::Ne, slot_i64, Operand::int(0), IrTy::I64),
+            Ty::I32 => self.cast(CastOp::Trunc, slot_i64, IrTy::I64, IrTy::I32),
+            Ty::I64 | Ty::U64 | Ty::Usize => slot_i64,
+            Ty::F32 => {
+                let low = self.cast(CastOp::Trunc, slot_i64, IrTy::I64, IrTy::I32);
+                self.bitcast(low, IrTy::I32, IrTy::F32)
+            }
+            Ty::F64 => self.bitcast(slot_i64, IrTy::I64, IrTy::F64),
+            _ => {
+                let _ = irty;
+                slot_i64
+            }
+        }
+    }
+
+    fn lower_gpu(&mut self, e: &Expr, all_args: &[Expr]) -> Result<Value, CompileError> {
+        let info = self.checked.call_info.get(&e.id).cloned().ok_or_else(|| CompileError::new("internal error: missing gpu call info", e.span))?;
+        let CallKind::Gpu(g) = info.kind else { return Err(CompileError::new("internal error: not a gpu call", e.span)); };
+        let args: &[Expr] = if g == GpuBuiltin::Launch { &all_args[1..] } else { all_args };
+        match g {
+            GpuBuiltin::Alloc => {
+                let ret_ty = info.ret.clone();
+                let Ty::GpuBuf(elem) = &ret_ty else { return Err(CompileError::new("internal error: gpu.alloc return type", e.span)); };
+                let (n, nty) = self.lower_scalar(&args[0])?;
+                let n64 = self.to_index_i64(n, nty, &self.checked.expr_ty[&args[0].id].clone());
+                let esz = size_of(elem, &self.checked.structs);
+                // Pass element count and element size separately; the runtime
+                // checks for multiplication overflow and records the element
+                // count for host read/write bounds checks.
+                let handle = self.extern_call(
+                    "__flux_gpu_alloc",
+                    vec![IrTy::I64, IrTy::I64],
+                    IrTy::I64,
+                    vec![n64.clone(), Operand::int(esz as i128)],
+                    IrTy::I64,
+                )
+                .unwrap();
+                let p = self.make_temp(&ret_ty);
+                self.store(Operand::Val(p.ptr), Operand::Val(handle), IrTy::I64);
+                let (vo, _) = self.lower_scalar(&args[1])?;
+                let (fill_name, val_for_call) = match elem.as_ref() {
+                    Ty::F32 => ("__flux_gpu_fill_f32", vo),
+                    Ty::F64 => ("__flux_gpu_fill_f64", vo),
+                    Ty::I32 => ("__flux_gpu_fill_i32", vo),
+                    _ => return Err(CompileError::new("unsupported gpu buffer element type", e.span)),
+                };
+                let expect_ir = ir_scalar_ty(elem).unwrap();
+                self.extern_call(
+                    fill_name,
+                    vec![IrTy::I64, IrTy::I64, expect_ir],
+                    IrTy::Unit,
+                    vec![Operand::Val(handle), n64, val_for_call],
+                    IrTy::Unit,
+                );
+                Ok(Value::Place(p))
+            }
+            GpuBuiltin::Read => {
+                let bp = Self::as_place(self.lower_value(&args[0])?)?;
+                let handle = self.load(Operand::Val(bp.ptr), IrTy::I64);
+                let (idx, ity) = self.lower_scalar(&args[1])?;
+                let idx64 = self.to_index_i64(idx, ity, &self.checked.expr_ty[&args[1].id].clone());
+                let elem = match &info.ret {
+                    Ty::F32 => ("__flux_gpu_read_f32", IrTy::F32),
+                    Ty::F64 => ("__flux_gpu_read_f64", IrTy::F64),
+                    Ty::I32 => ("__flux_gpu_read_i32", IrTy::I32),
+                    _ => return Err(CompileError::new("unsupported gpu read type", e.span)),
+                };
+                let v = self.extern_call(elem.0, vec![IrTy::I64, IrTy::I64], elem.1, vec![Operand::Val(handle), idx64], elem.1).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), elem.1))
+            }
+            GpuBuiltin::Write => {
+                let bp = Self::as_place(self.lower_value(&args[0])?)?;
+                let handle = self.load(Operand::Val(bp.ptr), IrTy::I64);
+                let (idx, ity) = self.lower_scalar(&args[1])?;
+                let idx64 = self.to_index_i64(idx, ity, &self.checked.expr_ty[&args[1].id].clone());
+                let (vo, vir) = self.lower_scalar(&args[2])?;
+                let bty = self.checked.expr_ty[&args[0].id].clone();
+                let Ty::GpuBuf(elem) = bty else { return Err(CompileError::new("internal error: gpu.write buffer type", e.span)); };
+                let name = match elem.as_ref() {
+                    Ty::F32 => "__flux_gpu_write_f32",
+                    Ty::F64 => "__flux_gpu_write_f64",
+                    Ty::I32 => "__flux_gpu_write_i32",
+                    _ => return Err(CompileError::new("unsupported gpu write type", e.span)),
+                };
+                self.extern_call(
+                    name,
+                    vec![IrTy::I64, IrTy::I64, vir],
+                    IrTy::Unit,
+                    vec![Operand::Val(handle), idx64, vo],
+                    IrTy::Unit,
+                );
+                Ok(Value::Unit)
+            }
+            GpuBuiltin::Sync => {
+                self.extern_call("__flux_gpu_sync", vec![], IrTy::Unit, vec![], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            GpuBuiltin::Available => {
+                let v = self.extern_call("__flux_gpu_available", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                let b = self.cmp(CmpOp::Ne, Operand::Val(v), Operand::int(0), IrTy::I64);
+                Ok(Value::Scalar(b, IrTy::Bool))
+            }
+            GpuBuiltin::Launch => {
+                let li = self.checked.gpu_launch_info[&e.id].clone();
+                let kernel = self.checked.kernels[li.kernel].clone();
+                let nbuf = kernel.params.iter().filter(|p| matches!(p.ty, Ty::Slice(_, _))).count();
+                let n_scalars = kernel.params.len() - nbuf;
+                let nslots = n_scalars + nbuf;
+                let handles_slot = self.new_alloca(((nbuf as u64) * 8).max(8), 8, None);
+                let slots_slot = self.new_alloca(((nslots as u64) * 8).max(8), 8, None);
+                let mut handles: Vec<Operand> = Vec::new();
+                let mut scalar_index = 0usize;
+                let mut slice_index = 0usize;
+                for (i, p) in kernel.params.iter().enumerate() {
+                    let actual = &args[i];
+                    match &p.ty {
+                        Ty::Slice(elem, _) => {
+                            let bp = Self::as_place(self.lower_value(actual)?)?;
+                            let handle = self.load(Operand::Val(bp.ptr), IrTy::I64);
+                            let hp = self.addr(handles_slot, slice_index as u64 * 8);
+                            self.store(Operand::Val(hp), Operand::Val(handle), IrTy::I64);
+                            handles.push(Operand::Val(handle));
+                            let _ = elem;
+                            slice_index += 1;
+                        }
+                        scalar => {
+                            let (so, _irty) = self.lower_scalar(actual)?;
+                            let slot_val = self.encode_slot_i64(so, ir_scalar_ty(scalar).unwrap_or(IrTy::I64), scalar, true);
+                            let sp = self.addr(slots_slot, scalar_index as u64 * 8);
+                            self.store(Operand::Val(sp), slot_val, IrTy::I64);
+                            scalar_index += 1;
+                        }
+                    }
+                }
+                // Hidden slice lengths, in slice-parameter order.
+                let mut sidx = 0usize;
+                for p in kernel.params.iter() {
+                    if let Ty::Slice(elem, _) = &p.ty {
+                        let handle = handles[sidx].clone();
+                        let bytes = self.extern_call("__flux_gpu_bytes", vec![IrTy::I64], IrTy::I64, vec![handle], IrTy::I64).unwrap();
+                        let esz = size_of(elem, &self.checked.structs);
+                        let len = if esz <= 1 {
+                            Operand::Val(bytes)
+                        } else {
+                            self.bin(IrBinOp::DivU, Operand::Val(bytes), Operand::int(esz as i128), IrTy::I64)
+                        };
+                        let off = (n_scalars + sidx) as u64 * 8;
+                        let sp = self.addr(slots_slot, off);
+                        self.store(Operand::Val(sp), len, IrTy::I64);
+                        sidx += 1;
+                    }
+                }
+                self.extern_call(
+                    "__flux_gpu_launch",
+                    vec![IrTy::I32, IrTy::Ptr, IrTy::I32, IrTy::Ptr, IrTy::I32, IrTy::I64, IrTy::I64],
+                    IrTy::Unit,
+                    vec![
+                        Operand::int(li.kernel as i128),
+                        Operand::Val(handles_slot),
+                        Operand::int(nbuf as i128),
+                        Operand::Val(slots_slot),
+                        Operand::int(nslots as i128),
+                        Operand::int(0),
+                        Operand::int(0),
+                    ],
+                    IrTy::Unit,
+                );
+                Ok(Value::Unit)
+            }
+            GpuBuiltin::ThreadId => Err(CompileError::new("internal error: gpu.thread_id in host code", e.span)),
+        }
+    }
+
+    fn lower_spawn(&mut self, e: &Expr, inner: &Expr) -> Result<Value, CompileError> {
+        let info = self.checked.spawn_info[&e.id].clone();
+        let ExprKind::Call { args, .. } = &inner.kind else { return Err(CompileError::new("internal error: spawn without call", e.span)); };
+        let mut vals = Vec::new();
+        for a in args {
+            let (op, irty) = self.lower_scalar(a)?;
+            vals.push((op, irty, self.checked.expr_ty[&a.id].clone()));
+        }
+        let slots = self.new_alloca(((vals.len() as u64) * 8).max(8), 8, None);
+        for (i, (op, irty, ty)) in vals.into_iter().enumerate() {
+            let enc = self.encode_slot_i64(op, irty, &ty, true);
+            let sp = self.addr(slots, i as u64 * 8);
+            self.store(Operand::Val(sp), enc, IrTy::I64);
+        }
+        self.outlines.push(PendingOutline {
+            name: info.outline_name.clone(),
+            target_fn: info.target_fn.clone(),
+            arg_tys: info.arg_tys.clone(),
+            ret_ty: info.ret_ty.clone(),
+        });
+        self.decl_runtime("__flux_task_spawn", vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64, IrTy::I64], IrTy::Ptr);
+        let dst = self.fresh();
+        self.emit(Inst::Call {
+            dst: Some(dst),
+            callee: "__flux_task_spawn".into(),
+            args: vec![
+                Operand::Const(Const::FuncPtr(info.outline_name.clone())),
+                Operand::Val(slots),
+                Operand::int(vals_len_bytes(&info.arg_tys) as i128),
+                Operand::int(8),
+            ],
+            ret: IrTy::Ptr,
+        });
+        let task_ty = Ty::Task(Box::new(info.ret_ty.clone()));
+        let p = self.make_temp(&task_ty);
+        self.store(Operand::Val(p.ptr), Operand::Val(dst), IrTy::Ptr);
+        Ok(Value::Place(p))
+    }
+}
+
+fn vals_len_bytes(tys: &[Ty]) -> u64 {
+    (tys.len() as u64) * 8
+}
+
+fn lower_function(checked: &CheckedProgram, fn_idx: usize, module: &mut IrModule, outlines: &mut Vec<PendingOutline>) -> Result<IrFunction, CompileError> {
+    let inst = checked.functions[fn_idx].clone();
+    let body = inst.body.clone().ok_or_else(|| CompileError::new("internal error: missing body", inst.span))?;
+    let mut fl = FnLower::new(checked, module, outlines, inst.name.clone(), inst.ret.clone(), inst.name == "main");
+    let mut params = Vec::new();
+    if is_aggregate(&inst.ret) {
+        let v = fl.fresh();
+        params.push(IrParam { name: "sret".into(), ty: IrTy::Ptr, val: v });
+        fl.sret = Some(v);
+    }
+    fl.cleanup_scopes.push(Vec::new()); // root scope (params)
+    for (i, ((pname, pty), bid)) in inst.params.iter().zip(inst.param_bindings.iter()).enumerate() {
+        if is_aggregate(pty) {
+            let v = fl.fresh();
+            params.push(IrParam { name: format!("p{i}_{pname}"), ty: IrTy::Ptr, val: v });
+            let flag = if needs_drop(pty, &checked.structs) { Some(fl.new_flag(1)) } else { None };
+            fl.binding_locs.insert(*bid, BindingLoc { ptr: v, ty: pty.clone(), flag, mutable: false });
+            if let Some(flg) = flag {
+                fl.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr: v, ty: pty.clone(), flag: flg });
+            }
+        } else {
+            let irty = ir_scalar_ty(pty).ok_or_else(|| CompileError::new("internal error: bad scalar parameter type", inst.span))?;
+            let v = fl.fresh();
+            params.push(IrParam { name: format!("p{i}_{pname}"), ty: irty, val: v });
+            let (sz, al) = scalar_size_align(pty);
+            let slot = fl.new_alloca(sz, al, Some(irty));
+            fl.store(Operand::Val(slot), Operand::Val(v), irty);
+            fl.binding_locs.insert(*bid, BindingLoc { ptr: slot, ty: pty.clone(), flag: None, mutable: false });
+        }
+    }
+    if fl.is_main && fl.module.kernel_count > 0 {
+        if let Some(src) = fl.module.msl_source.clone() {
+            let mut bytes = src.as_bytes().to_vec();
+            bytes.push(0);
+            let g = fl.module.add_string(&bytes);
+            let kc = fl.module.kernel_count;
+            fl.decl_runtime("__flux_gpu_init", vec![IrTy::Ptr, IrTy::I32], IrTy::Unit);
+            fl.emit(Inst::Call {
+                dst: None,
+                callee: "__flux_gpu_init".into(),
+                args: vec![Operand::Const(Const::GlobalPtr(g)), Operand::int(kc as i128)],
+                ret: IrTy::Unit,
+            });
+        }
+    }
+    fl.cleanup_scopes.push(Vec::new()); // function body scope
+    for stmt in &body.stmts {
+        if fl.cur.is_none() {
+            break;
+        }
+        fl.lower_stmt(stmt)?;
+    }
+    if fl.cur.is_some() {
+        if let Some(tail) = &body.tail {
+            fl.lower_return(Some(tail))?;
+        } else if inst.ret == Ty::Unit {
+            fl.emit_cleanup_until(0);
+            fl.terminate(Term::Return(None));
+        } else {
+            return Err(CompileError::new("internal lowering error: function body has no value", inst.span));
+        }
+    }
+    let mut func = fl.finish();
+    func.params = params;
+    func.ret = if is_aggregate(&inst.ret) || inst.ret == Ty::Unit { IrTy::Unit } else { ir_scalar_ty(&inst.ret).unwrap_or(IrTy::Unit) };
+    Ok(func)
+}
+
+fn lower_outline(checked: &CheckedProgram, spec: &PendingOutline, module: &mut IrModule, outlines: &mut Vec<PendingOutline>) -> Result<IrFunction, CompileError> {
+    let mut fl = FnLower::new(checked, module, outlines, spec.name.clone(), Ty::Unit, false);
+    let argp = fl.fresh();
+    let resp = fl.fresh();
+    let params = vec![
+        IrParam { name: "args".into(), ty: IrTy::Ptr, val: argp },
+        IrParam { name: "result".into(), ty: IrTy::Ptr, val: resp },
+    ];
+    let mut call_args = Vec::new();
+    for (i, ty) in spec.arg_tys.iter().enumerate() {
+        let p = fl.addr(argp, i as u64 * 8);
+        let slot = fl.load(Operand::Val(p), IrTy::I64);
+        let irty = ir_scalar_ty(ty).unwrap_or(IrTy::I64);
+        let v = fl.decode_slot_i64(Operand::Val(slot), ty, irty);
+        call_args.push(v);
+    }
+    let ret_ir = ir_scalar_ty(&spec.ret_ty).unwrap_or(IrTy::I64);
+    let dst = fl.fresh();
+    fl.emit(Inst::Call { dst: Some(dst), callee: spec.target_fn.clone(), args: call_args, ret: ret_ir });
+    let enc = fl.encode_slot_i64(Operand::Val(dst), ret_ir, &spec.ret_ty, false);
+    fl.store(Operand::Val(resp), enc, IrTy::I64);
+    fl.terminate(Term::Return(None));
+    let mut f = fl.finish();
+    f.params = params;
+    f.ret = IrTy::Unit;
+    Ok(f)
+}
