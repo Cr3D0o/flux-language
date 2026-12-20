@@ -4,6 +4,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,10 +26,27 @@ EXAMPLES = {
     "inline_loop.flux": "15\n10\n11",
     "owned_array.flux": "hello\nworld\n5\nbeta\n4",
     "vec_push_alias.flux": "3\n1\n2",
+    "bce_loop.flux": "10\n13\n16\n19\n22\n10\n20\n30\n40",
+    "bce_offsets.flux": "35\n65\n110\n245\n575",
+    "vec_growth.flux": "135\n20\n2470",
 }
 
-def run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+DIFF_EXAMPLES = [
+    "basics.flux",
+    "inline_loop.flux",
+    "owned_array.flux",
+    "vec_push_alias.flux",
+    "nested_owned.flux",
+    "generics.flux",
+    "bce_loop.flux",
+    "bce_offsets.flux",
+    "vec_growth.flux",
+]
+
+
+def run(cmd, env=None):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
+
 
 def main():
     if not FLUXC.exists():
@@ -42,14 +60,14 @@ def main():
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:500])
-    # Optimizer differential checks: --opt 0 and --opt 2 must agree exactly.
-    for name in ["basics.flux", "inline_loop.flux", "owned_array.flux", "vec_push_alias.flux", "nested_owned.flux", "generics.flux"]:
+    # Optimizer differential checks: --opt 0, --opt 1 and --opt 2 must agree exactly.
+    for name in DIFF_EXAMPLES:
         outs = {}
-        for opt in ("0", "2"):
+        for opt in ("0", "1", "2"):
             r = run([str(FLUXC), "run", str(ROOT / "examples" / name), "--opt", opt])
             outs[opt] = (r.returncode, r.stdout.strip())
-        ok = outs["0"] == outs["2"] and outs["0"][0] == 0
-        print(f"{'PASS' if ok else 'FAIL'} opt0-vs-opt2 {name}")
+        ok = len(set(outs.values())) == 1 and outs["0"][0] == 0
+        print(f"{'PASS' if ok else 'FAIL'} opt0-vs-opt1-vs-opt2 {name}")
         if not ok:
             failures += 1
             print("  ", outs)
@@ -60,6 +78,112 @@ def main():
     if not ok:
         failures += 1
         print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:500])
+    # Bounds-check elimination must actually remove proven checks while keeping
+    # the checked fallback when its guard can be false.
+    for name, _expected in (("bce_loop.flux", "10\n13\n16\n19\n22\n10\n20\n30\n40"), ("bce_offsets.flux", "35\n65\n110\n245\n575")):
+        r = run([str(FLUXC), "run", str(ROOT / "examples" / name), "--stats"])
+        ok = (
+            r.returncode == 0
+            and r.stdout.strip() == _expected
+            and "bounds checks removed in loop fast paths:" in r.stderr
+        )
+        print(f"{'PASS' if ok else 'FAIL'} optimiser {name} removes proven checks")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+    # Loops whose length changes inside the loop, or whose values are live out
+    # without a phi, must keep all checks (no fast-path line in --stats).
+    for name, expected in (("bce_length_mutated.flux", "45"), ("bce_live_out.flux", "7")):
+        r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name), "--stats"])
+        ok = (
+            r.returncode == 0
+            and r.stdout.strip() == expected
+            and "bounds checks removed" not in r.stderr
+        )
+        print(f"{'PASS' if ok else 'FAIL'} optimiser {name} keeps checks")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+    for name in ("bce_guard_false.flux", "bce_offset_guard_false.flux", "bce_overflow_guard_false.flux"):
+        r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
+        ok = r.returncode != 0 and "bounds check failed" in r.stderr and r.stdout.strip() == ""
+        print(f"{'PASS' if ok else 'FAIL'} runtime-fail {name}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'no diagnostic'}")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+    # LLVM declarations must keep runtime attributes only for the matching ABI;
+    # a user extern that reuses a runtime name gets a plain declaration.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        attr_src = td / "attrs.flux"
+        attr_src.write_text(
+            "fn main() -> i32 {\n"
+            "    let mut v = vec_with_capacity::<i64>(4);\n"
+            "    v.push(7);\n"
+            "    println(v[0]);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        r = run([str(FLUXC), "build", str(attr_src), "--emit-llvm", "-o", str(td / "attrs_bin")])
+        needed = [
+            "declare noalias ptr @__flux_vec_alloc(i64, i64, i64) nounwind",
+            "declare void @__flux_vec_push_grow(ptr nocapture, ptr nocapture, i64, i64, ptr nocapture, i64, i64) nounwind",
+            "declare void @__flux_free(ptr nocapture) nounwind",
+            "declare void @__flux_bounds_fail(i64, i64) noreturn cold nounwind",
+        ]
+        ok = r.returncode == 0 and all(decl in r.stdout for decl in needed)
+        print(f"{'PASS' if ok else 'FAIL'} LLVM runtime declaration attributes")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stderr:", r.stderr[:500])
+        coll_src = td / "collision.flux"
+        coll_src.write_text(
+            'extern "C" fn __flux_vec_alloc(a: i64) -> i64;\n'
+            "fn main() -> i32 {\n"
+            "    let x = unsafe { __flux_vec_alloc(4) };\n"
+            "    println(x);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        r = run([str(FLUXC), "build", str(coll_src), "--emit-llvm", "-o", str(td / "coll_bin")])
+        lines = [line.strip() for line in r.stdout.splitlines()]
+        ok = (
+            r.returncode == 0
+            and "declare i64 @__flux_vec_alloc(i64)" in lines
+            and not any("noalias" in line and "@__flux_vec_alloc" in line for line in lines)
+            and not any(line.endswith("@__flux_vec_alloc(i64) nounwind") for line in lines)
+        )
+        print(f"{'PASS' if ok else 'FAIL'} LLVM extern signature collision keeps plain declaration")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stderr:", r.stderr[:500], "lines:", [l for l in lines if "__flux_vec_alloc" in l])
+    # Allocator scribbling catches use-after-free in move/drop/push alias paths.
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            for name, expected in (
+                ("vec_push_alias.flux", "3\n1\n2"),
+                ("vec_growth.flux", "135\n20\n2470"),
+                ("owned_array.flux", "hello\nworld\n5\nbeta\n4"),
+            ):
+                exe = td / (Path(name).stem + "_scribble")
+                rb = run([str(FLUXC), "build", str(ROOT / "examples" / name), "-o", str(exe)])
+                ok = False
+                if rb.returncode == 0:
+                    env = dict(os.environ)
+                    env["MallocScribble"] = "1"
+                    env["MallocPreScribble"] = "1"
+                    rr = run([str(exe)], env=env)
+                    ok = rr.returncode == 0 and rr.stdout.strip() == expected
+                    err = rr.stderr[:500]
+                else:
+                    err = rb.stderr[:500]
+                print(f"{'PASS' if ok else 'FAIL'} MallocScribble {name}")
+                if not ok:
+                    failures += 1
+                    print("  ", err)
+    else:
+        print("SKIP MallocScribble tests (libmalloc is macOS-only)")
     # threads.flux: first line is worker count (machine dependent), rest fixed.
     r = run([str(FLUXC), "run", str(ROOT / "examples" / "threads.flux")])
     lines = r.stdout.strip().splitlines()
@@ -98,6 +222,7 @@ def main():
             failures += 1
     print(f"{failures} failure(s)")
     return 1 if failures else 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

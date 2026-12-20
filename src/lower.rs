@@ -412,9 +412,9 @@ impl<'a> FnLower<'a> {
                 self.extern_call("__flux_gpu_free", vec![IrTy::I64], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
             }
             Ty::Vec(elem) => {
+                let data = self.load(Operand::Val(ptr), IrTy::Ptr);
                 if needs_drop(elem, &self.checked.structs) {
                     let len = self.load_i64(ptr, 8);
-                    let data = self.load(Operand::Val(ptr), IrTy::Ptr);
                     let (esize, _) = (size_of(elem, &self.checked.structs), align_of(elem, &self.checked.structs));
                     let idx_slot = self.new_alloca(8, 8, Some(IrTy::I64));
                     self.store(Operand::Val(idx_slot), Operand::int(0), IrTy::I64);
@@ -438,7 +438,14 @@ impl<'a> FnLower<'a> {
                     }
                     self.switch(exit_bb);
                 }
-                self.extern_call("__flux_vec_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(ptr)], IrTy::Unit);
+                // Free the data pointer directly; keeping the Vec struct out of
+                // runtime calls lets LLVM scalarize its ptr/len/cap fields.
+                self.extern_call("__flux_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(data)], IrTy::Unit);
+                // Clear the fields after freeing, matching the old runtime
+                // helper's defensive behavior if cleanup ever runs twice.
+                self.store(Operand::Val(ptr), Operand::Const(Const::Null), IrTy::Ptr);
+                self.store_i64(ptr, 8, Operand::int(0));
+                self.store_i64(ptr, 16, Operand::int(0));
             }
             Ty::Array(elem, n) => {
                 if *n > 0 && needs_drop(elem, &self.checked.structs) {
@@ -1556,7 +1563,9 @@ impl<'a> FnLower<'a> {
         match b {
             Builtin::VecNew => {
                 let p = self.make_temp(&ret_ty);
-                self.extern_call("__flux_vec_new", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(p.ptr)], IrTy::Unit);
+                self.store(Operand::Val(p.ptr), Operand::Const(Const::Null), IrTy::Ptr);
+                self.store_i64(p.ptr, 8, Operand::int(0));
+                self.store_i64(p.ptr, 16, Operand::int(0));
                 Ok(Value::Place(p))
             }
             Builtin::VecWithCapacity => {
@@ -1566,13 +1575,18 @@ impl<'a> FnLower<'a> {
                 let esz = size_of(elem, &self.checked.structs);
                 let eal = align_of(elem, &self.checked.structs);
                 let p = self.make_temp(&ret_ty);
-                self.extern_call(
-                    "__flux_vec_with_capacity",
-                    vec![IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64],
-                    IrTy::Unit,
-                    vec![Operand::Val(p.ptr), n64, Operand::int(esz as i128), Operand::int(eal as i128)],
-                    IrTy::Unit,
-                );
+                let data = self
+                    .extern_call(
+                        "__flux_vec_alloc",
+                        vec![IrTy::I64, IrTy::I64, IrTy::I64],
+                        IrTy::Ptr,
+                        vec![n64.clone(), Operand::int(esz as i128), Operand::int(eal as i128)],
+                        IrTy::Ptr,
+                    )
+                    .unwrap();
+                self.store(Operand::Val(p.ptr), Operand::Val(data), IrTy::Ptr);
+                self.store_i64(p.ptr, 8, Operand::int(0));
+                self.store_i64(p.ptr, 16, n64);
                 Ok(Value::Place(p))
             }
             Builtin::StringNew => {
@@ -1726,7 +1740,7 @@ impl<'a> FnLower<'a> {
                 let ev = self.lower_value(&args[0])?;
                 let esz = size_of(&elem, &self.checked.structs);
                 let eal = align_of(&elem, &self.checked.structs);
-                let elem_ptr = if is_aggregate(&elem) {
+                let (elem_ptr, elem_scalar) = if is_aggregate(&elem) {
                     let p = Self::as_place(ev)?;
                     // Always spill the element to a fresh temporary first. If
                     // the argument is `v[i]` from the same vector, the slow
@@ -1737,16 +1751,16 @@ impl<'a> FnLower<'a> {
                     if needs_drop(&elem, &self.checked.structs) {
                         self.kill_place(&p);
                     }
-                    tmp
+                    (Some(tmp), None)
                 } else {
                     let (op, irty) = Self::as_scalar(ev)?;
-                    let slot = self.new_alloca(esz.max(1), eal.max(1), Some(irty));
-                    self.store(Operand::Val(slot), op, irty);
-                    slot
+                    (None, Some((op, irty)))
                 };
-                // Inline the common push fast path (len < cap): copy the
-                // element directly and bump len. Fall back to the runtime for
-                // growth so reallocation and diagnostics stay in one place.
+                // Inline the common push fast path (len < cap). Scalar
+                // elements are stored directly, with no temporary slot on the
+                // fast path; aggregates copy from the alias-safe spill above.
+                // The slow path calls a field-based runtime helper and writes
+                // the returned fields back, so the Vec alloca never escapes.
                 let ptr = self.load(Operand::Val(rp), IrTy::Ptr);
                 let len = self.load_i64(rp, 8);
                 let cap = self.load_i64(rp, 16);
@@ -1758,20 +1772,46 @@ impl<'a> FnLower<'a> {
                 self.switch(fast_bb);
                 if esz > 0 {
                     let dst = self.addr_index(Operand::Val(ptr), Operand::Val(len), esz);
-                    self.memcpy(dst, elem_ptr, esz);
+                    if let Some((op, irty)) = elem_scalar.clone() {
+                        self.store(Operand::Val(dst), op, irty);
+                    } else if let Some(ep) = elem_ptr {
+                        self.memcpy(dst, ep, esz);
+                    }
                 }
                 let newlen = self.bin(IrBinOp::Add, Operand::Val(len), Operand::int(1), IrTy::I64);
-                let len_slot = self.addr(rp, 8);
-                self.store(Operand::Val(len_slot), newlen, IrTy::I64);
+                self.store_i64(rp, 8, newlen);
                 self.terminate(Term::Br(merge_bb));
                 self.switch(slow_bb);
+                let arg_ptr = if let Some(ep) = elem_ptr {
+                    ep
+                } else {
+                    let (op, irty) = elem_scalar.clone().unwrap();
+                    let slot = self.new_alloca(esz.max(1), eal.max(1), Some(irty));
+                    self.store(Operand::Val(slot), op, irty);
+                    slot
+                };
+                let out_tmp = self.new_alloca(24, 8, None);
                 self.extern_call(
-                    "__flux_vec_push",
-                    vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64, IrTy::I64],
+                    "__flux_vec_push_grow",
+                    vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::I64],
                     IrTy::Unit,
-                    vec![Operand::Val(rp), Operand::Val(elem_ptr), Operand::int(esz as i128), Operand::int(eal as i128)],
+                    vec![
+                        Operand::Val(out_tmp),
+                        Operand::Val(ptr),
+                        Operand::Val(len),
+                        Operand::Val(cap),
+                        Operand::Val(arg_ptr),
+                        Operand::int(esz as i128),
+                        Operand::int(eal as i128),
+                    ],
                     IrTy::Unit,
                 );
+                let nptr = self.load(Operand::Val(out_tmp), IrTy::Ptr);
+                let nlen = self.load_i64(out_tmp, 8);
+                let ncap = self.load_i64(out_tmp, 16);
+                self.store(Operand::Val(rp), Operand::Val(nptr), IrTy::Ptr);
+                self.store_i64(rp, 8, Operand::Val(nlen));
+                self.store_i64(rp, 16, Operand::Val(ncap));
                 self.terminate(Term::Br(merge_bb));
                 self.switch(merge_bb);
                 Ok(Value::Unit)

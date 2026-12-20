@@ -9,16 +9,23 @@
 - Working GPU kernels (`f32`, `i32`) on the Apple M3, verified results and bandwidth measurement.
 - Cross-language benchmark suite and committed raw results; honest README, language, architecture, GPU, and benchmark docs.
 
-## Stage 1 — Performance: beat Rust on the measured loops without weakening safety
+## Stage 1 — Performance: match or beat Rust on the measured loops without weakening safety (in progress; first CPU pass done)
 
-Highest priority, because the benchmark evidence shows a 1.38×–2.16× gap on indexed vector loops and no lead on `fib` yet:
+The December 2026 CPU pass closed most of the measured gap without removing memory-safety checks:
 
-1. **Bounds-check elimination (BCE)** — add range/induction analysis on FLUX IR for canonical loops (`for i in start..end`, `while i < end`, constant and affine indices). Prove `idx < len` when the bound relates to a length check or a stable vector length, and remove redundant checks. Otherwise keep checks. Add tests with both provable and unprovable loops.
-2. **Loop versioning / `llvm.assume` hooks** — when the range cannot be proven statically, version the loop on a runtime check (`base + tripCount <= len`) so the hot loop has no per-element checks. Track aliasing between distinct `Vec` data pointers (allocator origin / `noalias` metadata) so LLVM can vectorize safely.
-3. **Alias metadata for mutable borrowed slices and `Vec` pointers** — provide `noalias`/restrict information where FLUX's ownership rules guarantee distinct access, enabling SLP/loop vectorization.
-4. **Specialize more hot runtime builtins** — inline growing-push slow path metadata, `String::push_str` fast path, `gpu.alloc` fill fast paths; keep runtime diagnostics in one place.
-5. **Improve optimizer infrastructure** — dominator trees, loop analysis, use-def chains, scalar evolution, better inlining heuristics; add IR-level tests for each pass.
-6. **Re-measure** with `benchmarks/run.py`. Target: within 10% of Rust on `sieve` and `matmul`, and ahead on `fib` only if a real measured difference appears (e.g., better code layout or call overhead). Update docs only after measurements.
+- **Done:** field-based `Vec` lowering (`__flux_vec_alloc`, `__flux_vec_push_grow`, direct field stores/loads, `__flux_free`) so `{ptr,len,cap}` stays in SSA and does not escape to runtime calls.
+- **Done:** LLVM declarations with `nocapture`, `noalias` allocator returns, `nounwind`, and `noreturn cold nounwind` bounds failure, enabling metadata promotion and LLVM auto-vectorization of inner loops.
+- **Done:** safe innermost-loop bounds-check elimination by loop versioning: a preheader range guard proves `index < len` for the whole range, a cloned fast loop drops proven checks, and the original checked loop remains as the fallback. Tests cover guard-true and guard-false paths; `--stats` reports removed checks.
+- **Done:** DCE dead-phi cycle cleanup; benchmark suite expanded to `fib`, `sieve`, `matmul`, `array_sum`, `mem_stream`, and `par_sum` across FLUX/Rust/C/C++, with wall time, peak RSS, compile time, CPU time, and CPU utilisation recorded in `benchmarks/results/latest.json`.
+- **Result (latest run, microbenchmarks):** FLUX 18.06 ms vs Rust 18.44 ms on `sieve` (was 26.06 vs 18.83) and 7.02 vs 7.03 ms on `matmul` (was 14.24 vs 6.59); parity on `fib` (0.99×) and `array_sum` (1.02×), ahead on `mem_stream` (0.89×) and `par_sum` (0.90×). Absolute times vary 10–30% with machine load; an earlier run measured `sieve` 14.44 vs 15.76 ms and `matmul` 5.59 vs 4.83 ms. See [BENCHMARKS.md](BENCHMARKS.md) for variance and caveats.
+
+Remaining work:
+
+1. **Generalize BCE** — extend beyond canonical innermost loops: nested/outer loops, loops with live-out values, multiple indices/induction variables, wider affine offsets, and hoisting guards out of enclosing loops to reduce per-k guard cost in `matmul`.
+2. **Alias metadata for borrowed slices** — add `noalias`/restrict information where FLUX ownership rules guarantee distinct access; investigate the remaining `matmul` and `array_sum` gap against Rust/C.
+3. **Specialize more hot runtime builtins** — `String::push_str` fast path, `gpu.alloc` fill fast paths, and reduce remaining runtime call overhead; keep old runtime entry points compatible.
+4. **Optimizer infrastructure** — add scalar evolution and broader range analysis, revisit inlining heuristics for small multi-block functions and call overhead, and add IR-level pass tests plus optimizer differential coverage for every new transformation.
+5. **Re-measure for stability** — run repeated alternating measurements on the six workloads; target stable parity or lead on all, and keep peak RAM at or below Rust. Update docs only after measurements.
 
 ## Stage 2 — Language completeness
 

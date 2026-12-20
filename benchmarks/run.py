@@ -7,6 +7,7 @@ Requires: FLUX release compiler (built automatically if missing), clang, clang++
 import json
 import os
 import re
+import resource
 import shutil
 import statistics
 import subprocess
@@ -23,6 +24,9 @@ BENCHMARKS = {
     "fib": {"iters": 5, "warmup": 1},
     "sieve": {"iters": 7, "warmup": 1},
     "matmul": {"iters": 5, "warmup": 1},
+    "array_sum": {"iters": 5, "warmup": 1},
+    "mem_stream": {"iters": 5, "warmup": 1},
+    "par_sum": {"iters": 7, "warmup": 1},
 }
 
 
@@ -79,22 +83,34 @@ def measure_rss(exe):
     return int(m.group(1)) * 1024 if m else None
 
 
+def child_cpu_seconds():
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return ru.ru_utime + ru.ru_stime
+
+
 def measure_time(exe, iters, warmup):
     for _ in range(warmup):
         r = run([str(exe)], check=False)
         if r.returncode != 0:
             raise RuntimeError(f"runtime failure: {exe}\n{r.stdout}\n{r.stderr}")
     times = []
+    cpu_times = []
+    cpu_percents = []
     output = None
     for _ in range(iters):
+        cpu0 = child_cpu_seconds()
         t0 = time.perf_counter_ns()
         r = run([str(exe)], check=False)
         dt = time.perf_counter_ns() - t0
+        cpu_used = max(0.0, child_cpu_seconds() - cpu0)
         if r.returncode != 0:
             raise RuntimeError(f"runtime failure: {exe}\n{r.stdout}\n{r.stderr}")
-        times.append(dt / 1e6)
+        wall_ms = dt / 1e6
+        times.append(wall_ms)
+        cpu_times.append(cpu_used * 1000.0)
+        cpu_percents.append((cpu_used * 1000.0) / wall_ms * 100.0 if wall_ms > 0 else 0.0)
         output = r.stdout.strip()
-    return times, output
+    return times, cpu_times, cpu_percents, output
 
 
 def main():
@@ -108,7 +124,7 @@ def main():
         outputs = {}
         for lang in langs:
             exe, compile_s = compile_one(lang, bench, fluxc)
-            times, output = measure_time(exe, cfg["iters"], cfg["warmup"])
+            times, cpu_times, cpu_percents, output = measure_time(exe, cfg["iters"], cfg["warmup"])
             rss = measure_rss(exe)
             outputs[lang] = output
             size = exe.stat().st_size if exe.exists() else None
@@ -117,6 +133,8 @@ def main():
                 "median_ms": round(statistics.median(times), 3),
                 "min_ms": round(min(times), 3),
                 "max_ms": round(max(times), 3),
+                "median_cpu_ms": round(statistics.median(cpu_times), 3),
+                "cpu_percent": round(statistics.median(cpu_percents), 1),
                 "compile_s": round(compile_s, 3),
                 "peak_rss_bytes": rss,
                 "binary_bytes": size,
@@ -129,6 +147,7 @@ def main():
             r = results["benchmarks"][bench][lang]
             print(
                 f"  {lang:5s} median {r['median_ms']:8.2f} ms  min {r['min_ms']:8.2f} ms  "
+                f"cpu {r['median_cpu_ms']:8.2f} ms ({r['cpu_percent']:5.1f}%)  "
                 f"compile {r['compile_s']:5.3f} s  rss {r['peak_rss_bytes']} B  size {r['binary_bytes']} B"
             )
     results["system"] = {

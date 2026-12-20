@@ -206,6 +206,58 @@ impl Ctx {
     }
 }
 
+// ABI description for known runtime entry points. Attributes are applied
+// only when the declared extern signature matches this table exactly, so a
+// user `extern "C"` function that happens to reuse a runtime name keeps a
+// plain declaration with its own signature and no borrowed attributes.
+//
+// `nocapture` means the callee does not keep a pointer after it returns (it
+// only reads/writes/copies it during the call), so LLVM can prove that
+// Vec/String structs and stack temporaries do not escape and can promote
+// their fields into SSA registers. `noalias` on allocators states that the
+// returned block is newly allocated and does not overlap any object already
+// visible to the caller.
+struct RuntimeSpec {
+    params: &'static [IrTy],
+    ret: IrTy,
+    ret_noalias: bool,
+    noreturn: bool,
+    cold: bool,
+}
+
+fn runtime_spec(name: &str) -> Option<RuntimeSpec> {
+    use IrTy::*;
+    let (params, ret, ret_noalias, noreturn, cold): (&'static [IrTy], IrTy, bool, bool, bool) = match name {
+        "__flux_alloc" => (&[I64, I64], Ptr, true, false, false),
+        "__flux_realloc" => (&[Ptr, I64, I64, I64], Ptr, true, false, false),
+        "__flux_free" => (&[Ptr], Unit, false, false, false),
+        "__flux_vec_alloc" => (&[I64, I64, I64], Ptr, true, false, false),
+        "__flux_vec_push_grow" => (&[Ptr, Ptr, I64, I64, Ptr, I64, I64], Unit, false, false, false),
+        "__flux_vec_new" => (&[Ptr], Unit, false, false, false),
+        "__flux_vec_reserve" => (&[Ptr, I64, I64], Unit, false, false, false),
+        "__flux_vec_with_capacity" => (&[Ptr, I64, I64, I64], Unit, false, false, false),
+        "__flux_vec_push" => (&[Ptr, Ptr, I64, I64], Unit, false, false, false),
+        "__flux_vec_clear" => (&[Ptr], Unit, false, false, false),
+        "__flux_vec_free" => (&[Ptr], Unit, false, false, false),
+        "__flux_string_new" => (&[Ptr], Unit, false, false, false),
+        "__flux_string_from" => (&[Ptr, I64, Ptr], Unit, false, false, false),
+        "__flux_string_push_str" => (&[Ptr, Ptr, I64], Unit, false, false, false),
+        "__flux_string_free" => (&[Ptr], Unit, false, false, false),
+        "__flux_write" => (&[Ptr, I64], Unit, false, false, false),
+        "__flux_print_i64" => (&[I64], Unit, false, false, false),
+        "__flux_print_u64" => (&[I64], Unit, false, false, false),
+        "__flux_print_f64" => (&[F64], Unit, false, false, false),
+        "__flux_print_bool" => (&[I32], Unit, false, false, false),
+        "__flux_print_newline" => (&[], Unit, false, false, false),
+        "__flux_time_ns" => (&[], I64, false, false, false),
+        "__flux_threads" => (&[], I64, false, false, false),
+        "__flux_exit" => (&[I32], Unit, false, true, false),
+        "__flux_bounds_fail" => (&[I64, I64], Unit, false, true, true),
+        _ => return None,
+    };
+    Some(RuntimeSpec { params, ret, ret_noalias, noreturn, cold })
+}
+
 pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
     let mut sigs: HashMap<String, (Vec<IrTy>, IrTy)> = HashMap::new();
     for f in &module.functions {
@@ -226,13 +278,38 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
         if e.name.starts_with("llvm.") {
             continue;
         }
-        let ps: Vec<String> = e.params.iter().map(|t| ty_name(*t).to_string()).collect();
-        if e.name == "__flux_bounds_fail" {
-            // The runtime function exits the process; marking it noreturn and
-            // cold lets LLVM keep the failure path out of hot loop code.
-            let _ = writeln!(o, "declare {} @{}({}) noreturn cold", ty_name(e.ret), e.name, ps.join(", "));
-        } else {
-            let _ = writeln!(o, "declare {} @{}({})", ty_name(e.ret), e.name, ps.join(", "));
+        let plain_sig = |params: &[IrTy], ret: IrTy| {
+            let ps: Vec<String> = params.iter().map(|t| ty_name(*t).to_string()).collect();
+            format!("declare {} @{}({})", ty_name(ret), e.name, ps.join(", "))
+        };
+        let spec = runtime_spec(&e.name).filter(|s| s.params == e.params.as_slice() && s.ret == e.ret);
+        match spec {
+            Some(s) => {
+                let ps: Vec<String> = e
+                    .params
+                    .iter()
+                    .map(|t| {
+                        if *t == IrTy::Ptr {
+                            format!("{} nocapture", ty_name(*t))
+                        } else {
+                            ty_name(*t).to_string()
+                        }
+                    })
+                    .collect();
+                let ret = format!("{}{}", if s.ret_noalias { "noalias " } else { "" }, ty_name(e.ret));
+                let mut attrs = String::new();
+                if s.noreturn {
+                    attrs.push_str(" noreturn");
+                }
+                if s.cold {
+                    attrs.push_str(" cold");
+                }
+                attrs.push_str(" nounwind");
+                let _ = writeln!(o, "declare {} @{}({}){}", ret, e.name, ps.join(", "), attrs);
+            }
+            None => {
+                let _ = writeln!(o, "{}", plain_sig(&e.params, e.ret));
+            }
         }
     }
     let _ = writeln!(o);

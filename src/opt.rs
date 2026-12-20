@@ -594,6 +594,57 @@ fn migrate_phi_incoming(func: &mut IrFunction) -> bool {
 // Dead code elimination
 // ---------------------------------------------------------------------------
 
+// Remove phi nodes that are only used by other dead phis (for example the
+// self-sustaining pairs left behind by mem2reg on dead variables). Simple
+// use-count DCE cannot remove such cycles because each phi counts as a use of
+// the other.
+fn remove_dead_phis(func: &mut IrFunction) -> u64 {
+    let mut needed: HashSet<Val> = HashSet::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if !matches!(inst, Inst::Phi { .. }) {
+                inst.for_each_use(|u| {
+                    needed.insert(u);
+                });
+            }
+        }
+        b.term.for_each_use(|u| {
+            needed.insert(u);
+        });
+    }
+    loop {
+        let mut changed = false;
+        for b in &func.blocks {
+            for inst in &b.insts {
+                if let Inst::Phi { dst, incoming, .. } = inst {
+                    if needed.contains(dst) {
+                        for (op, _) in incoming {
+                            if let Operand::Val(v) = op {
+                                if needed.insert(*v) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut removed = 0u64;
+    for b in &mut func.blocks {
+        let before = b.insts.len();
+        b.insts.retain(|inst| match inst {
+            Inst::Phi { dst, .. } => needed.contains(dst),
+            _ => true,
+        });
+        removed += (before - b.insts.len()) as u64;
+    }
+    removed
+}
+
 pub fn dce(func: &mut IrFunction) -> u64 {
     let mut removed = 0u64;
     loop {
@@ -614,6 +665,11 @@ pub fn dce(func: &mut IrFunction) -> u64 {
                 removed += (before - b.insts.len()) as u64;
                 removed_any = true;
             }
+        }
+        let dead_phis = remove_dead_phis(func);
+        if dead_phis > 0 {
+            removed += dead_phis;
+            removed_any = true;
         }
         if !removed_any {
             break;
@@ -1288,6 +1344,632 @@ fn operand_invariant(op: &Operand, defined_in_loop: &HashSet<Val>, hoisted: &Has
 }
 
 // ---------------------------------------------------------------------------
+// Bounds-check elimination for innermost loops (loop versioning)
+// ---------------------------------------------------------------------------
+
+// For an innermost loop `while/for iv < limit`, a bounds check on `iv` or
+// `offset + iv` is loop-invariant in its length bound except for the varying
+// index. If a preheader guard proves the index range fits in the vector/array
+// length, a cloned fast loop drops that check; the original loop remains as
+// the checked fallback. No check is removed without this proof.
+
+#[derive(Clone)]
+enum LenSource {
+    Op(Operand),
+    Load { alloca: Val, offset: u64 },
+}
+
+#[derive(Clone)]
+struct CheckSpec {
+    block: usize,
+    ok: usize,
+    offset: Operand,
+    limit: Operand,
+    len: LenSource,
+}
+
+struct LoopPlan {
+    pre: usize,
+    header: usize,
+    loop_blocks: Vec<usize>,
+    checks: Vec<CheckSpec>,
+}
+
+fn defs_map(func: &IrFunction) -> HashMap<Val, (usize, usize)> {
+    let mut defs = HashMap::new();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for (ii, inst) in b.insts.iter().enumerate() {
+            if let Some(v) = inst.defined() {
+                defs.insert(v, (bi, ii));
+            }
+        }
+    }
+    defs
+}
+
+fn trace_alloca_offset(func: &IrFunction, defs: &HashMap<Val, (usize, usize)>, op: &Operand) -> Option<(Val, u64)> {
+    let mut cur = op.clone();
+    let mut off = 0u64;
+    for _ in 0..256 {
+        match cur {
+            Operand::Val(v) => {
+                let &(bi, ii) = defs.get(&v)?;
+                match &func.blocks[bi].insts[ii] {
+                    Inst::Alloca { dst, .. } if *dst == v => return Some((v, off)),
+                    Inst::Addr { base: Operand::Val(b), offset, .. } => {
+                        off = off.checked_add(*offset)?;
+                        cur = Operand::Val(*b);
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn tainted_closure(func: &IrFunction, root: Val) -> HashSet<Val> {
+    let mut taint = HashSet::from([root]);
+    loop {
+        let mut changed = false;
+        for b in &func.blocks {
+            for inst in &b.insts {
+                let (dst, base) = match inst {
+                    Inst::Addr { dst, base, .. } | Inst::AddrIndex { dst, base, .. } => (*dst, base),
+                    _ => continue,
+                };
+                if let Operand::Val(v) = base {
+                    if taint.contains(v) && taint.insert(dst) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    taint
+}
+
+fn alloca_is_non_escaping(func: &IrFunction, root: Val) -> bool {
+    let taint = tainted_closure(func, root);
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match inst {
+                // Direct stack address arithmetic only grows the taint set.
+                Inst::Addr { .. } | Inst::AddrIndex { .. } => {}
+                // Reading through a stack-derived pointer is fine and does not
+                // taint the loaded scalar.
+                Inst::Load { .. } => {}
+                // Storing a stack-derived pointer value into memory lets that
+                // address escape; storing scalar data through the pointer does
+                // not.
+                Inst::Store { val, .. } => {
+                    if let Operand::Val(v) = val {
+                        if taint.contains(v) {
+                            return false;
+                        }
+                    }
+                }
+                // Memcpy copies bytes between memory locations; it does not
+                // store the source/destination address itself. Addresses of
+                // non-escaping allocas are never allowed into memory by the
+                // Store check above, so copying their bytes cannot leak the
+                // address either.
+                Inst::Memcpy { .. } => {}
+                _ => {
+                    let mut escapes = false;
+                    inst.for_each_use(|u| {
+                        if taint.contains(&u) {
+                            escapes = true;
+                        }
+                    });
+                    if escapes {
+                        return false;
+                    }
+                }
+            }
+        }
+        let mut term_escapes = false;
+        b.term.for_each_use(|u| {
+            if taint.contains(&u) {
+                term_escapes = true;
+            }
+        });
+        if term_escapes {
+            return false;
+        }
+    }
+    true
+}
+
+fn loop_writes_alloca(func: &IrFunction, loop_blocks: &HashSet<usize>, root: Val) -> bool {
+    let taint = tainted_closure(func, root);
+    for &bi in loop_blocks {
+        for inst in &func.blocks[bi].insts {
+            match inst {
+                Inst::Store { ptr: Operand::Val(v), .. } if taint.contains(v) => return true,
+                Inst::Memcpy { dst: Operand::Val(v), .. } if taint.contains(v) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn is_bounds_fail_block(func: &IrFunction, bi: usize) -> bool {
+    let Some(b) = func.blocks.get(bi) else { return false; };
+    // A failure block must contain only the bounds-failure call (with its
+    // index and length arguments) followed by `unreachable`. Extra side
+    // effects or live-out values in such a block would be skipped by loop
+    // cloning, so reject anything else.
+    if b.insts.len() != 1 || !matches!(b.term, Term::Unreachable) {
+        return false;
+    }
+    matches!(
+        &b.insts[0],
+        Inst::Call { dst: None, callee, args, ret }
+            if callee == "__flux_bounds_fail" && args.len() == 2 && *ret == IrTy::Unit
+    )
+}
+
+fn find_loop_plan(func: &IrFunction) -> Option<LoopPlan> {
+    let n = func.blocks.len();
+    if n < 2 {
+        return None;
+    }
+    let (preds, succs) = preds_succs(func);
+    let dom = dominators(func);
+    let defs = defs_map(func);
+    let mut loops: HashMap<usize, (HashSet<usize>, Vec<usize>)> = HashMap::new();
+    let mut all_headers: HashSet<usize> = HashSet::new();
+    for (p, _) in succs.iter().enumerate() {
+        for &s in &succs[p] {
+            if dom[p].contains(&s) {
+                all_headers.insert(s);
+                let entry = loops.entry(s).or_insert_with(|| (HashSet::from([s]), Vec::new()));
+                entry.1.push(p);
+                let mut stack = vec![p];
+                while let Some(x) = stack.pop() {
+                    if entry.0.insert(x) && x != s {
+                        for &pp in &preds[x] {
+                            stack.push(pp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut candidates: Vec<(usize, Vec<usize>, Vec<usize>)> = loops
+        .into_iter()
+        .map(|(h, (blocks, latches))| {
+            let mut bs: Vec<usize> = blocks.iter().copied().collect();
+            bs.sort_unstable();
+            (h, bs, latches)
+        })
+        .collect();
+    // Prefer small (innermost) loops first.
+    candidates.sort_by_key(|(h, bs, _)| (bs.len(), *h));
+    for (header, block_list, _latches) in candidates {
+        let loop_set: HashSet<usize> = block_list.iter().copied().collect();
+        // Restrict to innermost loops: no other loop header is inside.
+        if all_headers.iter().any(|h2| *h2 != header && loop_set.contains(h2)) {
+            continue;
+        }
+        // Only version loops with one unconditional preheader and where the
+        // header dominates every block in the loop.
+        let outside: Vec<usize> = preds[header].iter().copied().filter(|p| !loop_set.contains(p)).collect();
+        if outside.len() != 1 {
+            continue;
+        }
+        let pre = outside[0];
+        if !matches!(func.blocks[pre].term, Term::Br(t) if t as usize == header) {
+            continue;
+        }
+        if !block_list.iter().all(|b| dom[*b].contains(&header)) {
+            continue;
+        }
+        let Term::CondBr { cond: Operand::Val(cond_val), t, f } = &func.blocks[header].term else { continue; };
+        let body_entry = if loop_set.contains(&(*t as usize)) && !loop_set.contains(&(*f as usize)) {
+            *t as usize
+        } else {
+            continue;
+        };
+        // Header condition must be `iv < limit` unsigned with iv a header phi
+        // fed by the preheader.
+        let mut cmp_lhs: Option<Val> = None;
+        let mut limit_op: Option<Operand> = None;
+        for inst in &func.blocks[header].insts {
+            if let Inst::Cmp { dst, op: CmpOp::LtU, lhs: Operand::Val(lv), rhs, ty: IrTy::I64 } = inst {
+                if dst == cond_val {
+                    cmp_lhs = Some(*lv);
+                    limit_op = Some(rhs.clone());
+                }
+            }
+        }
+        let (Some(iv), Some(limit)) = (cmp_lhs, limit_op) else { continue; };
+        let iv_is_header_phi = func.blocks[header].insts.iter().any(|inst| {
+            matches!(inst, Inst::Phi { dst, ty: IrTy::I64, incoming } if *dst == iv && incoming.iter().any(|(_, pb)| *pb as usize == pre))
+        });
+        if !iv_is_header_phi {
+            continue;
+        }
+        let mut loop_defs: HashSet<Val> = HashSet::new();
+        for &bi in &block_list {
+            for inst in &func.blocks[bi].insts {
+                if let Some(v) = inst.defined() {
+                    loop_defs.insert(v);
+                }
+            }
+        }
+        let dominates_pre = |op: &Operand| -> bool {
+            match op {
+                Operand::Const(_) => true,
+                Operand::Val(v) => match defs.get(v) {
+                    Some(&(db, _)) => db == pre || dom[pre].contains(&db),
+                    None => true,
+                },
+            }
+        };
+        let invariant = |op: &Operand| -> bool {
+            match op {
+                Operand::Const(_) => true,
+                Operand::Val(v) => !loop_defs.contains(v) && dominates_pre(op),
+            }
+        };
+        if !invariant(&limit) {
+            continue;
+        }
+        // Collect checks inside this loop.
+        let mut checks: Vec<CheckSpec> = Vec::new();
+        let mut non_escape_cache: HashMap<Val, bool> = HashMap::new();
+        let mut writes_cache: HashMap<Val, bool> = HashMap::new();
+        for &cb in &block_list {
+            if cb == header || cb == pre {
+                continue;
+            }
+            if !dom[cb].contains(&body_entry) && cb != body_entry {
+                continue;
+            }
+            let Term::CondBr { cond: Operand::Val(cv), t: ok, f: fail } = &func.blocks[cb].term else { continue; };
+            let (ok_b, fail_b) = (*ok as usize, *fail as usize);
+            if ok_b == fail_b || !loop_set.contains(&ok_b) || !is_bounds_fail_block(func, fail_b) {
+                continue;
+            }
+            let mut cmp: Option<(Operand, Operand)> = None;
+            if let Some(&(db, di)) = defs.get(cv) {
+                if loop_set.contains(&db) && (db == cb || dom[cb].contains(&db)) {
+                    if let Inst::Cmp { dst, op: CmpOp::LtU, lhs, rhs, ty: IrTy::I64 } = &func.blocks[db].insts[di] {
+                        if dst == cv {
+                            cmp = Some((lhs.clone(), rhs.clone()));
+                        }
+                    }
+                }
+            }
+            let Some((index, len_op)) = cmp else { continue; };
+            // index = iv, or index = offset + iv with offset loop-invariant.
+            let offset = if index == Operand::Val(iv) {
+                Some(Operand::int(0))
+            } else if let Operand::Val(idx_v) = &index {
+                match defs.get(idx_v) {
+                    Some(&(db, di)) if loop_set.contains(&db) => match &func.blocks[db].insts[di] {
+                        Inst::Bin { dst, op: BinOp::Add, lhs, rhs, ty: IrTy::I64 } if *dst == *idx_v => {
+                            if *lhs == Operand::Val(iv) && invariant(rhs) {
+                                Some(rhs.clone())
+                            } else if *rhs == Operand::Val(iv) && invariant(lhs) {
+                                Some(lhs.clone())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let Some(offset) = offset else { continue; };
+            // Length must be loop-invariant: a constant, an outer SSA value, or
+            // a load from a non-escaping stack alloca that the loop never writes.
+            let len_src = match &len_op {
+                Operand::Const(_) => Some(LenSource::Op(len_op.clone())),
+                Operand::Val(v) if !loop_defs.contains(v) => {
+                    if invariant(&len_op) {
+                        Some(LenSource::Op(len_op.clone()))
+                    } else {
+                        None
+                    }
+                }
+                Operand::Val(v) => match defs.get(v) {
+                    Some(&(db, di)) if loop_set.contains(&db) => match &func.blocks[db].insts[di] {
+                        Inst::Load { dst, ptr: Operand::Val(pv), ty: IrTy::I64 } if *dst == *v => {
+                            match trace_alloca_offset(func, &defs, &Operand::Val(*pv)) {
+                                Some((alloca, off)) => {
+                                    // The alloca must exist before the preheader so the
+                                    // inserted guard load is well-defined.
+                                    let alloca_ok = matches!(defs.get(&alloca), Some(&(ab, _)) if dom[pre].contains(&ab));
+                                    let non_escape = *non_escape_cache
+                                        .entry(alloca)
+                                        .or_insert_with(|| alloca_is_non_escaping(func, alloca));
+                                    let written = *writes_cache
+                                        .entry(alloca)
+                                        .or_insert_with(|| loop_writes_alloca(func, &loop_set, alloca));
+                                    if alloca_ok && non_escape && !written {
+                                        Some(LenSource::Load { alloca, offset: off })
+                                    } else {
+                                        None
+                                    }
+                                }
+                                None => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+            };
+            let Some(len) = len_src else { continue; };
+            checks.push(CheckSpec { block: cb, ok: ok_b, offset, limit: limit.clone(), len });
+        }
+        if checks.is_empty() {
+            continue;
+        }
+        // Values defined inside the loop may only be used outside through phis
+        // on loop exit edges. Bounds-failure blocks stay with the slow loop.
+        let mut outside_ok = true;
+        'outer: for (bi, b) in func.blocks.iter().enumerate() {
+            if loop_set.contains(&bi) || is_bounds_fail_block(func, bi) {
+                continue;
+            }
+            for inst in &b.insts {
+                match inst {
+                    Inst::Phi { incoming, .. } => {
+                        for (op, pb) in incoming {
+                            if let Operand::Val(v) = op {
+                                if loop_defs.contains(v) && !loop_set.contains(&(*pb as usize)) {
+                                    outside_ok = false;
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let mut bad = false;
+                        inst.for_each_use(|u| {
+                            if loop_defs.contains(&u) {
+                                bad = true;
+                            }
+                        });
+                        if bad {
+                            outside_ok = false;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            let mut bad = false;
+            b.term.for_each_use(|u| {
+                if loop_defs.contains(&u) {
+                    bad = true;
+                }
+            });
+            if bad {
+                outside_ok = false;
+                break;
+            }
+        }
+        if !outside_ok {
+            continue;
+        }
+        return Some(LoopPlan { pre, header, loop_blocks: block_list, checks });
+    }
+    None
+}
+
+fn set_inst_def(inst: &mut Inst, v: Val) {
+    match inst {
+        Inst::Alloca { dst, .. }
+        | Inst::Load { dst, .. }
+        | Inst::Bin { dst, .. }
+        | Inst::Un { dst, .. }
+        | Inst::Cmp { dst, .. }
+        | Inst::Cast { dst, .. }
+        | Inst::BitCast { dst, .. }
+        | Inst::Addr { dst, .. }
+        | Inst::AddrIndex { dst, .. }
+        | Inst::Phi { dst, .. } => *dst = v,
+        Inst::Call { dst: Some(d), .. } => *d = v,
+        _ => {}
+    }
+}
+
+fn remap_operand(op: &Operand, map: &HashMap<Val, Val>) -> Operand {
+    match op {
+        Operand::Val(v) => Operand::Val(*map.get(v).unwrap_or(v)),
+        _ => op.clone(),
+    }
+}
+
+fn apply_loop_plan(func: &mut IrFunction, plan: LoopPlan) -> u64 {
+    let LoopPlan { pre, header, loop_blocks, checks } = plan;
+    let loop_set: HashSet<usize> = loop_blocks.iter().copied().collect();
+    let mut next_val = 0u32;
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let Some(v) = inst.defined() {
+                next_val = next_val.max(v + 1);
+            }
+        }
+    }
+    let mut fresh = || {
+        let v = next_val;
+        next_val += 1;
+        v
+    };
+    // Fresh ids for every value defined in the loop copy.
+    let mut val_map: HashMap<Val, Val> = HashMap::new();
+    for &bi in &loop_blocks {
+        for inst in &func.blocks[bi].insts {
+            if let Some(v) = inst.defined() {
+                val_map.insert(v, fresh());
+            }
+        }
+    }
+    // Append cloned loop blocks.
+    let base_id = func.blocks.len() as u32;
+    let mut block_map: HashMap<usize, u32> = HashMap::new();
+    for (i, &bi) in loop_blocks.iter().enumerate() {
+        block_map.insert(bi, base_id + i as u32);
+    }
+    let target_ok: HashMap<usize, usize> = checks.iter().map(|c| (c.block, c.ok)).collect();
+    let mut cloned_blocks: Vec<IrBlock> = Vec::with_capacity(loop_blocks.len());
+    for &bi in &loop_blocks {
+        let old = func.blocks[bi].clone();
+        let new_id = block_map[&bi];
+        let mut new_insts = Vec::with_capacity(old.insts.len());
+        for mut inst in old.insts {
+            if let Some(old_d) = inst.defined() {
+                set_inst_def(&mut inst, val_map[&old_d]);
+            }
+            inst.map_uses(|o| {
+                if let Operand::Val(v) = o {
+                    if let Some(nv) = val_map.get(v) {
+                        *o = Operand::Val(*nv);
+                    }
+                }
+            });
+            if let Inst::Phi { incoming, .. } = &mut inst {
+                for (_, pb) in incoming.iter_mut() {
+                    if let Some(&nb) = block_map.get(&(*pb as usize)) {
+                        *pb = nb;
+                    }
+                }
+            }
+            new_insts.push(inst);
+        }
+        let mut term = old.term;
+        term.map_uses(|o| {
+            if let Operand::Val(v) = o {
+                if let Some(nv) = val_map.get(v) {
+                    *o = Operand::Val(*nv);
+                }
+            }
+        });
+        if let Some(&ok_old) = target_ok.get(&bi) {
+            term = Term::Br(block_map[&ok_old]);
+        } else {
+            match &mut term {
+                Term::Br(t) => {
+                    if let Some(&nb) = block_map.get(&(*t as usize)) {
+                        *t = nb;
+                    }
+                }
+                Term::CondBr { t, f: fb, .. } => {
+                    if let Some(&nb) = block_map.get(&(*t as usize)) {
+                        *t = nb;
+                    }
+                    if let Some(&nb) = block_map.get(&(*fb as usize)) {
+                        *fb = nb;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cloned_blocks.push(IrBlock { id: new_id, insts: new_insts, term });
+    }
+    // Add the fast-loop incoming edges to phis in blocks outside the loop.
+    for (bi, b) in func.blocks.iter_mut().enumerate() {
+        if loop_set.contains(&bi) {
+            continue;
+        }
+        for inst in &mut b.insts {
+            if let Inst::Phi { incoming, .. } = inst {
+                let extras: Vec<(Operand, BlockId)> = incoming
+                    .iter()
+                    .filter(|(_, pb)| loop_set.contains(&(*pb as usize)))
+                    .map(|(op, pb)| (remap_operand(op, &val_map), block_map[&(*pb as usize)]))
+                    .collect();
+                incoming.extend(extras);
+            }
+        }
+    }
+    func.blocks.extend(cloned_blocks);
+    // Build the preheader guard from the proved range conditions.
+    let mut guard_insts: Vec<Inst> = Vec::new();
+    let mut load_cache: HashMap<(Val, u64), Val> = HashMap::new();
+    let mut combined: Option<Operand> = None;
+    for c in &checks {
+        let len_op = match &c.len {
+            LenSource::Op(op) => op.clone(),
+            LenSource::Load { alloca, offset } => {
+                let dst = *load_cache.entry((*alloca, *offset)).or_insert_with(|| {
+                    let ptr = if *offset == 0 {
+                        Operand::Val(*alloca)
+                    } else {
+                        let a = fresh();
+                        guard_insts.push(Inst::Addr { dst: a, base: Operand::Val(*alloca), offset: *offset });
+                        Operand::Val(a)
+                    };
+                    let l = fresh();
+                    guard_insts.push(Inst::Load { dst: l, ptr, ty: IrTy::I64 });
+                    l
+                });
+                Operand::Val(dst)
+            }
+        };
+        let offset_zero = matches!(c.offset, Operand::Const(Const::Int(0)));
+        let g = if offset_zero {
+            let d = fresh();
+            guard_insts.push(Inst::Cmp { dst: d, op: CmpOp::LeU, lhs: c.limit.clone(), rhs: len_op, ty: IrTy::I64 });
+            Operand::Val(d)
+        } else {
+            // end = offset + limit; require no unsigned wrap and end <= len.
+            let end = fresh();
+            guard_insts.push(Inst::Bin { dst: end, op: BinOp::Add, lhs: c.offset.clone(), rhs: c.limit.clone(), ty: IrTy::I64 });
+            let noovf = fresh();
+            guard_insts.push(Inst::Cmp { dst: noovf, op: CmpOp::GeU, lhs: Operand::Val(end), rhs: c.offset.clone(), ty: IrTy::I64 });
+            let fits = fresh();
+            guard_insts.push(Inst::Cmp { dst: fits, op: CmpOp::LeU, lhs: Operand::Val(end), rhs: len_op, ty: IrTy::I64 });
+            let both = fresh();
+            guard_insts.push(Inst::Bin { dst: both, op: BinOp::And, lhs: Operand::Val(noovf), rhs: Operand::Val(fits), ty: IrTy::Bool });
+            Operand::Val(both)
+        };
+        combined = Some(match combined {
+            None => g,
+            Some(prev) => {
+                let d = fresh();
+                guard_insts.push(Inst::Bin { dst: d, op: BinOp::And, lhs: prev, rhs: g, ty: IrTy::Bool });
+                Operand::Val(d)
+            }
+        });
+    }
+    let guard = combined.expect("loop plan has at least one check");
+    func.blocks[pre].insts.extend(guard_insts);
+    func.blocks[pre].term = Term::CondBr {
+        cond: guard,
+        t: block_map[&header],
+        f: header as BlockId,
+    };
+    checks.len() as u64
+}
+
+pub fn bce_loops(func: &mut IrFunction) -> u64 {
+    let mut total = 0u64;
+    for _ in 0..64 {
+        let Some(plan) = find_loop_plan(func) else { break; };
+        let n = apply_loop_plan(func, plan);
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
 // Structural IR verifier
 // ---------------------------------------------------------------------------
 
@@ -1393,6 +2075,9 @@ pub fn optimize_module(module: &mut IrModule, level: u32) {
         bump(&mut stats, "dead code elimination", dce(f));
         if level >= 2 {
             bump(&mut stats, "LICM hoisted instructions", licm(f));
+        }
+        if level >= 1 {
+            bump(&mut stats, "bounds checks removed in loop fast paths", bce_loops(f));
         }
         bump(&mut stats, "constant folding", simplify(f));
         prune_unreachable(f);

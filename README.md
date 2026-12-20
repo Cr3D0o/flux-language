@@ -12,7 +12,7 @@ The compiler (`fluxc`) has its own:
 - type checker with generic monomorphization and compile-time function evaluation
 - ownership, move, drop, and lexical borrow checker
 - typed SSA intermediate representation (IR)
-- optimizer passes (constant folding, algebraic simplification, mem2reg, DCE, CSE, inlining, LICM, CFG cleanup, IR verifier)
+- optimizer passes (constant folding, algebraic simplification, mem2reg, DCE with dead-phi cleanup, CSE, inlining, LICM, loop-versioning bounds-check elimination, CFG cleanup, IR verifier)
 - LLVM IR emitter for CPU code
 - Metal Shading Language (MSL) emitter for GPU kernels
 - command-line driver
@@ -38,7 +38,8 @@ FLUX is **not** a wrapper around Rust, a Rust transpiler, or a modified Rust com
 | Enums, `match`, traits/interfaces, closures, user-defined methods/`impl`, modules/imports, standard library I/O and process arguments, debug info | **Not implemented** |
 | Non-lexical lifetimes (NLL), returning references, references in fields/arrays/`Vec` | **Not implemented** (rejected with diagnostics) |
 | GPU `f64`, explicit grid/threadgroup controls, MSL compiler CLI, CUDA/other GPU APIs | **Not implemented** (`f64` is rejected because Metal does not support `double`) |
-| Bounds-check elimination, loop optimizations beyond LLVM, auto-vectorization pass in `fluxc` | **Not implemented yet** |
+| Bounds-check elimination | Implemented for innermost loops whose index range fits a stable length: a preheader guard selects a check-free fast loop, and the original checked loop stays as the fallback; general range analysis is still limited |
+| Loop vectorization | No custom SIMD pass in `fluxc`; field-based `Vec` lowering plus `nocapture`/`noalias` runtime declarations let LLVM auto-vectorize hot loops |
 | Linux/x86-64 support | Code paths exist, but only arm64 macOS was built and tested |
 
 ## Quick start
@@ -103,21 +104,42 @@ See [examples/](examples/) for working programs, including [`gpu_add.flux`](exam
 
 ## Benchmarks (measured on this machine)
 
-Machine: Apple M3, 8 GB unified memory, 8 CPU cores (4P + 4E), 10-core GPU, macOS 27.2.0 (Darwin 27.2.0), `rustc 1.100.1`, Apple `clang 21.0.0`. FLUX and Rust were built with `-O2`-class optimization; C/C++ with `clang -O2`. Each number is the median wall time of repeated process runs; all variants print the same verified output. Full data and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md), raw data: [benchmarks/results/latest.json](benchmarks/results/latest.json).
+Machine: Apple M3, 8 GB unified memory, 8 CPU cores (4P + 4E), 10-core GPU, macOS 27.2.0 (Darwin 27.2.0), `rustc 1.100.1`, Apple `clang 21.0.0`. FLUX and Rust were built with `-O2`-class optimization; C/C++ with `clang -O2`. Each number is the median of repeated process runs after one warm-up; all variants print the same verified output. CPU time is child-process user+system time from `getrusage`, shown with utilisation (CPU time / wall time); values above 100% come from worker threads. Full data and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md), raw data: [benchmarks/results/latest.json](benchmarks/results/latest.json).
 
-| Benchmark | FLUX | Rust | C | C++ |
+Median wall time (lower is better):
+
+| Workload | FLUX | Rust | C | C++ |
 |---|---:|---:|---:|---:|
-| `fib(38)` recursive (`i64`) | 100.9 ms | 100.9 ms | 104.0 ms | 104.3 ms |
-| Sieve of Eratosthenes to 5,000,000 (`Vec<i32>`) | 26.1 ms | 18.8 ms | 16.5 ms | 17.6 ms |
-| 256×256 `f64` matrix multiply (`Vec<f64>`) | 14.2 ms | 6.6 ms | 7.0 ms | 6.7 ms |
+| `fib(38)` recursive (`i64`) | 100.9 ms | 102.1 ms | 104.1 ms | 103.9 ms |
+| Sieve of Eratosthenes to 5,000,000 (`Vec<i32>`) | 18.1 ms | 18.4 ms | 16.3 ms | 16.8 ms |
+| 256×256 `f64` matrix multiply (`Vec<f64>`) | 7.0 ms | 7.0 ms | 7.1 ms | 6.8 ms |
+| 4096-element array update/sum, 2000 passes | 7.0 ms | 6.9 ms | 6.7 ms | 6.8 ms |
+| 3×4,000,000 `f64` stream add, 10 passes | 31.8 ms | 35.8 ms | 30.0 ms | 45.8 ms |
+| 8 tasks × 4,000,000 LCG steps (`spawn`/threads) | 8.5 ms | 9.5 ms | 8.0 ms | 8.3 ms |
 
-| Benchmark | FLUX compile | Rust compile | FLUX peak RSS | Rust peak RSS | FLUX binary | Rust binary |
+Median CPU time (utilisation):
+
+| Workload | FLUX | Rust | C | C++ |
+|---|---:|---:|---:|---:|
+| `fib` | 99.2 ms (98%) | 100.3 ms (98%) | 102.4 ms (98%) | 101.9 ms (98%) |
+| `sieve` | 16.4 ms (91%) | 17.0 ms (92%) | 14.8 ms (90%) | 15.2 ms (90%) |
+| `matmul` | 5.6 ms (80%) | 5.8 ms (79%) | 5.5 ms (78%) | 5.7 ms (80%) |
+| `array_sum` | 5.7 ms (80%) | 5.6 ms (81%) | 5.3 ms (79%) | 5.4 ms (80%) |
+| `mem_stream` | 29.6 ms (93%) | 34.2 ms (94%) | 27.8 ms (93%) | 43.0 ms (94%) |
+| `par_sum` | 33.7 ms (380%) | 32.7 ms (368%) | 33.7 ms (419%) | 32.6 ms (408%) |
+
+| Workload | FLUX compile | Rust compile | FLUX peak RSS | Rust peak RSS | FLUX binary | Rust binary |
 |---|---:|---:|---:|---:|---:|---:|
-| `fib` | 0.049 s | 0.105 s | 1.67 MB | 1.85 MB | 54 KB | 437 KB |
-| `sieve` | 0.046 s | 0.097 s | 21.7 MB | 21.9 MB | 54 KB | 437 KB |
-| `matmul` | 0.049 s | 0.118 s | 3.3 MB | 3.5 MB | 54 KB | 437 KB |
+| `fib` | 0.047 s | 0.170 s | 1.69 MB | 1.87 MB | 54.8 KB | 436.6 KB |
+| `sieve` | 0.046 s | 0.134 s | 21.7 MB | 21.9 MB | 54.8 KB | 437.0 KB |
+| `matmul` | 0.057 s | 0.106 s | 3.3 MB | 3.5 MB | 54.7 KB | 437.0 KB |
+| `array_sum` | 0.051 s | 0.089 s | 1.69 MB | 1.88 MB | 54.7 KB | 436.6 KB |
+| `mem_stream` | 0.056 s | 0.141 s | 97.8 MB | 98.0 MB | 54.8 KB | 453.5 KB |
+| `par_sum` | 0.058 s | 0.196 s | 1.95 MB | 2.02 MB | 55.2 KB | 482.4 KB |
 
-**What this means:** FLUX currently ties Rust on the call-heavy `fib` benchmark and uses comparable or slightly lower memory. It is slower than Rust on the array/vector loops (`sieve` about 1.38× slower, `matmul` about 2.16× slower) because every `Vec` index carries a bounds check and the current optimizer has no bounds-check elimination or loop-vectorization pass. FLUX compiles these small programs faster than `rustc` and produces much smaller binaries. **We do not claim FLUX outperforms Rust overall yet.** Closing the bounds-checked-loop gap is the top performance item on the roadmap.
+**What this means:** Before the CPU optimisation pass, FLUX measured 26.1 ms vs Rust 18.8 ms on `sieve` (1.38× slower) and 14.2 ms vs 6.6 ms on `matmul` (2.16× slower). The new pass cut those to 18.1 ms and 7.0 ms in this run (the machine was slower overall in this run; an earlier run measured 14.4 ms and 5.6 ms). Within this run FLUX ties or beats Rust on `fib` (0.99× time), `sieve` (0.98×), `matmul` (1.00×), `mem_stream` (0.89×, 1.13× faster), and `par_sum` (0.90×, 1.11× faster), and is 2% slower on `array_sum` (7.04 vs 6.91 ms). C is faster than FLUX on `sieve` (16.3 ms), `array_sum` (6.7 ms), and `mem_stream` (30.0 ms); C++ is faster on `array_sum` (6.8 ms) and slightly ahead on `par_sum` (8.3 vs 8.5 ms). These are small microbenchmarks with large run-to-run noise (absolute times moved 10–30% between runs); **we do not claim FLUX beats Rust overall.**
+
+The main changes are (1) a field-based `Vec` runtime ABI and lowering that keeps `{ptr,len,cap}` in SSA and avoids spilling Vec metadata around push/growth, (2) LLVM runtime declarations with `nocapture`/`noalias`, which lets LLVM promote metadata and auto-vectorize inner loops, and (3) safe innermost-loop bounds-check elimination by loop versioning: a preheader guard proves the index range fits the length, a cloned fast loop drops proven checks, and the original checked loop remains as the fallback. Checks are never removed without that guard; `tests/runtime/bce_guard_false.flux`, `bce_offset_guard_false.flux`, and `bce_overflow_guard_false.flux` verify the fallback still aborts, and the ownership/drop alias tests pass with `MallocScribble=1` in the test suite. FLUX still compiles these programs faster than `rustc` and emits much smaller binaries. The GPU path is unchanged.
 
 Real GPU result on the same machine: `examples/gpu_add.flux` computes float vector add, SAXPY with an `f32` scalar argument, and `i32` scaling on the M3 GPU and prints `3, 3, 10.5, 7, 42`. A 16,777,216-element `f32` vector-add loop (20 launches, 64 MB per buffer) took 57.2–60.1 ms across three runs, about 67–70 GB/s effective bandwidth including launch/sync overhead (`benchmarks/gpu_bandwidth.flux`).
 

@@ -133,11 +133,23 @@ void __flux_vec_new(void *out) {
     v->cap = 0;
 }
 
+// Next capacity for a push/reserve: double, minimum 4, always greater than
+// len, and reject capacities that would overflow during doubling.
+static uint64_t vec_next_capacity(uint64_t len, uint64_t cap) {
+    if (cap > UINT64_MAX / 2) __flux_panic("vector capacity overflow");
+    uint64_t next = cap ? cap * 2 : 4;
+    if (next < 4) next = 4;
+    while (next <= len) {
+        if (next > UINT64_MAX / 2) __flux_panic("vector capacity overflow");
+        next *= 2;
+    }
+    return next;
+}
+
 void __flux_vec_reserve(void *obj, uint64_t elem_size, uint64_t align) {
     FluxVec *v = (FluxVec *)obj;
     if (v->len < v->cap) return;
-    uint64_t cap = v->cap ? v->cap * 2 : 4;
-    if (cap < 4) cap = 4;
+    uint64_t cap = vec_next_capacity(v->len, v->cap);
     if (elem_size && cap > UINT64_MAX / elem_size) __flux_panic("vector capacity overflow");
     uint64_t old_bytes = v->len * elem_size;
     uint64_t new_bytes = cap * elem_size;
@@ -162,6 +174,29 @@ void __flux_vec_push(void *obj, const void *elem, uint64_t elem_size, uint64_t a
     if (v->len == v->cap) __flux_vec_reserve(obj, elem_size, align);
     if (elem_size) memcpy((char *)v->ptr + v->len * elem_size, elem, (size_t)elem_size);
     v->len++;
+}
+
+// Field-based vector ABI used by the compiler. Taking the fields by value and
+// writing the result to a separate out slot keeps the user's Vec alloca from
+// escaping to runtime calls, so LLVM can promote ptr/len/cap into registers.
+void *__flux_vec_alloc(uint64_t cap, uint64_t elem_size, uint64_t align) {
+    if (cap == 0) return NULL;
+    if (elem_size && cap > UINT64_MAX / elem_size) __flux_panic("vector capacity overflow");
+    return __flux_alloc(cap * elem_size, align);
+}
+
+void __flux_vec_push_grow(void *out, const void *old_ptr, uint64_t len, uint64_t cap,
+                          const void *elem, uint64_t elem_size, uint64_t align) {
+    uint64_t new_cap = vec_next_capacity(len, cap);
+    if (elem_size && new_cap > UINT64_MAX / elem_size) __flux_panic("vector capacity overflow");
+    uint64_t old_bytes = len * elem_size;
+    uint64_t new_bytes = new_cap * elem_size;
+    void *np = __flux_realloc((void *)old_ptr, old_bytes, new_bytes, align);
+    if (elem_size) memcpy((char *)np + len * elem_size, elem, (size_t)elem_size);
+    FluxVec *v = (FluxVec *)out;
+    v->ptr = np;
+    v->len = len + 1;
+    v->cap = new_cap;
 }
 
 void __flux_vec_clear(void *obj) {

@@ -61,7 +61,7 @@ Precedence low to high: assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=
 - Integer `+`, `-`, `*` use two's-complement wrapping; FLUX does not trap on signed overflow. Only division/remainder and shifts are guarded.
 - Comparisons require matching operand types; results are `bool`.
 - `as` casts between scalars, bool, and raw pointers. Reference-to-raw-pointer cast is allowed only directly on a borrow expression inside `as` (`&x as *T`). Float-to-integer and integer-to-float casts follow LLVM truncation/conversion rules.
-- Field access `p.x` peels references automatically for reading. Indexing `v[i]` works on arrays, `Vec<T>`, and GPU slices. The index may be any integer type; arrays and `Vec` bounds-check and abort on out-of-range (negative signed indices become huge unsigned and fail).
+- Field access `p.x` peels references automatically for reading. Indexing `v[i]` works on arrays, `Vec<T>`, and GPU slices. The index may be any integer type; arrays and `Vec` bounds-check and abort on out-of-range (negative signed indices become huge unsigned and fail). These checks are part of the language semantics: the optimizer may version a loop with a runtime guard to skip redundant checks in a fast path, but the original checked loop remains as the fallback, so an out-of-range access still aborts.
 - No tuple expressions, no string formatting macros, no operator overloading, no `impl` methods.
 
 ## Control flow
