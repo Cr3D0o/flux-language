@@ -188,13 +188,24 @@ def main():
             raise SystemExit(f"native Metal build failed:\n{r.stderr}")
 
         trials = {w: {k: [] for k in [m for m, _ in MODES] + ["native_metal"]} for w in WORKLOADS}
+        auto_trials = {w: [] for w in WORKLOADS}
         for trial in range(args.trials):
             for mode_name, _mode_val in MODES:
                 lines, real, cpu_s, rss = run_trial([str(binaries[mode_name])])
                 parsed = parse_flux(lines)
                 proc = {"real": real, "cpu_s": cpu_s, "rss": rss}
                 for w in WORKLOADS:
-                    trials[w][mode_name].append(derive(w, parsed[w], proc))
+                    rec = derive(w, parsed[w], proc)
+                    trials[w][mode_name].append(rec)
+                    if mode_name == "auto":
+                        auto_trials[w].append({
+                            "trial": trial,
+                            "wall_ms": rec["wall_ms"],
+                            "cpu_jobs": rec.get("cpu_jobs", 0),
+                            "gpu_jobs": rec.get("gpu_jobs", 0),
+                            "hybrid_jobs": rec.get("hybrid_jobs", 0),
+                            "skipped_gpu": rec.get("skipped_gpu", 0),
+                        })
             lines, real, cpu_s, rss = run_trial([str(native)])
             parsed = parse_native(lines)
             proc = {"real": real, "cpu_s": cpu_s, "rss": rss}
@@ -240,6 +251,7 @@ def main():
         },
         "workloads": {},
         "summary": {},
+        "auto_trials": auto_trials,
     }
     for w in WORKLOADS:
         results["workloads"][w] = {impl: median_dict(trials[w][impl]) for impl in trials[w]}
@@ -249,6 +261,11 @@ def main():
         auto_wall = row["auto"]["wall_ms"]
         native_wall = row["native_metal"]["wall_ms"]
         best_mode = min(("cpu", "gpu", "hybrid"), key=lambda m: row[m]["wall_ms"])
+        # Report one real trial's selection (the trial closest to the median
+        # wall time) instead of median-ing independent selection counters,
+        # which can otherwise combine different mixes into an impossible sum.
+        at = auto_trials[w]
+        rep = min(at, key=lambda r: abs(r["wall_ms"] - auto_wall)) if at else {}
         summary[w] = {
             "auto_wall_ms": auto_wall,
             "native_wall_ms": native_wall,
@@ -256,11 +273,13 @@ def main():
             "best_forced_mode": best_mode,
             "best_forced_wall_ms": row[best_mode]["wall_ms"],
             "auto_selection": {
-                "cpu_jobs": row["auto"].get("cpu_jobs", 0),
-                "gpu_jobs": row["auto"].get("gpu_jobs", 0),
-                "hybrid_jobs": row["auto"].get("hybrid_jobs", 0),
-                "skipped_gpu": row["auto"].get("skipped_gpu", 0),
+                "cpu_jobs": rep.get("cpu_jobs", 0),
+                "gpu_jobs": rep.get("gpu_jobs", 0),
+                "hybrid_jobs": rep.get("hybrid_jobs", 0),
+                "skipped_gpu": rep.get("skipped_gpu", 0),
+                "trial": rep.get("trial"),
             },
+            "auto_selection_trials": at,
         }
         if w == "image":
             summary[w]["cpu_vs_native_speedup"] = native_wall / row["cpu"]["wall_ms"] if row["cpu"]["wall_ms"] else None
@@ -286,7 +305,13 @@ def main():
             gpu = f"{r['gpu_ms']:.2f}" if r.get("gpu_ms") is not None else "-"
             rss = f"{(r['peak_rss_bytes'] or 0) / (1024*1024):.1f}"
             cores = f"{r['process_cpu_cores']:.2f}" if r.get("process_cpu_cores") is not None else "-"
-            sel = f"{r.get('cpu_jobs','-')}/{r.get('gpu_jobs','-')}/{r.get('hybrid_jobs','-')}/{r.get('skipped_gpu','-')}" if impl != "native_metal" else "-"
+            if impl == "auto":
+                s = summary[w]["auto_selection"]
+                sel = f"{s['cpu_jobs']}/{s['gpu_jobs']}/{s['hybrid_jobs']}/{s['skipped_gpu']}"
+            elif impl != "native_metal":
+                sel = f"{r.get('cpu_jobs','-')}/{r.get('gpu_jobs','-')}/{r.get('hybrid_jobs','-')}/{r.get('skipped_gpu','-')}"
+            else:
+                sel = "-"
             print(f"{w:8} {impl:12} {r['wall_ms']:9.3f} {gpu:>8} {r['setup_ms']:9.3f} {rss:>8} {cores:>6} {sel:>18}")
     print(f"results written to {out_path}")
     return 0

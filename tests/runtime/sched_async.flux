@@ -126,6 +126,24 @@ fn main() -> i32 {
     sched.set_memory_budget(0);
     println(gpu.read(out, 0));
 
+    // A queued synchronous GPU scheduler op must wait for earlier async tasks
+    // on the same buffers before encoding (CPU task and GPU task variants).
+    sched.set_mode(sched.mode_cpu());
+    let tord_cpu = sched.add_f32_async(out, a, b);
+    sched.set_mode(sched.mode_gpu());
+    sched.scale_f32(out, out, 2.0);
+    let tord1 = gpu.submit();
+    println(sched.wait(tord_cpu));
+    println(gpu.wait(tord1));
+    println(gpu.read(out, 0));
+    sched.set_mode(sched.mode_gpu());
+    let tord_gpu = sched.add_f32_async(out2, a, b);
+    sched.scale_f32(out2, out2, 2.0);
+    let tord2 = gpu.submit();
+    println(sched.wait(tord_gpu));
+    println(gpu.wait(tord2));
+    println(gpu.read(out2, n - 1));
+
     println(sched.stats_cpu_jobs() > 0);
     println(sched.stats_gpu_jobs() > 0);
     println(sched.stats_hybrid_jobs() > 0);

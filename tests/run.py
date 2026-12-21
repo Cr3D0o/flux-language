@@ -484,7 +484,7 @@ def main():
             ("tests/runtime/sched_ops.flux", None,
              "0\n1\n2\n3\n3\ntrue\ntrue\ntrue\ntrue\n5\n0\n262144\n5\n1\n262144\n5\n2\n262144\n4\n0\n262144\n4\n1\n262144\n4\n2\n262144\n6\n7\n0\n65536\n6\n7\n1\n65536\n6\n7\n2\n65536\n64\n64\n0\n4096\n64\n64\n1\n4096\n64\n64\n2\n4096\n262144\n0\n262144\n262144\n1\n262144\n262144\n2\n262144\n5\n0\ntrue\ntrue\n0\n0\n512\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\n5\n0\ntrue\nfalse\n0"),
             ("tests/runtime/sched_async.flux", None,
-             "true\ntrue\ntrue\ntrue\ntrue\n0\n5\n8\ntrue\ntrue\n1\ntrue\n10\ntrue\n2\ntrue\n5\n262144\ntrue\n6\n65536\ntrue\n64\n4096\ntrue\ntrue\ntrue\ntrue\n6\n512\nfalse\nfalse\n-1\ntrue\n1\nfalse\n3\ntrue\n0\n5\ntrue\ntrue\ntrue\n0"),
+             "true\ntrue\ntrue\ntrue\ntrue\n0\n5\n8\ntrue\ntrue\n1\ntrue\n10\ntrue\n2\ntrue\n5\n262144\ntrue\n6\n65536\ntrue\n64\n4096\ntrue\ntrue\ntrue\ntrue\n6\n512\nfalse\nfalse\n-1\ntrue\n1\nfalse\n3\ntrue\n0\n5\ntrue\ntrue\n10\ntrue\ntrue\n10\ntrue\ntrue\ntrue\n0"),
             ("tests/runtime/sched_cpu_only.flux", {"FLUX_DISABLE_GPU": "1"},
              "nogpu\nfalse\ntrue\ntrue\n5\n0\n5\n0\n4\n0\n6\n0\n32\n0\n131072\n0\ntrue\n0\n5\n0\n0\n0\ntrue\n0"),
         )

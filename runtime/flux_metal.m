@@ -841,6 +841,10 @@ static int gpu_future_refresh_locked(FluxGpuFuture *f) {
         f.gpuNs = cb_gpu_ns(f.cb);
         f.finished = 1;
         f.failed = 0;
+        // Drop retained command-buffer and handle references once finished;
+        // wait/done/gpu_ns only need the scalar result now.
+        f.cb = nil;
+        f.handles = nil;
         return 1;
     }
     if (st == MTLCommandBufferStatusError) {
@@ -1408,7 +1412,9 @@ int32_t __flux_gpu_future_wait(int64_t token) {
         if (token == 0) return 1;
         FluxGpuFuture *f = gpu_future_decode_locked(token, NULL);
         if (!f) return 0; // stale/invalid future: non-fatal error recovery
-        int ok = gpu_future_wait_locked(f, 0);
+        // A valid future whose command buffer failed is a fatal GPU error;
+        // only invalid/stale tokens are non-fatal and return false.
+        int ok = gpu_future_wait_locked(f, 1);
         f.reusable = 1;
         return ok ? 1 : 0;
     }}
@@ -1466,16 +1472,18 @@ uint64_t __flux_gpu_bytes(long handle) {
 
 static uint64_t sched_system_available_bytes(void) {
     mach_port_t host = mach_host_self();
+    uint64_t avail = 0;
     vm_size_t page_size = 0;
     if (host_page_size(host, &page_size) == KERN_SUCCESS && page_size > 0) {
         vm_statistics64_data_t vm;
         mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
         if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS) {
             uint64_t pages = (uint64_t)vm.free_count + (uint64_t)vm.inactive_count + (uint64_t)vm.speculative_count;
-            uint64_t avail = pages * (uint64_t)page_size;
-            if (avail > 0) return avail;
+            avail = pages * (uint64_t)page_size;
         }
     }
+    mach_port_deallocate(mach_task_self(), host);
+    if (avail > 0) return avail;
     uint64_t memsize = 0;
     size_t len = sizeof(memsize);
     if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0 && memsize > 0) {
@@ -2276,10 +2284,20 @@ static id<MTLBuffer> sched_get_buf_locked(long handle, uint64_t *count, const ch
 // Wait for all prior GPU work touching the handles, then return buffer objects.
 static void sched_prepare_handles_locked(long *handles, int nhandles, int64_t *sync_ns_acc) {
     uint64_t t0 = sched_wall_ns();
-    int64_t before = 0;
-    (void)before;
     for (int i = 0; i < nhandles; i++) {
         gpu_prepare_handle_for_host_locked(handles[i]);
+    }
+    uint64_t t1 = sched_wall_ns();
+    if (sync_ns_acc) *sync_ns_acc += (int64_t)(t1 - t0);
+}
+
+// Queued sync GPU operations may stay in the pending command buffer, but must
+// wait for earlier scheduler tasks that touch the same buffers before encoding.
+// Pending GPU batches/futures on the same queue are already ordered by commit.
+static void sched_prepare_gpu_queue_locked(long *handles, int nhandles, int64_t *sync_ns_acc) {
+    uint64_t t0 = sched_wall_ns();
+    for (int i = 0; i < nhandles; i++) {
+        sched_wait_tasks_for_handle_locked(handles[i]);
     }
     uint64_t t1 = sched_wall_ns();
     if (sync_ns_acc) *sync_ns_acc += (int64_t)(t1 - t0);
@@ -2679,13 +2697,17 @@ static void sched_add_f32_impl(long out_h, long a_h, long b_h, int async) {
                 g_encoder = [g_command computeCommandEncoder];
                 if (!g_encoder) flux_gpu_fail(@"failed to create Metal compute encoder");
             }
+            int64_t gpu_wait_ns = 0;
+            long ghs[3] = { out_h, a_h, b_h };
+            sched_prepare_gpu_queue_locked(ghs, 3, &gpu_wait_ns);
+            sched_account_wait_locked(gpu_wait_ns);
             sched_encode_add_locked(g_encoder, a, b, out, 0, n);
             [g_pending_handles addObject:[NSNumber numberWithLong:out_h]];
             [g_pending_handles addObject:[NSNumber numberWithLong:a_h]];
             [g_pending_handles addObject:[NSNumber numberWithLong:b_h]];
             g_pending_launches++;
             g_sched_last_cpu_ns = 0;
-            g_sched_last_sync_ns = 0;
+            g_sched_last_sync_ns = gpu_wait_ns;
             g_sched_last_gpu_ns = 0;
             sched_commit_stats_locked(SCHED_TARGET_GPU, 0, n, 0);
             return;
@@ -2775,12 +2797,16 @@ static void sched_scale_f32_impl(long out_h, long a_h, float alpha, int async) {
                 g_encoder = [g_command computeCommandEncoder];
                 if (!g_encoder) flux_gpu_fail(@"failed to create Metal compute encoder");
             }
+            int64_t gpu_wait_ns = 0;
+            long ghs[2] = { out_h, a_h };
+            sched_prepare_gpu_queue_locked(ghs, 2, &gpu_wait_ns);
+            sched_account_wait_locked(gpu_wait_ns);
             sched_encode_scale_locked(g_encoder, a, out, alpha, 0, n);
             [g_pending_handles addObject:[NSNumber numberWithLong:out_h]];
             [g_pending_handles addObject:[NSNumber numberWithLong:a_h]];
             g_pending_launches++;
             g_sched_last_cpu_ns = 0;
-            g_sched_last_sync_ns = 0;
+            g_sched_last_sync_ns = gpu_wait_ns;
             g_sched_last_gpu_ns = 0;
             sched_commit_stats_locked(SCHED_TARGET_GPU, 0, n, 0);
             return;
@@ -2868,12 +2894,16 @@ static void sched_stencil_i32_impl(long out_h, long in_h, uint64_t width, uint64
                 g_encoder = [g_command computeCommandEncoder];
                 if (!g_encoder) flux_gpu_fail(@"failed to create Metal compute encoder");
             }
+            int64_t gpu_wait_ns = 0;
+            long ghs[2] = { out_h, in_h };
+            sched_prepare_gpu_queue_locked(ghs, 2, &gpu_wait_ns);
+            sched_account_wait_locked(gpu_wait_ns);
             sched_encode_stencil_locked(g_encoder, in, out, width, height, 0, height);
             [g_pending_handles addObject:[NSNumber numberWithLong:out_h]];
             [g_pending_handles addObject:[NSNumber numberWithLong:in_h]];
             g_pending_launches++;
             g_sched_last_cpu_ns = 0;
-            g_sched_last_sync_ns = 0;
+            g_sched_last_sync_ns = gpu_wait_ns;
             g_sched_last_gpu_ns = 0;
             sched_commit_stats_locked(SCHED_TARGET_GPU, 0, n, 0);
             return;
@@ -2964,13 +2994,17 @@ static void sched_matmul_f32_impl(long out_h, long a_h, long b_h, uint64_t n, in
                 g_encoder = [g_command computeCommandEncoder];
                 if (!g_encoder) flux_gpu_fail(@"failed to create Metal compute encoder");
             }
+            int64_t gpu_wait_ns = 0;
+            long ghs[3] = { out_h, a_h, b_h };
+            sched_prepare_gpu_queue_locked(ghs, 3, &gpu_wait_ns);
+            sched_account_wait_locked(gpu_wait_ns);
             sched_encode_matmul_locked(g_encoder, a, b, out, n, 0, n);
             [g_pending_handles addObject:[NSNumber numberWithLong:out_h]];
             [g_pending_handles addObject:[NSNumber numberWithLong:a_h]];
             [g_pending_handles addObject:[NSNumber numberWithLong:b_h]];
             g_pending_launches++;
             g_sched_last_cpu_ns = 0;
-            g_sched_last_sync_ns = 0;
+            g_sched_last_sync_ns = gpu_wait_ns;
             g_sched_last_gpu_ns = 0;
             sched_commit_stats_locked(SCHED_TARGET_GPU, 0, nn, 0);
             return;
