@@ -29,7 +29,9 @@ fn op(opnd: &Operand, ty: IrTy) -> String {
                 _ => i.to_string(),
             },
             Const::Float(f) => match ty {
-                IrTy::F32 => format!("0x{:016X}", (f.to_bits())),
+                // LLVM prints float constants as 64-bit double hex values and
+                // requires the value to be exactly representable in float.
+                IrTy::F32 => format!("0x{:016X}", ((*f as f32) as f64).to_bits()),
                 IrTy::F64 => format!("0x{:016X}", f.to_bits()),
                 _ => format!("0x{:016X}", f.to_bits()),
             },

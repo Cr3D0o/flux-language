@@ -825,6 +825,36 @@ static void rocm_write_f64(long handle, uint64_t index, double value) {
     write_bytes_locked(handle, index, 8, &value, "write");
 }
 
+static void rocm_upload(long handle, const void *src, uint64_t count, uint64_t elem_size) {
+    pthread_mutex_lock(&g_lock);
+    RocmBuf *b = decode_locked(handle, NULL);
+    if (!b) { pthread_mutex_unlock(&g_lock); rocm_fail("invalid GPU buffer handle"); return; }
+    if (elem_size != 4 || count != b->count || count * elem_size != b->bytes) {
+        pthread_mutex_unlock(&g_lock); rocm_fail("GPU upload length or element size mismatch"); return;
+    }
+    if (b->bytes > 0) {
+        rocm_sync_locked();
+        hipError_t r = g_hip.hipMemcpyHtoD((char *)b->ptr, src, (size_t)b->bytes);
+        if (r != HIP_SUCCESS) { pthread_mutex_unlock(&g_lock); rocm_fail("ROCm upload failed: %s", hip_err(r)); return; }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void rocm_download(long handle, void *dst, uint64_t count, uint64_t elem_size) {
+    pthread_mutex_lock(&g_lock);
+    RocmBuf *b = decode_locked(handle, NULL);
+    if (!b) { pthread_mutex_unlock(&g_lock); rocm_fail("invalid GPU buffer handle"); return; }
+    if (elem_size != 4 || count != b->count || count * elem_size != b->bytes) {
+        pthread_mutex_unlock(&g_lock); rocm_fail("GPU download length or element size mismatch"); return;
+    }
+    if (b->bytes > 0) {
+        rocm_sync_locked();
+        hipError_t r = g_hip.hipMemcpyDtoH(dst, (char *)b->ptr, (size_t)b->bytes);
+        if (r != HIP_SUCCESS) { pthread_mutex_unlock(&g_lock); rocm_fail("ROCm download failed: %s", hip_err(r)); return; }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void rocm_launch(int kernel_id, const long *handles, int nbufs,
                         const uint64_t *slots, int nslots, long grid, long group) {
     pthread_mutex_lock(&g_lock);
@@ -1169,6 +1199,8 @@ const FluxGpuBackendOps flux_gpu_backend_rocm_ops = {
     .write_f64 = rocm_write_f64,
     .write_i32 = rocm_write_i32,
     .write_u32 = rocm_write_u32,
+    .upload = rocm_upload,
+    .download = rocm_download,
     .launch = rocm_launch,
     .sync = rocm_sync,
     .submit = rocm_submit,

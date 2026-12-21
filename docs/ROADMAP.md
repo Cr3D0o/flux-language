@@ -9,7 +9,7 @@
 - Working GPU kernels (`f32`, `i32`) on the Apple M3, verified results and bandwidth measurement.
 - Cross-language benchmark suite and committed raw results; honest README, language, architecture, GPU, and benchmark docs.
 
-## Stage 1 — Performance: match or beat Rust on the measured loops without weakening safety (in progress; CPU, memory, GPU, concurrency, compiler-optimisation and scheduling passes done)
+## Stage 1 — Performance: match or beat Rust on the measured loops without weakening safety (in progress; CPU, memory, GPU, concurrency, compiler-optimisation, scheduling and standard-library passes done)
 
 The December 2026 CPU pass closed most of the measured gap without removing memory-safety checks:
 
@@ -62,7 +62,15 @@ The December 2026 portable GPU backend pass (Part 7) keeps all earlier work and 
 - **Done:** tests (`tests/run.py` now 205 PASS, 0 failures) adding compiler/SPIR-V/clang-stub validation, directive/emit conflict checks, Metal portable runtime, Vulkan-on-MoltenVK numerical/async/OOB/caps/cleanup/safety harness cases, and CUDA/ROCm unavailable-path checks; all pre-existing Metal tests preserved. Benchmarks: `benchmarks/gpu/run_backends.py` (`benchmarks/results/gpu_part7.json`) runs FLUX Metal (real M3 hardware) and FLUX Vulkan (MoltenVK translation, all 8 checksums match), records CUDA/ROCm as unavailable; `benchmarks/gpu/run.py` (`gpu_part7_metal.json`) reruns FLUX Metal vs native Metal/C/C++/Rust.
 - **Result:** Metal remains at native-Metal parity on bandwidth-bound workloads (`vec_add` 47.96/48.32 ms FLUX vs 48.27/48.86 ms native; `fused` 16.04/16.38 vs 15.95/16.30 ms) and slower on `matmul`/`image` in this run; Vulkan via MoltenVK matches all numerical checksums and is close on bandwidth-bound work, with explicit fused kernels giving ~2× wall speedup on both backends. CUDA/ROCm runtime execution and benchmarks were not tested (no NVIDIA/AMD GPU); Vulkan was not tested on a vendor driver; no automatic cross-kernel fusion pass. Details and limits in [GPU.md](GPU.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-Remaining work (CPU after Part 6; GPU follow-ups are in Stage 4):
+The December 2026 standard-library pass (Part 8) adds native in-memory collections, algorithms, numeric/compression primitives and explicit CPU/GPU bulk transfers:
+
+- **Done:** `HashMap`/`HashSet` (entry-interleaved open addressing, linear probing, ≤75% load, backward-shift deletion, single table allocation), `Deque`/`Queue` (power-of-two ring, in-place `realloc` growth for linear ranges), `PriorityQueue` (binary min-heap), `LinkedList` (64-node arena blocks with node free list), `Bytes` (inline `{ptr,len,cap}`), plus `Vec`/`String` capacity helpers (`pop_or`, `insert`, `remove`, `swap_remove`, `truncate`, `reserve`, `shrink_to_fit`, `clear`) and full move/drop/borrow integration.
+- **Done:** stable merge sort and unstable introsort with heapsort fallback, `binary_search`, `dedup`, deterministic `hash_i64`/`hash_str`, RLE encode/decode, CRC32, sequential floating reductions/statistics with documented NaN/signed-zero rules, deterministic chunked parallel reductions (`par_sum/dot/min/max` f32/f64), parallel-row `matmul_f32` and parallel `matmul_f64`; all algorithms borrow collections via `&`/`&mut`, never silently select the GPU, and use small inline value copies (`copy_val`) to avoid libc call overhead.
+- **Done:** explicit `gpu.upload(buf, &src)` / `gpu.download(buf, &mut dst)` for `f32`/`i32` `Vec`/array collections with exact length checks, ownership-preserving references, synchronization with pending GPU futures and backend parity checks; Metal upload verified on hardware, Vulkan/CUDA/ROCm paths implemented and compile/static-checked (CUDA/ROCm hardware unavailable).
+- **Done:** tests now **268 PASS, 0 failures, 0 skips** plus 3 Rust unit tests; FLUX tests for every collection/algorithm/numeric group, runtime-fail bounds/capacity/length/empty cases, 23 compile-fail ownership/type checks, a randomized model-checked C runtime harness under normal, ASAN/UBSAN and TSAN builds, allocation-failure injection, concurrency modes, and macOS `leaks` (0 leaks); benchmark suite `benchmarks/stdlib/run.py` records 72 variants in `benchmarks/results/part8.json`. Also fixed pre-existing `f32` constant emission in `src/llvm.rs`.
+- **Result:** FLUX is at parity with Rust on `bytes_rle` (21.0 vs 20.3 ms large), `par_sum_f64` (9.78 vs 9.32 ms, 13.2 vs 13.8 GB/s), and beats Rust/C++ on large `hashmap_i64` (60.3 vs 68.8/59.2 ms) with 57 allocations vs C++ 632,747; `matmul_f32` runs 5.62 ms / 20.1 GFLOPS at n=384 vs Rust 9.31/C 7.49/C++ 8.88 (CPU worker pool vs single-threaded baselines). FLUX is slower than Rust/C on large stable sort (43.2 vs 19.4/21.1 ms; faster than C `qsort` 51.5 ms) and large deque (30.1 vs 21.0/17.6 ms; RSS 35.9 MB matches Rust); see [BENCHMARKS.md](BENCHMARKS.md) for full data and limits.
+
+Remaining work (CPU after Part 8; GPU follow-ups are in Stage 4):
 
 1. **Generalize BCE and parallel loop fusion** — extend BCE beyond canonical innermost loops, and reduce repeated parallel-region dispatch/join cost on small successive loops (the main measured gap on `array`, `reduce` and `memory`).
 2. **Alias metadata for borrowed slices** — add `noalias`/restrict information where FLUX ownership rules guarantee distinct access; investigate remaining small gaps against Rust/C and verify x86-64/AVX2/AVX-512 and Linux paths on real hardware.
@@ -70,6 +78,7 @@ Remaining work (CPU after Part 6; GPU follow-ups are in Stage 4):
 4. **Memory follow-ups** — measure and, only where beneficial, tune the GPU cache bound/TTL for different workloads, reduce over-allocation when constructing exact-size `String` values (current growth policy starts at 8 bytes and doubles), and evaluate a small-object reuse strategy only if a new benchmark shows allocator churn is still material. Do not rewrite the allocator without evidence or weaken drop/ownership guarantees.
 5. **Optimizer infrastructure** — add scalar evolution and broader range analysis, explicit loop interchange/fusion/unswitching and custom vectorisation where LLVM's pipeline is insufficient, revisit inlining heuristics for small multi-block functions and call overhead, strengthen IR type/dominance verification, and add property tests plus optimizer differential coverage for every new transformation.
 6. **Re-measure for stability and cache scope** — run repeated alternating measurements on the ten workloads (including peak RSS and copy volume); target stable parity or lead on all, and keep peak RAM at or below Rust. Expand the whole-program cache toward dependency-level incremental compilation and garbage-collect stale cache entries. Update docs only after measurements.
+7. **Standard-library follow-ups after Part 8** — close the large stable-sort gap (branchless merge/blocking; Rust's driftsort and C++ pdqsort are ~2× faster at 1M while FLUX is faster than C `qsort`), reduce per-operation runtime-call overhead on large deque push/pop, consider a compact lower-load hash layout without per-entry allocations, and add CPU borrowed-slice iteration APIs; keep the documented float and allocation-failure semantics intact.
 
 ## Stage 2 — Language completeness
 
@@ -77,7 +86,7 @@ Remaining work (CPU after Part 6; GPU follow-ups are in Stage 4):
 - Traits/interfaces, generic bounds, operator naming; user-defined methods/`impl` blocks.
 - Closures and function values, function pointers in FFI, callbacks.
 - Modules, imports, visibility, separate compilation, package manifest.
-- Standard library: file/console/process arguments and environment, integer parsing/formatting, string formatting, iterators, maps/sets, basic math/time.
+- Standard library: file/console/process arguments and environment, integer parsing/formatting, string formatting, iterators, CPU borrowed slice views (Part 8 adds in-memory collections, algorithms, numeric/compression and hashing), basic time.
 - `u8`/`u32`/`i8`/`i16`/`u16` integer types with explicit casts and overflow semantics.
 - Better compile-time evaluation: arrays/structs in constants, loops in comptime functions where safe, const generics beyond array lengths.
 

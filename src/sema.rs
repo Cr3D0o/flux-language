@@ -28,6 +28,13 @@ pub enum Ty {
     GpuBuf(Box<Ty>),
     GpuShared(Box<Ty>),
     Task(Box<Ty>),
+    HashMap(Box<Ty>, Box<Ty>),
+    HashSet(Box<Ty>),
+    Deque(Box<Ty>),
+    Queue(Box<Ty>),
+    PriorityQueue(Box<Ty>),
+    LinkedList(Box<Ty>),
+    Bytes,
 }
 
 impl Ty {
@@ -42,6 +49,30 @@ impl Ty {
     }
     pub fn is_signed_int(&self) -> bool {
         matches!(self, Ty::I32 | Ty::I64)
+    }
+    // Runtime value-kind code shared with runtime/flux_std.c for copyable
+    // scalar and str values stored inline in standard collections.
+    pub fn std_kind(&self) -> Option<i32> {
+        match self {
+            Ty::I32 => Some(0),
+            Ty::I64 => Some(1),
+            Ty::U64 => Some(2),
+            Ty::Usize => Some(3),
+            Ty::F32 => Some(4),
+            Ty::F64 => Some(5),
+            Ty::Bool => Some(6),
+            Ty::Str => Some(7),
+            _ => None,
+        }
+    }
+    pub fn is_std_value(&self) -> bool {
+        self.std_kind().is_some()
+    }
+    pub fn is_hash_key(&self) -> bool {
+        matches!(self, Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::Bool | Ty::Str)
+    }
+    pub fn is_collection_handle(&self) -> bool {
+        matches!(self, Ty::HashMap(_, _) | Ty::HashSet(_) | Ty::Deque(_) | Ty::Queue(_) | Ty::PriorityQueue(_) | Ty::LinkedList(_))
     }
 }
 
@@ -64,7 +95,9 @@ pub fn is_copy_ty(ty: &Ty, structs: &[StructInstance]) -> bool {
         Ty::Ref(_, mutable) => !*mutable,
         Ty::Array(inner, _) => is_copy_ty(inner, structs),
         Ty::Struct(id) => structs[*id as usize].fields.iter().all(|(_, t)| is_copy_ty(t, structs)),
-        Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::GpuShared(_) | Ty::Task(_) | Ty::Slice(_, _) => false,
+        Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::GpuShared(_) | Ty::Task(_) | Ty::Slice(_, _)
+        | Ty::HashMap(_, _) | Ty::HashSet(_) | Ty::Deque(_) | Ty::Queue(_) | Ty::PriorityQueue(_)
+        | Ty::LinkedList(_) | Ty::Bytes => false,
     }
 }
 
@@ -90,6 +123,13 @@ pub fn mangle_ty(ty: &Ty) -> String {
         Ty::GpuBuf(t) => format!("gpubuf_{}", mangle_ty(t)),
         Ty::GpuShared(t) => format!("gpushared_{}", mangle_ty(t)),
         Ty::Task(t) => format!("task_{}", mangle_ty(t)),
+        Ty::HashMap(k, v) => format!("hashmap_{}_{}", mangle_ty(k), mangle_ty(v)),
+        Ty::HashSet(k) => format!("hashset_{}", mangle_ty(k)),
+        Ty::Deque(t) => format!("deque_{}", mangle_ty(t)),
+        Ty::Queue(t) => format!("queue_{}", mangle_ty(t)),
+        Ty::PriorityQueue(t) => format!("pq_{}", mangle_ty(t)),
+        Ty::LinkedList(t) => format!("list_{}", mangle_ty(t)),
+        Ty::Bytes => "bytes".into(),
     }
 }
 
@@ -115,6 +155,13 @@ pub fn display_ty(ty: &Ty) -> String {
         Ty::GpuBuf(t) => format!("GpuBuf<{}>", display_ty(t)),
         Ty::GpuShared(t) => format!("Threadgroup<{}>", display_ty(t)),
         Ty::Task(t) => format!("Task<{}>", display_ty(t)),
+        Ty::HashMap(k, v) => format!("HashMap<{}, {}>", display_ty(k), display_ty(v)),
+        Ty::HashSet(k) => format!("HashSet<{}>", display_ty(k)),
+        Ty::Deque(t) => format!("Deque<{}>", display_ty(t)),
+        Ty::Queue(t) => format!("Queue<{}>", display_ty(t)),
+        Ty::PriorityQueue(t) => format!("PriorityQueue<{}>", display_ty(t)),
+        Ty::LinkedList(t) => format!("LinkedList<{}>", display_ty(t)),
+        Ty::Bytes => "Bytes".into(),
     }
 }
 
@@ -158,6 +205,16 @@ pub enum Builtin {
     ChannelSend,
     ChannelRecv,
     ChannelClose,
+    HashMapNew, HashMapWithCapacity, HashSetNew, HashSetWithCapacity,
+    DequeNew, DequeWithCapacity, QueueNew, QueueWithCapacity,
+    PriorityQueueNew, LinkedListNew,
+    BytesNew, BytesWithCapacity, BytesFromStr,
+    Sort, SortUnstable, BinarySearch, Dedup,
+    HashI64, HashStr,
+    SumF64, SumF32, DotF64, DotF32, MeanF64, VarianceF64, StddevF64, MinF64, MaxF64,
+    ParSumF64, ParSumF32, ParDotF64, ParDotF32, ParMinF64, ParMaxF64,
+    MatmulF64, MatmulF32,
+    RleEncode, RleDecode, Crc32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +223,34 @@ pub enum BuiltinMethod {
     Push,
     PushStr,
     ToString,
+    Capacity,
+    IsEmpty,
+    Clear,
+    Truncate,
+    Reserve,
+    ShrinkToFit,
+    PopOr,
+    InsertAt,
+    RemoveAt,
+    SwapRemove,
+    Get,
+    GetOr,
+    Contains,
+    KeysToVec,
+    ValuesToVec,
+    ToVec,
+    PushByte,
+    PushBack,
+    PushFront,
+    PopFrontOr,
+    PopBackOr,
+    FrontOr,
+    BackOr,
+    PeekOr,
+    MapInsert,
+    MapRemoveOr,
+    SetInsert,
+    SetRemove,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +258,8 @@ pub enum GpuBuiltin {
     Alloc,
     Read,
     Write,
+    Upload,
+    Download,
     Launch,
     LaunchThreads,
     Sync,
@@ -432,6 +519,14 @@ const RESERVED_FNS: &[&str] = &[
     "ptr_read", "ptr_write", "exit", "join", "cancel", "time_ns", "threads",
     "shutdown_threads", "par_sum", "par_scale", "par_add", "par_fill", "par_matmul",
     "channel_new", "channel_send", "channel_recv", "channel_close",
+    "hash_map_new", "hash_map_with_capacity", "hash_set_new", "hash_set_with_capacity",
+    "deque_new", "deque_with_capacity", "queue_new", "queue_with_capacity",
+    "priority_queue_new", "linked_list_new", "bytes_new", "bytes_with_capacity", "bytes_from_str",
+    "sort", "sort_unstable", "binary_search", "dedup", "hash_i64", "hash_str",
+    "sum_f64", "sum_f32", "dot_f64", "dot_f32", "mean_f64", "variance_f64", "stddev_f64",
+    "min_f64", "max_f64", "par_sum_f64", "par_sum_f32", "par_dot_f64", "par_dot_f32",
+    "par_min_f64", "par_max_f64", "matmul_f64", "matmul_f32",
+    "rle_encode", "rle_decode", "crc32",
 ];
 
 impl Checker {
@@ -735,6 +830,60 @@ impl Checker {
                     }
                     return Ok(Ty::Task(Box::new(inner)));
                 }
+                if name == "Bytes" {
+                    if !args.is_empty() {
+                        return Err(CompileError::new("Bytes does not take type arguments", span));
+                    }
+                    return Ok(Ty::Bytes);
+                }
+                if name == "HashMap" {
+                    if args.len() != 2 {
+                        return Err(CompileError::new("HashMap expects exactly two type arguments", span));
+                    }
+                    let k = self.resolve_type(&args[0], env, false)?;
+                    let v = self.resolve_type(&args[1], env, false)?;
+                    if !k.is_hash_key() {
+                        return Err(CompileError::new("HashMap key type must be bool, an integer, or str", span));
+                    }
+                    if !v.is_std_value() {
+                        return Err(CompileError::new("HashMap value type must be a Copy scalar or str", span));
+                    }
+                    return Ok(Ty::HashMap(Box::new(k), Box::new(v)));
+                }
+                if name == "HashSet" {
+                    if args.len() != 1 {
+                        return Err(CompileError::new("HashSet expects exactly one type argument", span));
+                    }
+                    let k = self.resolve_type(&args[0], env, false)?;
+                    if !k.is_hash_key() {
+                        return Err(CompileError::new("HashSet key type must be bool, an integer, or str", span));
+                    }
+                    return Ok(Ty::HashSet(Box::new(k)));
+                }
+                if name == "Deque" || name == "Queue" || name == "LinkedList" {
+                    if args.len() != 1 {
+                        return Err(CompileError::new(format!("{name} expects exactly one type argument"), span));
+                    }
+                    let t = self.resolve_type(&args[0], env, false)?;
+                    if !t.is_std_value() {
+                        return Err(CompileError::new(format!("{name} element type must be a Copy scalar or str"), span));
+                    }
+                    return Ok(match name.as_str() {
+                        "Deque" => Ty::Deque(Box::new(t)),
+                        "Queue" => Ty::Queue(Box::new(t)),
+                        _ => Ty::LinkedList(Box::new(t)),
+                    });
+                }
+                if name == "PriorityQueue" {
+                    if args.len() != 1 {
+                        return Err(CompileError::new("PriorityQueue expects exactly one type argument", span));
+                    }
+                    let t = self.resolve_type(&args[0], env, false)?;
+                    if !t.is_numeric() {
+                        return Err(CompileError::new("PriorityQueue element type must be numeric", span));
+                    }
+                    return Ok(Ty::PriorityQueue(Box::new(t)));
+                }
                 if let Some(&tidx) = self.struct_by_name.get(name) {
                     let resolved_args = args
                         .iter()
@@ -819,7 +968,9 @@ fn is_task_scalar(ty: &Ty) -> bool {
 fn type_contains_ref(ty: &Ty) -> bool {
     match ty {
         Ty::Ref(_, _) => true,
-        Ty::Vec(t) | Ty::Array(t, _) | Ty::GpuBuf(t) | Ty::GpuShared(t) | Ty::Task(t) | Ty::Slice(t, _) => type_contains_ref(t),
+        Ty::Vec(t) | Ty::Array(t, _) | Ty::GpuBuf(t) | Ty::GpuShared(t) | Ty::Task(t) | Ty::Slice(t, _)
+        | Ty::HashSet(t) | Ty::Deque(t) | Ty::Queue(t) | Ty::PriorityQueue(t) | Ty::LinkedList(t) => type_contains_ref(t),
+        Ty::HashMap(k, v) => type_contains_ref(k) || type_contains_ref(v),
         Ty::Ptr(_, _) => false,
         _ => false,
     }

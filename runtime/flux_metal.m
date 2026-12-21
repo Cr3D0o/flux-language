@@ -39,6 +39,8 @@
 #define __flux_gpu_write_f64 flux_metal_gpu_write_f64
 #define __flux_gpu_write_i32 flux_metal_gpu_write_i32
 #define __flux_gpu_write_u32 flux_metal_gpu_write_u32
+#define __flux_gpu_upload flux_metal_gpu_upload
+#define __flux_gpu_download flux_metal_gpu_download
 #define __flux_gpu_launch flux_metal_gpu_launch
 #define __flux_gpu_sync flux_metal_gpu_sync
 #define __flux_gpu_submit flux_metal_gpu_submit
@@ -1336,6 +1338,29 @@ void __flux_gpu_write_u32(long handle, uint64_t index, uint32_t value) {
         if (index >= gpu_buffer_count(handle)) flux_gpu_fail(@"GPU buffer index out of bounds");
         uint32_t *p = (uint32_t *)gpu_contents(handle);
         if (p) p[index] = value;
+    }}
+}
+
+void __flux_gpu_upload(long handle, const void *src, uint64_t count, uint64_t elem_size) {
+    @autoreleasepool { @synchronized ([NSObject class]) {
+        void *p = gpu_contents(handle);
+        uint64_t have = gpu_buffer_count(handle);
+        if (elem_size != 4) flux_gpu_fail(@"GPU upload supports f32/i32 buffers only");
+        if (count != have) flux_gpu_fail(@"GPU upload length mismatch");
+        if (count == 0) return;
+        if (!src) flux_gpu_fail(@"GPU upload source is null");
+        if (p) memcpy(p, src, (size_t)(count * elem_size));
+    }}
+}
+void __flux_gpu_download(long handle, void *dst, uint64_t count, uint64_t elem_size) {
+    @autoreleasepool { @synchronized ([NSObject class]) {
+        void *p = gpu_contents(handle);
+        uint64_t have = gpu_buffer_count(handle);
+        if (elem_size != 4) flux_gpu_fail(@"GPU download supports f32/i32 buffers only");
+        if (count != have) flux_gpu_fail(@"GPU download length mismatch");
+        if (count == 0) return;
+        if (!dst) flux_gpu_fail(@"GPU download destination is null");
+        if (p) memcpy(dst, p, (size_t)(count * elem_size));
     }}
 }
 
@@ -3537,6 +3562,8 @@ const FluxGpuBackendOps flux_gpu_backend_metal_ops = {
     .write_f64 = flux_metal_gpu_write_f64,
     .write_i32 = flux_metal_gpu_write_i32,
     .write_u32 = flux_metal_gpu_write_u32,
+    .upload = flux_metal_gpu_upload,
+    .download = flux_metal_gpu_download,
     .launch = flux_metal_gpu_launch,
     .sync = flux_metal_gpu_sync,
     .submit = flux_metal_gpu_submit,

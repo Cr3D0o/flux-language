@@ -278,6 +278,18 @@ FORWARD_WRITE(write_f64, double)
 FORWARD_WRITE(write_i32, int32_t)
 FORWARD_WRITE(write_u32, uint32_t)
 
+void __flux_gpu_upload(long handle, const void *src, uint64_t count, uint64_t elem_size) {
+    const FluxGpuBackendOps *ops = require_ops("buffer upload");
+    if (!ops->upload) dispatch_fail("%s backend does not support buffer upload", ops->name);
+    ops->upload(handle, src, count, elem_size);
+}
+
+void __flux_gpu_download(long handle, void *dst, uint64_t count, uint64_t elem_size) {
+    const FluxGpuBackendOps *ops = require_ops("buffer download");
+    if (!ops->download) dispatch_fail("%s backend does not support buffer download", ops->name);
+    ops->download(handle, dst, count, elem_size);
+}
+
 void __flux_gpu_launch(int kernel_id, const long *handles, int nbufs,
                        const uint64_t *slots, int nslots, long grid, long group) {
     const FluxGpuBackendOps *ops = require_ops("kernel launch");

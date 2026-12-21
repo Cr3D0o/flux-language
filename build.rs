@@ -31,6 +31,7 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     let mut objs = vec![compile_c(&out, &rt, "flux_rt.c", &[])];
+    objs.push(compile_c(&out, &rt, "flux_std.c", &[]));
     objs.push(compile_c(&out, &rt, "gpu_dispatch.c", &[]));
     objs.push(compile_c(&out, &rt, "flux_cuda.c", &[]));
     objs.push(compile_c(&out, &rt, "flux_vulkan.c", &[]));
@@ -55,6 +56,7 @@ fn main() {
     run(&mut ar);
 
     println!("cargo:rerun-if-changed=runtime/flux_rt.c");
+    println!("cargo:rerun-if-changed=runtime/flux_std.c");
     println!("cargo:rerun-if-changed=runtime/flux_metal.m");
     println!("cargo:rerun-if-changed=runtime/gpu_dispatch.c");
     println!("cargo:rerun-if-changed=runtime/gpu_backend.h");

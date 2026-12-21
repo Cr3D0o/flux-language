@@ -28,6 +28,11 @@ Comments: `// line comments`. Identifiers are ASCII letters, digits, and `_`, no
 | `str` | Static string slice `{ptr, len}`; `Copy` |
 | `String` | Owned growable UTF-8 byte string; runtime layout `{ptr, len, cap}`; movable, not `Copy`, freed at end of scope |
 | `Vec<T>` | Owned growable vector; runtime layout `{ptr, len, cap}`; movable, not `Copy`, element destructors run on drop |
+| `HashMap<K, V>`, `HashSet<K>` | Owned hash-table handles (8-byte runtime pointer); move-only and dropped at scope end. `K` is `bool`, an integer, or `str`; `HashMap` values are `Copy` scalars or `str`. Entry-interleaved open addressing with linear probing, load at most 75%, backward-shift deletion, and one allocation for the entry table. |
+| `Deque<T>`, `Queue<T>` | Owned power-of-two ring buffers; elements are `Copy` scalars or `str` (up to 16 bytes, stored inline). Amortised O(1) ends; capacity doubles and old storage is freed. |
+| `PriorityQueue<T>` | Owned binary min-heap over numeric `T` (`i32`, `i64`, `u64`, `usize`, `f32`, `f64`); floats use the total order defined below. |
+| `LinkedList<T>` | Owned doubly linked list backed by 64-node arena blocks with a node free list; elements are `Copy` scalars or `str`. O(1) ends and node reuse, O(n) traversal (not cache-friendly). |
+| `Bytes` | Owned byte buffer with inline `{ptr, len, cap}` layout (24 bytes); `get` returns an `i64` in `0..=255`, `push_byte` stores the low 8 bits. |
 | `[T; N]` | Fixed-size array; `N` is a compile-time constant; `Copy` if `T` is `Copy`; movable/dropped by value |
 | `struct` | Named product type with fields; generic structs are monomorphized; `Copy` iff all fields are `Copy`; no recursive structs |
 | `&T`, `&mut T` | References; allowed as function parameters, local borrow bindings, call arguments, and cast to raw pointers. `&T` is `Copy`; `&mut T` is move-only. No reference fields, arrays, `Vec` elements, or return values. |
@@ -109,7 +114,7 @@ All fields must be initialized exactly once in a struct literal; field order doe
 - `Copy` types: scalars, `bool`, `str`, raw pointers, shared references `&T`, arrays of `Copy`, structs whose fields are all `Copy`.
 - Move-only types: `String`, `Vec<T>`, `Task<T>`, `GpuBuf<T>`, `&mut T`, slices, arrays/structs containing any move-only type.
 - Assigning a move-only value to a new binding, passing it by value, returning it, or storing it in an aggregate moves it. Using a moved binding afterwards is a compile error. Reinitializing a moved mutable binding is allowed when the borrow checker can track it locally.
-- `Vec`, `String`, and `GpuBuf` free their resources at end of scope, on early `return`, and along drop-flag-aware branches. Element destructors for `Vec<T>`, arrays, and structs run on drop. `join` consumes a `Task<T>` and retrieves its result.
+- `Vec`, `String`, `Bytes`, `HashMap`, `HashSet`, `Deque`, `Queue`, `PriorityQueue`, `LinkedList`, and `GpuBuf` free their resources at end of scope, on early `return`, and along drop-flag-aware branches. Element destructors for `Vec<T>`, arrays, and structs run on drop. `join` consumes a `Task<T>` and retrieves its result. Standard collections are move-only: passing or returning one transfers ownership, and using it after a move is a compile error.
 - Arrays of owned values are built with array literals (`[a, b]`) and drop each element. The repeat form `[value; N]` requires a `Copy` element type in v0.1; repeating a non-`Copy` value such as `String` or `Vec` is a compile error because it would share one owned buffer between elements.
 - Raw pointers are not tracked by the borrow checker after creation; dereferencing them is `unsafe` and the programmer is responsible for validity.
 
@@ -143,40 +148,77 @@ unsafe {
 
 ## Built-in functions and methods
 
-Builtins (not user-definable; reserved names):
+Builtins (not user-definable; reserved names). All collection operations borrow existing storage through `&`/`&mut` references: read-only algorithms and reductions never copy the input, mutating ones write through `&mut`, and the lexical borrow checker rejects mutation while borrowed and conflicting loans. There is no separate CPU slice type; functions accept `&Vec<T>` or `&[T; N]` and owned handles move when passed by value.
+
+### Core, collections, and strings
 
 | Call | Effect |
 |---|---|
-| `vec_new::<T>()` | New empty `Vec<T>` |
-| `vec_with_capacity::<T>(n)` | New `Vec<T>` with capacity `n` (`usize`-like integer) |
-| `string_new()` | Empty `String` |
-| `string_from(s)` | `String` copied from `str` |
+| `vec_new::<T>()`, `vec_with_capacity::<T>(n)` | New `Vec<T>`, empty or with capacity `n` (`usize`) |
+| `string_new()`, `string_from(s)` | Empty `String`, or `String` copied from `str` |
+| `bytes_new()`, `bytes_with_capacity(n)`, `bytes_from_str(s)` | New `Bytes` buffer |
+| `hash_map_new::<K, V>()`, `hash_map_with_capacity::<K, V>(n)` | New `HashMap<K, V>` with a capacity hint |
+| `hash_set_new::<K>()`, `hash_set_with_capacity::<K>(n)` | New `HashSet<K>` with a capacity hint |
+| `deque_new::<T>()`, `deque_with_capacity::<T>(n)` | New ring `Deque<T>` |
+| `queue_new::<T>()`, `queue_with_capacity::<T>(n)` | New ring `Queue<T>` |
+| `priority_queue_new::<T>()` | New min-heap `PriorityQueue<T>` |
+| `linked_list_new::<T>()` | New `LinkedList<T>` |
 | `print(x)`, `println(x)` | Write one value (`bool`, integers, floats, `str`, `String`) to stdout; `println` adds `\n`. No varargs/formatting. |
 | `ptr_read(p)`, `ptr_write(p, v)` | Raw pointer access; `unsafe` only |
 | `exit(code: i32)` | Flush and exit process; type `!` |
-| `join(task)` | Wait for a spawned task and return `T`; consumes `Task<T>` |
-| `cancel(task)` | Request cancellation, wait for completion and consume `Task<T>`; a pending task is skipped, a running task finishes, its result is discarded |
-| `time_ns()` | Monotonic-ish wall clock nanoseconds (`i64`) |
-| `threads()` | Current worker count (`usize`); creates the pool if needed |
-| `shutdown_threads()` | Join and stop all idle pool workers; a later spawn creates a fresh pool. Panics if called from a worker |
-| `par_sum(&v)` | Parallel sum of integer elements in a `Vec` or array (`i32`, `i64`, `u64`, `usize`); returns the element type |
-| `par_scale(&mut v, k)` | In-place `v[i] *= k` for numeric `Vec`/array elements |
-| `par_fill(&mut v, x)` | In-place `v[i] = x` for numeric `Vec`/array elements |
-| `par_add(&mut dst, &a, &b)` | `dst[i] = a[i] + b[i]` for equal-length numeric collections; borrows reject aliasing |
-| `par_matmul(&mut c, &a, &b, n)` | `c = a * b` for three non-aliasing `Vec`/array collections of `f64` with exact length `n * n`; `n = 0` is a no-op |
-| `channel_new(cap) -> usize` | Create a bounded MPMC channel of `i64` values (`cap >= 1`) and return a generation-tagged handle |
-| `channel_send(ch, v)` | Blocking send of one `i64`; panics on a closed/invalid handle |
-| `channel_recv(ch) -> i64` | Blocking receive; panics on an invalid handle or a closed channel (buffered values are not returned after close) |
-| `channel_close(ch)` | Close a channel, wake blocked waiters (they panic) and immediately invalidate the handle; the slot is released after in-flight operations finish |
+| `join(task)`, `cancel(task)` | Wait for/cancel a `Task<T>`; see Concurrency |
+| `time_ns()`, `threads()`, `shutdown_threads()` | Clock and worker-pool controls |
 
-Methods (built-in only):
+### Algorithms, hashing, and compression
 
-- `.len()` on `Vec<T>`, `String`, `str`, arrays, and GPU slices (in kernels)
-- `.push(x)` on `Vec<T>`; mutable receiver required
-- `.push_str(s)` on `String`; mutable receiver required
-- `.to_string()` on `str` (also through `&str`)
+| Call | Effect |
+|---|---|
+| `sort(&mut v)` | Stable sort of a `Vec<T>` or array of numeric elements (`i32`, `i64`, `u64`, `usize`, `f32`, `f64`) in place. Uses insertion-sorted 16-element blocks and bottom-up ping-pong merge sort with one temporary buffer. |
+| `sort_unstable(&mut v)` | Unstable in-place introsort with heapsort fallback; same element types and float total order. |
+| `binary_search(&v, value) -> i64` | Binary search a sorted `Vec`/array; returns an index of an equal element or `-1`. Uses the same total order as sort. |
+| `dedup(&mut v) -> usize` | Remove adjacent equal elements from a `Vec<T>` in place using IEEE equality (`-0.0 == 0.0`, NaN != NaN); returns the new length. Only `&mut Vec<T>` is accepted, not arrays. |
+| `hash_i64(v: i64) -> u64`, `hash_str(s: str) -> u64` | Deterministic 64-bit mixed hashes; the same hashing is used by `HashMap`/`HashSet`. |
+| `rle_encode(&bytes) -> Bytes`, `rle_decode(&bytes) -> Bytes` | Byte run-length codec with `[count, value]` blocks, `count` in `1..=255`; runs longer than 255 split into multiple blocks. Decode panics on odd length or a zero count. |
+| `crc32(&bytes) -> i64` | Standard IEEE CRC-32 (polynomial `0xEDB88320`, initial/final xor `0xFFFFFFFF`); `crc32(bytes_from_str("123456789")) == 3421780262`. |
 
-`println` supports a single argument. There is no `print` formatting syntax, no string concatenation operator, no `.pop()`, `.clear()`, `.get()`, iteration protocol, or indexing of strings.
+### Numerical and data processing
+
+All functions take `&Vec<T>` or `&[T; N]` and do not copy the collection. Results are IEEE-754 floating point. Sequential `sum_f64`/`sum_f32` and `dot_f64`/`dot_f32` accumulate left to right from zero; an empty sum or dot product is `0.0`, and a dot-product length mismatch panics. `mean_f64`, `variance_f64` (population variance, divided by `n`), `stddev_f64`, `min_f64`, and `max_f64` panic on an empty collection. `min_f64`/`max_f64` and their parallel forms propagate NaN: if any element is NaN the result is NaN. `matmul_f64` and `matmul_f32` compute row-major `c = a * b` for three non-aliasing `n x n` collections, panic unless all lengths are exactly `n*n`, and treat `n = 0` as a no-op; `f32` results follow `f32` rounding (including allowed fused multiply-add contraction), so compare with a tolerance.
+
+| Call | Effect |
+|---|---|
+| `sum_f64(&a)`, `sum_f32(&a)` | Left-to-right floating sum |
+| `dot_f64(&a, &b)`, `dot_f32(&a, &b)` | Left-to-right dot product; equal lengths required |
+| `mean_f64(&a)`, `variance_f64(&a)`, `stddev_f64(&a)` | Mean, population variance, and standard deviation |
+| `min_f64(&a)`, `max_f64(&a)` | Minimum/maximum with NaN propagation |
+| `par_sum_f64(&a)`, `par_sum_f32(&a)` | Deterministic parallel sum on the worker pool |
+| `par_dot_f64(&a, &b)`, `par_dot_f32(&a, &b)` | Deterministic parallel dot product |
+| `par_min_f64(&a)`, `par_max_f64(&a)` | Deterministic parallel minimum/maximum with NaN propagation |
+| `matmul_f64(&mut c, &a, &b, n)`, `matmul_f32(&mut c, &a, &b, n)` | Flat `n*n` matrix multiply; runtime length and overflow checks |
+
+Parallel reductions split input into fixed 16,384-element chunks. Each chunk computes its partial sequentially, then the main thread combines partials in chunk order, so results are identical across runs and worker schedules. Grouping chunks means a parallel floating sum can differ in the last bits from a non-chunked sequential `sum_f64`; integer-valued test inputs agree exactly. Small inputs take the sequential path. GPU acceleration is never selected implicitly by these functions: matrix and vector operations above run on the CPU, and GPU use requires an explicit `gpu.*` call.
+
+### Methods
+
+- `.len()`, `.is_empty()` on `Vec<T>`, `String`, `str`, arrays, `Bytes`, and every collection handle.
+- `Vec<T>`: `.push(x)`; `.pop_or(default)`; `.capacity()`, `.reserve(extra)`, `.shrink_to_fit()`, `.clear()`, `.truncate(n)`; `.insert(index, value)` (allows `index == len`), `.remove(index) -> T`, `.swap_remove(index) -> T`. The Part 8 helpers require a copyable element type and bounds-check removals.
+- `String`: `.push_str(s)`; `str`: `.to_string()`; `Bytes`: `.to_string()`. `String` has `.capacity()`, `.reserve(extra)`, `.shrink_to_fit()`, `.clear()`.
+- `Bytes`: `.push_byte(i64)`, `.push_str(str)`, `.get(index) -> i64` (bounds-checked), `.to_string()`; `.capacity()`, `.reserve(extra)`, `.shrink_to_fit()`, `.truncate(n)`, `.clear()`.
+- `HashMap<K, V>`: `.insert(k, v) -> bool` (`true` if a new key), `.get_or(k, default)`, `.remove_or(k, default)`, `.contains(k)`, `.keys_to_vec()`, `.values_to_vec()`, `.reserve(extra)`, `.clear()`.
+- `HashSet<K>`: `.insert(k) -> bool`, `.contains(k)`, `.remove(k) -> bool`, `.to_vec()`, `.reserve(extra)`, `.clear()`.
+- `Deque<T>`: `.push_back(x)`, `.push_front(x)`, `.pop_front_or(d)`, `.pop_back_or(d)`, `.front_or(d)`, `.back_or(d)`, `.get(index)` (bounds-checked), `.clear()`, `.to_vec()`.
+- `Queue<T>`: `.enqueue(x)` (same as push-back), `.dequeue_or(d)`, `.front_or(d)`, `.clear()`, `.to_vec()`.
+- `PriorityQueue<T>`: `.push(x)`, `.pop_or(d)` (removes minimum), `.peek_or(d)` (minimum without removal), `.clear()`, `.to_vec()` (heap order, not sorted).
+- `LinkedList<T>`: `.push_back(x)`, `.push_front(x)`, `.pop_front_or(d)`, `.pop_back_or(d)`, `.front_or(d)`, `.back_or(d)`, `.clear()`, `.to_vec()`.
+
+Mutating methods need a `let mut` binding (or `&mut` reference). Runtime checks abort with a diagnostic on out-of-range removal/index, empty `get`, length mismatch, or capacity overflow; allocation failure also aborts rather than returning a partial result. Ownership and borrow rules apply to handles exactly as to `Vec`/`String`: storing a handle in a struct moves it, and two conflicting mutable borrows are rejected.
+
+### Floating-point behaviour
+
+- `sort`, `sort_unstable`, `binary_search`, and `PriorityQueue` use a total order: `-0.0` and `+0.0` compare equal, every non-NaN value is less than NaN, and all NaNs compare equal. Stable sort preserves the input order of elements that compare equal (including distinct NaN payloads).
+- `dedup` uses IEEE equality, not the sort total order: adjacent `-0.0`/`0.0` are duplicates, but adjacent NaNs are not (NaN != NaN).
+- Reductions follow normal IEEE arithmetic and propagate NaN. `min_f64`/`max_f64` return NaN as soon as any element is NaN. Parallel reductions preserve the same NaN rules and deterministic chunk-order combination described above.
+- `matmul_f32` may contract multiply-add operations; exact bitwise agreement with an unfused reference is not guaranteed. `matmul_f64` uses the runtime's fixed loop order.
 
 ## Concurrency
 
@@ -200,10 +242,11 @@ See [GPU.md](GPU.md) for the full description. In short:
 
 - Kernel: `gpu fn name(slice params..., scalar params...) { ... }`, slice types `&[f32]`, `&mut [f32]`, `&[i32]`, `&mut [i32]`.
 - Inside kernels only scalars, slice indexing/length, threadgroup storage (`let sh = gpu.threadgroup::<f32|i32>(len);` with compile-time `len` 1–8192 and at most 32768 bytes of threadgroup arrays per kernel), arithmetic, casts, `let`, assignment, `if`/`else` statements, `while`, `for`, `break`/`continue`, `return`, `gpu.thread_id()`, `gpu.local_id()`, `gpu.group_id()`, `gpu.group_size()`, `gpu.barrier()`, Part 7 subgroup calls `gpu.subgroup_size()`/`gpu.lane_id()`/`gpu.shuffle_i32(value, lane)`/`gpu.shuffle_f32(value, lane)`, and the statement `gpu.directive("name", int_literal)` are supported. Calls to normal functions, structs, `Vec`, `String`, nested blocks as expressions, and non-unit `if` expressions are rejected. Threadgroup indexing is bounds-guarded like slice indexing; all threads in a group must reach a barrier together. Directive names/values/duplicates are checked at compile time; backend tuning directives are listed in [GPU.md](GPU.md) (`cuda.max_threads_per_block`, `cuda.min_blocks_per_sm`, `rocm.max_threads_per_block`, `rocm.min_warps_per_eu`, `vulkan.local_size_x/y/z`, `metal.max_total_threads_per_threadgroup`); other backends ignore them.
-- Host-side only: `gpu.alloc::<f32|i32>(len, fill)`, `gpu.launch(kernel, args...)`, `gpu.launch_threads(kernel, grid, group, args...)`, `gpu.launch_async(kernel, args...) -> i64`, `gpu.launch_async_threads(kernel, grid, group, args...) -> i64`, `gpu.submit() -> i64`, `gpu.wait(future) -> bool`, `gpu.done(future) -> bool`, `gpu.future_gpu_ns(future) -> i64`, `gpu.read(buf, i)`, `gpu.write(buf, i, v)`, `gpu.sync()`, `gpu.available()`, and `gpu.last_gpu_ns()`. Part 7 portable device/capability calls: `gpu.backend() -> i32` (`1` metal, `2` cuda, `3` vulkan, `4` rocm), `gpu.device_count() -> i64`, `gpu.device_index() -> i64`, `gpu.select_device(index) -> bool` (before context initialization; rejects invalid indices and changing device afterwards), `gpu.cap_unified_memory() -> bool`, `gpu.cap_max_threads() -> i64`, `gpu.cap_shared_bytes() -> i64`, `gpu.cap_subgroup_size() -> i64`, `gpu.cap_global_bytes() -> i64`, and `gpu.cleanup()` (drain pending work and discard transient caches/batches; live buffers and initialized kernels remain usable). `gpu.alloc` checks `len * element_size` overflow, stores the element count with the buffer, and host `gpu.read`/`gpu.write`/fill check indices against that stored count; out-of-range host access is a fatal runtime error, not memory access beyond the buffer. `gpu.launch_threads` uses explicit `usize` grid/group counts (`0` keeps automatic sizing for that dimension) and validates them at runtime; `gpu.last_gpu_ns()` reports the last completed batch's GPU time after synchronization. Async launches return a generation-tagged `i64` future token; invalid or stale tokens return `false`/`0` from `wait`/`done`/`future_gpu_ns` instead of terminating, and host reads/writes/free wait for pending futures that reference the buffer. GPU backend selection is a compile-time choice (`--gpu-backend auto|metal|cuda|vulkan|rocm`, `FLUX_GPU_BACKEND` fallback; `auto` is Metal on macOS, Vulkan elsewhere) with `--emit-msl`/`--emit-cuda`/`--emit-hip`/`--emit-spirv <path>` inspection outputs; programs select one backend per binary, and unavailable backends report clear errors instead of faking results.
+- Host-side only: `gpu.alloc::<f32|i32>(len, fill)`, `gpu.launch(kernel, args...)`, `gpu.launch_threads(kernel, grid, group, args...)`, `gpu.launch_async(kernel, args...) -> i64`, `gpu.launch_async_threads(kernel, grid, group, args...) -> i64`, `gpu.submit() -> i64`, `gpu.wait(future) -> bool`, `gpu.done(future) -> bool`, `gpu.future_gpu_ns(future) -> i64`, `gpu.read(buf, i)`, `gpu.write(buf, i, v)`, `gpu.upload(buf, &src)`, `gpu.download(buf, &mut dst)`, `gpu.sync()`, `gpu.available()`, and `gpu.last_gpu_ns()`. Part 7 portable device/capability calls: `gpu.backend() -> i32` (`1` metal, `2` cuda, `3` vulkan, `4` rocm), `gpu.device_count() -> i64`, `gpu.device_index() -> i64`, `gpu.select_device(index) -> bool` (before context initialization; rejects invalid indices and changing device afterwards), `gpu.cap_unified_memory() -> bool`, `gpu.cap_max_threads() -> i64`, `gpu.cap_shared_bytes() -> i64`, `gpu.cap_subgroup_size() -> i64`, `gpu.cap_global_bytes() -> i64`, and `gpu.cleanup()` (drain pending work and discard transient caches/batches; live buffers and initialized kernels remain usable). `gpu.alloc` checks `len * element_size` overflow, stores the element count with the buffer, and host `gpu.read`/`gpu.write`/fill check indices against that stored count; out-of-range host access is a fatal runtime error, not memory access beyond the buffer. `gpu.launch_threads` uses explicit `usize` grid/group counts (`0` keeps automatic sizing for that dimension) and validates them at runtime; `gpu.last_gpu_ns()` reports the last completed batch's GPU time after synchronization. Async launches return a generation-tagged `i64` future token; invalid or stale tokens return `false`/`0` from `wait`/`done`/`future_gpu_ns` instead of terminating, and host reads/writes/free wait for pending futures that reference the buffer. GPU backend selection is a compile-time choice (`--gpu-backend auto|metal|cuda|vulkan|rocm`, `FLUX_GPU_BACKEND` fallback; `auto` is Metal on macOS, Vulkan elsewhere) with `--emit-msl`/`--emit-cuda`/`--emit-hip`/`--emit-spirv <path>` inspection outputs; programs select one backend per binary, and unavailable backends report clear errors instead of faking results.
+- Bulk CPU/GPU interop is explicit and works only for `f32`/`i32` buffers: `gpu.upload(buf, &src)` copies a whole CPU `Vec<T>` or `[T; N]` into an existing `GpuBuf<T>`; `gpu.download(buf, &mut dst)` copies the whole buffer into a pre-sized mutable CPU `Vec<T>` or `[T; N]` of the same element type. The buffer binding must be `let mut`; the source must be shared `&` and the destination `&mut`; the source/destination length must equal the buffer's stored element count exactly (a mismatch is a fatal `GPU upload/download length mismatch` error, and a download never resizes a `Vec`). Transfers wait for pending GPU work that references the buffer, including work submitted asynchronously; zero-length transfers still validate the buffer handle. The CPU collection remains owned by FLUX and is not aliased after the call. No stdlib function uploads or downloads implicitly.
 - Scheduler host-side API (`sched.*`, Metal-only in Part 7): `add_f32(out, a, b)`, `scale_f32(out, a, alpha)`, `stencil_i32(out, input, w, h)`, `matmul_f32(out, a, b, n)`, `reduce_i32(a) -> i64`, and `_async` variants of the first four returning `i64` task tokens. Mode calls `mode_auto()/mode_cpu()/mode_gpu()/mode_hybrid()`, `set_mode(mode)`, `get_mode()`, `available()`, `calibrate()`, `set_memory_budget(bytes)`, `memory_pressure()`, `set_latency_mode(on)`, `latency_mode()`. Telemetry: `last_target()`, `last_cpu_elems()`, `last_gpu_elems()`, `last_cpu_ns()`, `last_gpu_ns()`, `last_sync_ns()`, `last_transfer_bytes()`, `stats_reset()`, `stats_cpu_jobs()`, `stats_gpu_jobs()`, `stats_hybrid_jobs()`, `stats_skipped_gpu()`, `stats_copies_bytes()`, `stats_syncs()`, `stats_sync_ns()`, `cpu_bandwidth_mbps()`, `gpu_bandwidth_mbps()`, `gpu_launch_ns()`. Async task queries: `wait(task) -> bool`, `done(task) -> bool`, `task_target(task) -> i32`, `task_gpu_ns(task) -> i64`. Scheduler buffers must be named `GpuBuf` variables of the matching element type; `add_f32`, `stencil_i32` and `matmul_f32` reject output/input aliasing, while `scale_f32` supports in-place scaling.
 - Element type `f64` is rejected because Metal on Apple Silicon does not support `double`; Part 7 keeps the same portable GPU type subset across backends.
 
 ## Not supported yet
 
-Enums and `match`; traits, interfaces, and generic bounds; closures and function values; user-defined `impl` methods; modules, imports, visibility; `for` over iterators or ranges as values; tuple types; enums with payloads; pattern matching/destructuring; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/time APIs (only `time_ns`); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; package manager or per-item dependency incremental compilation (the driver has a whole-program native-build cache keyed by exact LLVM IR; set `FLUXC_CACHE_DIR`, or an empty value to disable); atomics, mutexes/rwlocks, barriers, typed channels, `async`/`await` and owned-value transfer across tasks (current concurrency is `spawn`/`join`/`cancel` with Copy scalar arguments/results, parallel loops/builtins, `i64` channels and pool shutdown).
+Enums and `match`; traits, interfaces, and generic bounds; closures and function values; user-defined `impl` methods; modules, imports, visibility; `for` over iterators or ranges as values; tuple types; enums with payloads; pattern matching/destructuring; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/file I/O APIs (only `time_ns` and the Part 8 in-memory collections, algorithms, numeric, hashing, compression, and explicit GPU transfer APIs); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; package manager or per-item dependency incremental compilation (the driver has a whole-program native-build cache keyed by exact LLVM IR; set `FLUXC_CACHE_DIR`, or an empty value to disable); atomics, mutexes/rwlocks, barriers, typed channels, `async`/`await` and owned-value transfer across tasks (current concurrency is `spawn`/`join`/`cancel` with Copy scalar arguments/results, parallel loops/builtins, `i64` channels and pool shutdown).

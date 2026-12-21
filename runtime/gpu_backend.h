@@ -104,6 +104,8 @@ typedef struct FluxGpuBackendOps {
     void (*write_f64)(long handle, uint64_t index, double value);
     void (*write_i32)(long handle, uint64_t index, int32_t value);
     void (*write_u32)(long handle, uint64_t index, uint32_t value);
+    void (*upload)(long handle, const void *src, uint64_t count, uint64_t elem_size);
+    void (*download)(long handle, void *dst, uint64_t count, uint64_t elem_size);
     void (*launch)(int kernel_id, const long *handles, int nbufs, const uint64_t *slots, int nslots, long grid, long group);
     void (*sync)(void);
     int64_t (*submit)(void);

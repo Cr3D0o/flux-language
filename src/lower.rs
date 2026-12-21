@@ -55,6 +55,11 @@ enum Value {
     Place(Place),
 }
 
+enum OutSlot {
+    Scalar(Val, IrTy),
+    Place(Place),
+}
+
 struct LoopCtx {
     break_bb: BlockId,
     continue_bb: BlockId,
@@ -420,6 +425,25 @@ impl<'a> FnLower<'a> {
             Ty::GpuBuf(_) => {
                 let handle = self.load(Operand::Val(ptr), IrTy::I64);
                 self.extern_call("__flux_gpu_free", vec![IrTy::I64], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
+            }
+            Ty::Bytes => {
+                self.extern_call("__flux_bytes_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(ptr)], IrTy::Unit);
+            }
+            Ty::HashMap(_, _) | Ty::HashSet(_) => {
+                let handle = self.load(Operand::Val(ptr), IrTy::Ptr);
+                self.extern_call("__flux_hashmap_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
+            }
+            Ty::Deque(_) | Ty::Queue(_) => {
+                let handle = self.load(Operand::Val(ptr), IrTy::Ptr);
+                self.extern_call("__flux_deque_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
+            }
+            Ty::PriorityQueue(_) => {
+                let handle = self.load(Operand::Val(ptr), IrTy::Ptr);
+                self.extern_call("__flux_pq_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
+            }
+            Ty::LinkedList(_) => {
+                let handle = self.load(Operand::Val(ptr), IrTy::Ptr);
+                self.extern_call("__flux_linked_list_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
             }
             Ty::Vec(elem) => {
                 let data = self.load(Operand::Val(ptr), IrTy::Ptr);
@@ -1573,6 +1597,105 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    fn spill_arg(&mut self, expr: &Expr, ty: &Ty) -> Result<Val, CompileError> {
+        let val = self.lower_value(expr)?;
+        let sz = size_of(ty, &self.checked.structs);
+        let al = align_of(ty, &self.checked.structs);
+        if is_aggregate(ty) {
+            let p = Self::as_place(val)?;
+            let tmp = self.new_alloca(sz.max(1), al.max(1), None);
+            self.memcpy(tmp, p.ptr, sz);
+            Ok(tmp)
+        } else {
+            let (op, irty) = Self::as_scalar(val)?;
+            let (ssz, sal) = scalar_size_align(ty);
+            let tmp = self.new_alloca(ssz, sal, Some(irty));
+            self.store(Operand::Val(tmp), op, irty);
+            Ok(tmp)
+        }
+    }
+
+    fn make_out(&mut self, ty: &Ty) -> Result<(Val, OutSlot), CompileError> {
+        if is_aggregate(ty) {
+            let p = self.make_temp(ty);
+            let ptr = p.ptr;
+            Ok((ptr, OutSlot::Place(p)))
+        } else {
+            let irty = ir_scalar_ty(ty).ok_or_else(|| CompileError::new("internal error: non-scalar output slot", Span::default()))?;
+            let (sz, al) = scalar_size_align(ty);
+            let slot = self.new_alloca(sz, al, Some(irty));
+            Ok((slot, OutSlot::Scalar(slot, irty)))
+        }
+    }
+
+    fn finish_out(&mut self, slot: OutSlot) -> Value {
+        match slot {
+            OutSlot::Place(p) => Value::Place(p),
+            OutSlot::Scalar(ptr, irty) => {
+                let v = self.load(Operand::Val(ptr), irty);
+                Value::Scalar(Operand::Val(v), irty)
+            }
+        }
+    }
+
+    fn lower_usize_arg(&mut self, arg: &Expr) -> Result<Operand, CompileError> {
+        let (op, irty) = self.lower_scalar(arg)?;
+        let ty = self.checked.expr_ty.get(&arg.id).cloned().unwrap_or(Ty::Usize);
+        Ok(self.to_index_i64(op, irty, &ty))
+    }
+
+    fn str_parts(&mut self, arg: &Expr) -> Result<(Val, Val), CompileError> {
+        let sp = Self::as_place(self.lower_value(arg)?)?;
+        let ptr = self.load(Operand::Val(sp.ptr), IrTy::Ptr);
+        let len = self.load_i64(sp.ptr, 8);
+        Ok((ptr, len))
+    }
+
+    fn bytes_ref_ptr(&mut self, arg: &Expr) -> Result<Val, CompileError> {
+        let (op, _) = self.lower_scalar(arg)?;
+        match op {
+            Operand::Val(v) => Ok(v),
+            _ => Err(CompileError::new("internal error: Bytes reference is not a pointer", arg.span)),
+        }
+    }
+
+    fn collection_handle(&mut self, rp: Val) -> Val {
+        self.load(Operand::Val(rp), IrTy::Ptr)
+    }
+
+    fn i32_to_bool(&mut self, v: Val) -> Value {
+        let cond = self.cmp(CmpOp::Ne, Operand::Val(v), Operand::int(0), IrTy::I32);
+        Value::Scalar(cond, IrTy::Bool)
+    }
+
+    fn lower_len_operand(&mut self, ty: &Ty, rp: Val) -> Result<Operand, CompileError> {
+        match ty {
+            Ty::Str | Ty::String | Ty::Vec(_) | Ty::Bytes => Ok(Operand::Val(self.load_i64(rp, 8))),
+            Ty::Array(_, n) => Ok(Operand::int(*n as i128)),
+            Ty::HashMap(_, _) | Ty::HashSet(_) => {
+                let h = self.collection_handle(rp);
+                let v = self.extern_call("__flux_hashmap_len", vec![IrTy::Ptr], IrTy::I64, vec![Operand::Val(h)], IrTy::I64).unwrap();
+                Ok(Operand::Val(v))
+            }
+            Ty::Deque(_) | Ty::Queue(_) => {
+                let h = self.collection_handle(rp);
+                let v = self.extern_call("__flux_deque_len", vec![IrTy::Ptr], IrTy::I64, vec![Operand::Val(h)], IrTy::I64).unwrap();
+                Ok(Operand::Val(v))
+            }
+            Ty::PriorityQueue(_) => {
+                let h = self.collection_handle(rp);
+                let v = self.extern_call("__flux_pq_len", vec![IrTy::Ptr], IrTy::I64, vec![Operand::Val(h)], IrTy::I64).unwrap();
+                Ok(Operand::Val(v))
+            }
+            Ty::LinkedList(_) => {
+                let h = self.collection_handle(rp);
+                let v = self.extern_call("__flux_linked_list_len", vec![IrTy::Ptr], IrTy::I64, vec![Operand::Val(h)], IrTy::I64).unwrap();
+                Ok(Operand::Val(v))
+            }
+            _ => Err(CompileError::new("internal error: len on unsupported receiver", Span::default())),
+        }
+    }
+
     fn lower_builtin(&mut self, e: &Expr, b: Builtin, args: &[Expr], ret_ty: Ty) -> Result<Value, CompileError> {
         match b {
             Builtin::VecNew => {
@@ -1764,6 +1887,229 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(Value::Unit)
             }
+            Builtin::HashMapNew | Builtin::HashMapWithCapacity => {
+                let Ty::HashMap(k, v) = &ret_ty else { return Err(CompileError::new("internal error: hash_map_new return type", e.span)); };
+                let kk = k.std_kind().ok_or_else(|| CompileError::new("internal error: invalid HashMap key kind", e.span))?;
+                let vk = v.std_kind().ok_or_else(|| CompileError::new("internal error: invalid HashMap value kind", e.span))?;
+                let cap = if b == Builtin::HashMapWithCapacity { self.lower_usize_arg(&args[0])? } else { Operand::int(0) };
+                let p = self.make_temp(&ret_ty);
+                let h = self.extern_call(
+                    "__flux_hashmap_new",
+                    vec![IrTy::I32, IrTy::I32, IrTy::I64],
+                    IrTy::Ptr,
+                    vec![Operand::int(kk as i128), Operand::int(vk as i128), cap],
+                    IrTy::Ptr,
+                ).unwrap();
+                self.store(Operand::Val(p.ptr), Operand::Val(h), IrTy::Ptr);
+                Ok(Value::Place(p))
+            }
+            Builtin::HashSetNew | Builtin::HashSetWithCapacity => {
+                let Ty::HashSet(k) = &ret_ty else { return Err(CompileError::new("internal error: hash_set_new return type", e.span)); };
+                let kk = k.std_kind().ok_or_else(|| CompileError::new("internal error: invalid HashSet key kind", e.span))?;
+                let cap = if b == Builtin::HashSetWithCapacity { self.lower_usize_arg(&args[0])? } else { Operand::int(0) };
+                let p = self.make_temp(&ret_ty);
+                let h = self.extern_call(
+                    "__flux_hashset_new",
+                    vec![IrTy::I32, IrTy::I64],
+                    IrTy::Ptr,
+                    vec![Operand::int(kk as i128), cap],
+                    IrTy::Ptr,
+                ).unwrap();
+                self.store(Operand::Val(p.ptr), Operand::Val(h), IrTy::Ptr);
+                Ok(Value::Place(p))
+            }
+            Builtin::DequeNew | Builtin::DequeWithCapacity | Builtin::QueueNew
+            | Builtin::QueueWithCapacity | Builtin::PriorityQueueNew | Builtin::LinkedListNew => {
+                let elem = match &ret_ty {
+                    Ty::Deque(t) | Ty::Queue(t) | Ty::PriorityQueue(t) | Ty::LinkedList(t) => (**t).clone(),
+                    _ => return Err(CompileError::new("internal error: collection constructor return type", e.span)),
+                };
+                let esz = size_of(&elem, &self.checked.structs);
+                let eal = align_of(&elem, &self.checked.structs);
+                let with_cap = matches!(b, Builtin::DequeWithCapacity | Builtin::QueueWithCapacity);
+                let cap = if with_cap { self.lower_usize_arg(&args[0])? } else { Operand::int(0) };
+                let p = self.make_temp(&ret_ty);
+                let h = match &ret_ty {
+                    Ty::Deque(_) | Ty::Queue(_) => {
+                        let name = if matches!(ret_ty, Ty::Deque(_)) { "__flux_deque_new" } else { "__flux_queue_new" };
+                        self.extern_call(
+                            name,
+                            vec![IrTy::I64, IrTy::I64, IrTy::I64],
+                            IrTy::Ptr,
+                            vec![Operand::int(esz as i128), Operand::int(eal as i128), cap],
+                            IrTy::Ptr,
+                        ).unwrap()
+                    }
+                    Ty::PriorityQueue(_) => {
+                        let kind = elem.std_kind().ok_or_else(|| CompileError::new("internal error: invalid PriorityQueue kind", e.span))?;
+                        self.extern_call(
+                            "__flux_pq_new",
+                            vec![IrTy::I32, IrTy::I64, IrTy::I64],
+                            IrTy::Ptr,
+                            vec![Operand::int(kind as i128), Operand::int(esz as i128), cap],
+                            IrTy::Ptr,
+                        ).unwrap()
+                    }
+                    _ => self.extern_call(
+                        "__flux_linked_list_new",
+                        vec![IrTy::I64, IrTy::I64],
+                        IrTy::Ptr,
+                        vec![Operand::int(esz as i128), Operand::int(eal as i128)],
+                        IrTy::Ptr,
+                    ).unwrap(),
+                };
+                self.store(Operand::Val(p.ptr), Operand::Val(h), IrTy::Ptr);
+                Ok(Value::Place(p))
+            }
+            Builtin::BytesNew => {
+                let p = self.make_temp(&ret_ty);
+                self.extern_call("__flux_bytes_new", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(p.ptr)], IrTy::Unit);
+                Ok(Value::Place(p))
+            }
+            Builtin::BytesWithCapacity => {
+                let cap = self.lower_usize_arg(&args[0])?;
+                let p = self.make_temp(&ret_ty);
+                self.extern_call("__flux_bytes_with_capacity", vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(p.ptr), cap], IrTy::Unit);
+                Ok(Value::Place(p))
+            }
+            Builtin::BytesFromStr => {
+                let (ptr, len) = self.str_parts(&args[0])?;
+                let p = self.make_temp(&ret_ty);
+                self.extern_call(
+                    "__flux_bytes_from_str",
+                    vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(p.ptr), Operand::Val(ptr), Operand::Val(len)],
+                    IrTy::Unit,
+                );
+                Ok(Value::Place(p))
+            }
+            Builtin::Sort | Builtin::SortUnstable => {
+                let (data, len, elem) = self.collection_ref_data(&args[0])?;
+                let kind = elem.std_kind().ok_or_else(|| CompileError::new("internal error: invalid sort element kind", e.span))?;
+                let name = if b == Builtin::Sort { "__flux_sort_data" } else { "__flux_sort_unstable_data" };
+                self.extern_call(
+                    name,
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::I32],
+                    IrTy::Unit,
+                    vec![Operand::Val(data), len, Operand::int(kind as i128)],
+                    IrTy::Unit,
+                );
+                Ok(Value::Unit)
+            }
+            Builtin::BinarySearch => {
+                let (data, len, elem) = self.collection_ref_data(&args[0])?;
+                let kind = elem.std_kind().ok_or_else(|| CompileError::new("internal error: invalid binary_search element kind", e.span))?;
+                let valptr = self.spill_arg(&args[1], &elem)?;
+                let r = self.extern_call(
+                    "__flux_binary_search",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::I32, IrTy::Ptr],
+                    IrTy::I64,
+                    vec![Operand::Val(data), len, Operand::int(kind as i128), Operand::Val(valptr)],
+                    IrTy::I64,
+                ).unwrap();
+                Ok(Value::Scalar(Operand::Val(r), IrTy::I64))
+            }
+            Builtin::Dedup => {
+                let arg_ty = self.checked.expr_ty.get(&args[0].id).cloned().unwrap_or(Ty::Unit);
+                let kind = match &arg_ty {
+                    Ty::Ref(inner, _) => match &**inner {
+                        Ty::Vec(elem) => elem.std_kind().ok_or_else(|| CompileError::new("internal error: invalid dedup element kind", e.span))?,
+                        _ => return Err(CompileError::new("internal error: dedup requires Vec", e.span)),
+                    },
+                    _ => return Err(CompileError::new("internal error: dedup requires reference", e.span)),
+                };
+                let (op, _) = self.lower_scalar(&args[0])?;
+                let ptr = match op {
+                    Operand::Val(v) => v,
+                    _ => return Err(CompileError::new("internal error: dedup reference is not a pointer", e.span)),
+                };
+                let r = self.extern_call(
+                    "__flux_vec_dedup",
+                    vec![IrTy::Ptr, IrTy::I32],
+                    IrTy::I64,
+                    vec![Operand::Val(ptr), Operand::int(kind as i128)],
+                    IrTy::I64,
+                ).unwrap();
+                Ok(Value::Scalar(Operand::Val(r), IrTy::I64))
+            }
+            Builtin::HashI64 => {
+                let (v, _) = self.lower_scalar(&args[0])?;
+                let h = self.extern_call("__flux_hash_i64", vec![IrTy::I64], IrTy::I64, vec![v], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(h), IrTy::I64))
+            }
+            Builtin::HashStr => {
+                let (ptr, len) = self.str_parts(&args[0])?;
+                let h = self.extern_call("__flux_hash_str", vec![IrTy::Ptr, IrTy::I64], IrTy::I64, vec![Operand::Val(ptr), Operand::Val(len)], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(h), IrTy::I64))
+            }
+            Builtin::SumF64 | Builtin::SumF32 | Builtin::MeanF64 | Builtin::VarianceF64
+            | Builtin::StddevF64 | Builtin::MinF64 | Builtin::MaxF64
+            | Builtin::ParSumF64 | Builtin::ParSumF32 | Builtin::ParMinF64 | Builtin::ParMaxF64 => {
+                let (data, len, _) = self.collection_ref_data(&args[0])?;
+                let (name, irty) = match b {
+                    Builtin::SumF64 => ("__flux_sum_f64", IrTy::F64),
+                    Builtin::SumF32 => ("__flux_sum_f32", IrTy::F32),
+                    Builtin::MeanF64 => ("__flux_mean_f64", IrTy::F64),
+                    Builtin::VarianceF64 => ("__flux_variance_f64", IrTy::F64),
+                    Builtin::StddevF64 => ("__flux_stddev_f64", IrTy::F64),
+                    Builtin::MinF64 => ("__flux_min_f64", IrTy::F64),
+                    Builtin::MaxF64 => ("__flux_max_f64", IrTy::F64),
+                    Builtin::ParSumF64 => ("__flux_par_sum_f64", IrTy::F64),
+                    Builtin::ParSumF32 => ("__flux_par_sum_f32", IrTy::F32),
+                    Builtin::ParMinF64 => ("__flux_par_min_f64", IrTy::F64),
+                    _ => ("__flux_par_max_f64", IrTy::F64),
+                };
+                let v = self.extern_call(name, vec![IrTy::Ptr, IrTy::I64], irty, vec![Operand::Val(data), len], irty).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), irty))
+            }
+            Builtin::DotF64 | Builtin::DotF32 | Builtin::ParDotF64 | Builtin::ParDotF32 => {
+                let (a_data, a_len, _) = self.collection_ref_data(&args[0])?;
+                let (b_data, b_len, _) = self.collection_ref_data(&args[1])?;
+                let (name, irty) = match b {
+                    Builtin::DotF64 => ("__flux_dot_f64", IrTy::F64),
+                    Builtin::DotF32 => ("__flux_dot_f32", IrTy::F32),
+                    Builtin::ParDotF64 => ("__flux_par_dot_f64", IrTy::F64),
+                    _ => ("__flux_par_dot_f32", IrTy::F32),
+                };
+                let v = self.extern_call(
+                    name,
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64],
+                    irty,
+                    vec![Operand::Val(a_data), a_len, Operand::Val(b_data), b_len],
+                    irty,
+                ).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), irty))
+            }
+            Builtin::MatmulF64 | Builtin::MatmulF32 => {
+                let (c, clen, _) = self.collection_ref_data(&args[0])?;
+                let (a, alen, _) = self.collection_ref_data(&args[1])?;
+                let (bm, blen, _) = self.collection_ref_data(&args[2])?;
+                let (no, nty) = self.lower_scalar(&args[3])?;
+                let n_ty = self.checked.expr_ty.get(&args[3].id).cloned().unwrap_or(Ty::Usize);
+                let n = self.to_index_i64(no, nty, &n_ty);
+                let name = if b == Builtin::MatmulF64 { "__flux_matmul_f64" } else { "__flux_matmul_f32" };
+                self.extern_call(
+                    name,
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(c), clen, Operand::Val(a), alen, Operand::Val(bm), blen, n],
+                    IrTy::Unit,
+                );
+                Ok(Value::Unit)
+            }
+            Builtin::RleEncode | Builtin::RleDecode => {
+                let inp = self.bytes_ref_ptr(&args[0])?;
+                let p = self.make_temp(&ret_ty);
+                let name = if b == Builtin::RleEncode { "__flux_rle_encode" } else { "__flux_rle_decode" };
+                self.extern_call(name, vec![IrTy::Ptr, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(inp), Operand::Val(p.ptr)], IrTy::Unit);
+                Ok(Value::Place(p))
+            }
+            Builtin::Crc32 => {
+                let inp = self.bytes_ref_ptr(&args[0])?;
+                let v = self.extern_call("__flux_crc32", vec![IrTy::Ptr], IrTy::I64, vec![Operand::Val(inp)], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
             Builtin::ChannelNew => {
                 let (cap, _) = self.lower_scalar(&args[0])?;
                 let h = self
@@ -1836,6 +2182,7 @@ impl<'a> FnLower<'a> {
     fn lower_method(&mut self, e: &Expr, receiver: &Expr, args: &[Expr]) -> Result<Value, CompileError> {
         let info = self.checked.call_info.get(&e.id).cloned().ok_or_else(|| CompileError::new("internal error: missing method info", e.span))?;
         let CallKind::Method(m) = info.kind else { return Err(CompileError::new("internal error: not a method call", e.span)); };
+        let ret_ty = info.ret.clone();
         let recv_raw_ty = self.checked.expr_ty[&receiver.id].clone();
         let mut peeled = recv_raw_ty.clone();
         while let Ty::Ref(inner, _) = peeled {
@@ -1853,17 +2200,111 @@ impl<'a> FnLower<'a> {
             }
         };
         match m {
-            BuiltinMethod::Len => match &peeled {
-                Ty::Str | Ty::String | Ty::Vec(_) => {
-                    let ptr = recv_ptr(self)?;
-                    let len = self.load_i64(ptr, 8);
-                    Ok(Value::Scalar(Operand::Val(len), IrTy::I64))
+            BuiltinMethod::Len => {
+                let rp = recv_ptr(self)?;
+                let len = self.lower_len_operand(&peeled, rp)?;
+                Ok(Value::Scalar(len, IrTy::I64))
+            }
+            BuiltinMethod::IsEmpty => {
+                let rp = recv_ptr(self)?;
+                let len = self.lower_len_operand(&peeled, rp)?;
+                let b = self.cmp(CmpOp::Eq, len, Operand::int(0), IrTy::I64);
+                Ok(Value::Scalar(b, IrTy::Bool))
+            }
+            BuiltinMethod::Capacity => {
+                let rp = recv_ptr(self)?;
+                let cap = self.load_i64(rp, 16);
+                Ok(Value::Scalar(Operand::Val(cap), IrTy::I64))
+            }
+            BuiltinMethod::Clear => {
+                let rp = recv_ptr(self)?;
+                match &peeled {
+                    Ty::Vec(_) => self.store_i64(rp, 8, Operand::int(0)),
+                    Ty::String => {
+                        self.extern_call("__flux_string_clear", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(rp)], IrTy::Unit);
+                    }
+                    Ty::Bytes => {
+                        self.extern_call("__flux_bytes_clear", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(rp)], IrTy::Unit);
+                    }
+                    Ty::HashMap(_, _) | Ty::HashSet(_) => {
+                        let h = self.collection_handle(rp);
+                        self.extern_call("__flux_hashmap_clear", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h)], IrTy::Unit);
+                    }
+                    Ty::Deque(_) | Ty::Queue(_) => {
+                        let h = self.collection_handle(rp);
+                        self.extern_call("__flux_deque_clear", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h)], IrTy::Unit);
+                    }
+                    Ty::PriorityQueue(_) => {
+                        let h = self.collection_handle(rp);
+                        self.extern_call("__flux_pq_clear", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h)], IrTy::Unit);
+                    }
+                    Ty::LinkedList(_) => {
+                        let h = self.collection_handle(rp);
+                        self.extern_call("__flux_linked_list_clear", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h)], IrTy::Unit);
+                    }
+                    _ => return Err(CompileError::new("internal error: clear on unsupported receiver", e.span)),
                 }
-                Ty::Array(_, n) => Ok(Value::Scalar(Operand::int(*n as i128), IrTy::I64)),
-                _ => Err(CompileError::new("internal error: len on unsupported receiver", e.span)),
-            },
+                Ok(Value::Unit)
+            }
+            BuiltinMethod::Truncate => {
+                let rp = recv_ptr(self)?;
+                let n = self.lower_usize_arg(&args[0])?;
+                let name = if matches!(peeled, Ty::Bytes) { "__flux_bytes_truncate" } else { "__flux_vec_truncate" };
+                self.extern_call(name, vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(rp), n], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            BuiltinMethod::Reserve => {
+                let rp = recv_ptr(self)?;
+                let extra = self.lower_usize_arg(&args[0])?;
+                match &peeled {
+                    Ty::Vec(elem) => {
+                        let esz = size_of(elem, &self.checked.structs);
+                        self.extern_call("__flux_vec_reserve_more", vec![IrTy::Ptr, IrTy::I64, IrTy::I64], IrTy::Unit, vec![Operand::Val(rp), extra, Operand::int(esz as i128)], IrTy::Unit);
+                    }
+                    Ty::String => {
+                        self.extern_call("__flux_string_reserve_more", vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(rp), extra], IrTy::Unit);
+                    }
+                    Ty::Bytes => {
+                        self.extern_call("__flux_bytes_reserve", vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(rp), extra], IrTy::Unit);
+                    }
+                    Ty::HashMap(_, _) => {
+                        let h = self.collection_handle(rp);
+                        self.extern_call("__flux_hashmap_reserve", vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(h), extra], IrTy::Unit);
+                    }
+                    Ty::HashSet(_) => {
+                        let h = self.collection_handle(rp);
+                        self.extern_call("__flux_hashset_reserve", vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(h), extra], IrTy::Unit);
+                    }
+                    _ => return Err(CompileError::new("internal error: reserve on unsupported receiver", e.span)),
+                }
+                Ok(Value::Unit)
+            }
+            BuiltinMethod::ShrinkToFit => {
+                let rp = recv_ptr(self)?;
+                match &peeled {
+                    Ty::Vec(elem) => {
+                        let esz = size_of(elem, &self.checked.structs);
+                        self.extern_call("__flux_vec_shrink_to_fit", vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(rp), Operand::int(esz as i128)], IrTy::Unit);
+                    }
+                    Ty::String => {
+                        self.extern_call("__flux_string_shrink", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(rp)], IrTy::Unit);
+                    }
+                    Ty::Bytes => {
+                        self.extern_call("__flux_bytes_shrink", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(rp)], IrTy::Unit);
+                    }
+                    _ => return Err(CompileError::new("internal error: shrink_to_fit on unsupported receiver", e.span)),
+                }
+                Ok(Value::Unit)
+            }
             BuiltinMethod::Push => {
-                let Ty::Vec(elem) = peeled.clone() else { return Err(CompileError::new("internal error: push on non-Vec", e.span)); };
+                let Ty::Vec(elem) = peeled.clone() else {
+                    let Ty::PriorityQueue(elem) = peeled.clone() else { return Err(CompileError::new("internal error: push on unsupported receiver", e.span)); };
+                    let rp = recv_ptr(self)?;
+                    let h = self.collection_handle(rp);
+                    let vp = self.spill_arg(&args[0], &elem)?;
+                    self.extern_call("__flux_pq_push", vec![IrTy::Ptr, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h), Operand::Val(vp)], IrTy::Unit);
+                    return Ok(Value::Unit);
+                };
                 let rp = recv_ptr(self)?;
                 let ev = self.lower_value(&args[0])?;
                 let esz = size_of(&elem, &self.checked.structs);
@@ -1946,11 +2387,10 @@ impl<'a> FnLower<'a> {
             }
             BuiltinMethod::PushStr => {
                 let rp = recv_ptr(self)?;
-                let sp = Self::as_place(self.lower_value(&args[0])?)?;
-                let ptr = self.load(Operand::Val(sp.ptr), IrTy::Ptr);
-                let len = self.load_i64(sp.ptr, 8);
+                let (ptr, len) = self.str_parts(&args[0])?;
+                let name = if matches!(peeled, Ty::Bytes) { "__flux_bytes_push_str" } else { "__flux_string_push_str" };
                 self.extern_call(
-                    "__flux_string_push_str",
+                    name,
                     vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64],
                     IrTy::Unit,
                     vec![Operand::Val(rp), Operand::Val(ptr), Operand::Val(len)],
@@ -1960,17 +2400,249 @@ impl<'a> FnLower<'a> {
             }
             BuiltinMethod::ToString => {
                 let rp = recv_ptr(self)?;
-                let ptr = self.load(Operand::Val(rp), IrTy::Ptr);
-                let len = self.load_i64(rp, 8);
-                let p = self.make_temp(&Ty::String);
+                let p = self.make_temp(&ret_ty);
+                if matches!(peeled, Ty::Bytes) {
+                    self.extern_call("__flux_bytes_to_string", vec![IrTy::Ptr, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(rp), Operand::Val(p.ptr)], IrTy::Unit);
+                } else {
+                    let ptr = self.load(Operand::Val(rp), IrTy::Ptr);
+                    let len = self.load_i64(rp, 8);
+                    self.extern_call(
+                        "__flux_string_from",
+                        vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr],
+                        IrTy::Unit,
+                        vec![Operand::Val(ptr), Operand::Val(len), Operand::Val(p.ptr)],
+                        IrTy::Unit,
+                    );
+                }
+                Ok(Value::Place(p))
+            }
+            BuiltinMethod::PopOr => match &peeled {
+                Ty::Vec(elem) => {
+                    let rp = recv_ptr(self)?;
+                    let def = self.spill_arg(&args[0], elem)?;
+                    let esz = size_of(elem, &self.checked.structs);
+                    let (out_ptr, out_slot) = self.make_out(elem)?;
+                    self.extern_call(
+                        "__flux_vec_pop_or",
+                        vec![IrTy::Ptr, IrTy::Ptr, IrTy::Ptr, IrTy::I64],
+                        IrTy::Unit,
+                        vec![Operand::Val(rp), Operand::Val(def), Operand::Val(out_ptr), Operand::int(esz as i128)],
+                        IrTy::Unit,
+                    );
+                    Ok(self.finish_out(out_slot))
+                }
+                Ty::PriorityQueue(elem) => {
+                    let rp = recv_ptr(self)?;
+                    let h = self.collection_handle(rp);
+                    let def = self.spill_arg(&args[0], elem)?;
+                    let (out_ptr, out_slot) = self.make_out(elem)?;
+                    self.extern_call(
+                        "__flux_pq_pop_or",
+                        vec![IrTy::Ptr, IrTy::Ptr, IrTy::Ptr],
+                        IrTy::Unit,
+                        vec![Operand::Val(h), Operand::Val(def), Operand::Val(out_ptr)],
+                        IrTy::Unit,
+                    );
+                    Ok(self.finish_out(out_slot))
+                }
+                _ => Err(CompileError::new("internal error: pop_or on unsupported receiver", e.span)),
+            },
+            BuiltinMethod::InsertAt => {
+                let Ty::Vec(elem) = &peeled else { return Err(CompileError::new("internal error: insert on non-Vec", e.span)); };
+                let rp = recv_ptr(self)?;
+                let idx = self.lower_usize_arg(&args[0])?;
+                let val = self.spill_arg(&args[1], elem)?;
+                let esz = size_of(elem, &self.checked.structs);
                 self.extern_call(
-                    "__flux_string_from",
-                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr],
+                    "__flux_vec_insert",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64],
                     IrTy::Unit,
-                    vec![Operand::Val(ptr), Operand::Val(len), Operand::Val(p.ptr)],
+                    vec![Operand::Val(rp), idx, Operand::Val(val), Operand::int(esz as i128)],
                     IrTy::Unit,
                 );
+                Ok(Value::Unit)
+            }
+            BuiltinMethod::RemoveAt | BuiltinMethod::SwapRemove => {
+                let Ty::Vec(elem) = &peeled else { return Err(CompileError::new("internal error: remove on non-Vec", e.span)); };
+                let rp = recv_ptr(self)?;
+                let idx = self.lower_usize_arg(&args[0])?;
+                let esz = size_of(elem, &self.checked.structs);
+                let (out_ptr, out_slot) = self.make_out(elem)?;
+                let name = if m == BuiltinMethod::RemoveAt { "__flux_vec_remove" } else { "__flux_vec_swap_remove" };
+                self.extern_call(
+                    name,
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(rp), idx, Operand::Val(out_ptr), Operand::int(esz as i128)],
+                    IrTy::Unit,
+                );
+                Ok(self.finish_out(out_slot))
+            }
+            BuiltinMethod::MapInsert => {
+                let Ty::HashMap(k, v) = &peeled else { return Err(CompileError::new("internal error: map insert on non-HashMap", e.span)); };
+                let rp = recv_ptr(self)?;
+                let h = self.collection_handle(rp);
+                let kp = self.spill_arg(&args[0], k)?;
+                let vp = self.spill_arg(&args[1], v)?;
+                let r = self.extern_call(
+                    "__flux_hashmap_insert",
+                    vec![IrTy::Ptr, IrTy::Ptr, IrTy::Ptr],
+                    IrTy::I32,
+                    vec![Operand::Val(h), Operand::Val(kp), Operand::Val(vp)],
+                    IrTy::I32,
+                ).unwrap();
+                Ok(self.i32_to_bool(r))
+            }
+            BuiltinMethod::MapRemoveOr => {
+                let Ty::HashMap(k, v) = &peeled else { return Err(CompileError::new("internal error: map remove_or on non-HashMap", e.span)); };
+                let rp = recv_ptr(self)?;
+                let h = self.collection_handle(rp);
+                let kp = self.spill_arg(&args[0], k)?;
+                let def = self.spill_arg(&args[1], v)?;
+                let (out_ptr, out_slot) = self.make_out(v)?;
+                self.extern_call(
+                    "__flux_hashmap_remove_or",
+                    vec![IrTy::Ptr, IrTy::Ptr, IrTy::Ptr, IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(h), Operand::Val(kp), Operand::Val(def), Operand::Val(out_ptr)],
+                    IrTy::Unit,
+                );
+                Ok(self.finish_out(out_slot))
+            }
+            BuiltinMethod::GetOr => {
+                let Ty::HashMap(k, v) = &peeled else { return Err(CompileError::new("internal error: get_or on non-HashMap", e.span)); };
+                let rp = recv_ptr(self)?;
+                let h = self.collection_handle(rp);
+                let kp = self.spill_arg(&args[0], k)?;
+                let def = self.spill_arg(&args[1], v)?;
+                let (out_ptr, out_slot) = self.make_out(v)?;
+                self.extern_call(
+                    "__flux_hashmap_get_or",
+                    vec![IrTy::Ptr, IrTy::Ptr, IrTy::Ptr, IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(h), Operand::Val(kp), Operand::Val(def), Operand::Val(out_ptr)],
+                    IrTy::Unit,
+                );
+                Ok(self.finish_out(out_slot))
+            }
+            BuiltinMethod::Contains => {
+                let k = match &peeled {
+                    Ty::HashMap(k, _) | Ty::HashSet(k) => k,
+                    _ => return Err(CompileError::new("internal error: contains on unsupported receiver", e.span)),
+                };
+                let rp = recv_ptr(self)?;
+                let h = self.collection_handle(rp);
+                let kp = self.spill_arg(&args[0], k)?;
+                let name = if matches!(peeled, Ty::HashSet(_)) { "__flux_hashset_contains" } else { "__flux_hashmap_contains" };
+                let r = self.extern_call(name, vec![IrTy::Ptr, IrTy::Ptr], IrTy::I32, vec![Operand::Val(h), Operand::Val(kp)], IrTy::I32).unwrap();
+                Ok(self.i32_to_bool(r))
+            }
+            BuiltinMethod::SetInsert | BuiltinMethod::SetRemove => {
+                let Ty::HashSet(k) = &peeled else { return Err(CompileError::new("internal error: set operation on non-HashSet", e.span)); };
+                let rp = recv_ptr(self)?;
+                let h = self.collection_handle(rp);
+                let kp = self.spill_arg(&args[0], k)?;
+                let name = if m == BuiltinMethod::SetInsert { "__flux_hashset_insert" } else { "__flux_hashset_remove" };
+                let r = self.extern_call(name, vec![IrTy::Ptr, IrTy::Ptr], IrTy::I32, vec![Operand::Val(h), Operand::Val(kp)], IrTy::I32).unwrap();
+                Ok(self.i32_to_bool(r))
+            }
+            BuiltinMethod::KeysToVec | BuiltinMethod::ValuesToVec => {
+                let rp = recv_ptr(self)?;
+                let h = self.collection_handle(rp);
+                let p = self.make_temp(&ret_ty);
+                let name = if m == BuiltinMethod::KeysToVec { "__flux_hashmap_keys_to_vec" } else { "__flux_hashmap_values_to_vec" };
+                self.extern_call(name, vec![IrTy::Ptr, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h), Operand::Val(p.ptr)], IrTy::Unit);
                 Ok(Value::Place(p))
+            }
+            BuiltinMethod::ToVec => {
+                let rp = recv_ptr(self)?;
+                let h = self.collection_handle(rp);
+                let p = self.make_temp(&ret_ty);
+                let name = match &peeled {
+                    Ty::HashSet(_) => "__flux_hashset_to_vec",
+                    Ty::Deque(_) => "__flux_deque_to_vec",
+                    Ty::Queue(_) => "__flux_queue_to_vec",
+                    Ty::PriorityQueue(_) => "__flux_pq_to_vec",
+                    Ty::LinkedList(_) => "__flux_linked_list_to_vec",
+                    _ => return Err(CompileError::new("internal error: to_vec on unsupported receiver", e.span)),
+                };
+                self.extern_call(name, vec![IrTy::Ptr, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h), Operand::Val(p.ptr)], IrTy::Unit);
+                Ok(Value::Place(p))
+            }
+            BuiltinMethod::Get => match &peeled {
+                Ty::Deque(elem) => {
+                    let rp = recv_ptr(self)?;
+                    let h = self.collection_handle(rp);
+                    let idx = self.lower_usize_arg(&args[0])?;
+                    let (out_ptr, out_slot) = self.make_out(elem)?;
+                    self.extern_call("__flux_deque_get", vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h), idx, Operand::Val(out_ptr)], IrTy::Unit);
+                    Ok(self.finish_out(out_slot))
+                }
+                Ty::Bytes => {
+                    let rp = recv_ptr(self)?;
+                    let idx = self.lower_usize_arg(&args[0])?;
+                    let v = self.extern_call("__flux_bytes_get", vec![IrTy::Ptr, IrTy::I64], IrTy::I64, vec![Operand::Val(rp), idx], IrTy::I64).unwrap();
+                    Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+                }
+                _ => Err(CompileError::new("internal error: get on unsupported receiver", e.span)),
+            },
+            BuiltinMethod::PushByte => {
+                let rp = recv_ptr(self)?;
+                let (v, _) = self.lower_scalar(&args[0])?;
+                self.extern_call("__flux_bytes_push_byte", vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(rp), v], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            BuiltinMethod::PushBack | BuiltinMethod::PushFront => {
+                let elem = match &peeled {
+                    Ty::Deque(t) | Ty::LinkedList(t) => (**t).clone(),
+                    Ty::Queue(t) if m == BuiltinMethod::PushBack => (**t).clone(),
+                    _ => return Err(CompileError::new("internal error: push_back/push_front on unsupported receiver", e.span)),
+                };
+                let rp = recv_ptr(self)?;
+                let val = self.spill_arg(&args[0], &elem)?;
+                let h = self.collection_handle(rp);
+                let name = match (&peeled, m) {
+                    (Ty::Deque(_), BuiltinMethod::PushFront) => "__flux_deque_push_front",
+                    (Ty::Deque(_), _) => "__flux_deque_push_back",
+                    (Ty::Queue(_), _) => "__flux_queue_push",
+                    (Ty::LinkedList(_), BuiltinMethod::PushFront) => "__flux_linked_list_push_front",
+                    _ => "__flux_linked_list_push_back",
+                };
+                self.extern_call(name, vec![IrTy::Ptr, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h), Operand::Val(val)], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            BuiltinMethod::PopFrontOr | BuiltinMethod::PopBackOr => {
+                let (elem, name) = match (&peeled, m) {
+                    (Ty::Deque(t), BuiltinMethod::PopFrontOr) => ((**t).clone(), "__flux_deque_pop_front_or"),
+                    (Ty::Deque(t), _) => ((**t).clone(), "__flux_deque_pop_back_or"),
+                    (Ty::Queue(t), BuiltinMethod::PopFrontOr) => ((**t).clone(), "__flux_queue_pop_or"),
+                    (Ty::LinkedList(t), BuiltinMethod::PopFrontOr) => ((**t).clone(), "__flux_linked_list_pop_front_or"),
+                    (Ty::LinkedList(t), _) => ((**t).clone(), "__flux_linked_list_pop_back_or"),
+                    _ => return Err(CompileError::new("internal error: pop_front_or/pop_back_or on unsupported receiver", e.span)),
+                };
+                let rp = recv_ptr(self)?;
+                let h = self.collection_handle(rp);
+                let def = self.spill_arg(&args[0], &elem)?;
+                let (out_ptr, out_slot) = self.make_out(&elem)?;
+                self.extern_call(name, vec![IrTy::Ptr, IrTy::Ptr, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h), Operand::Val(def), Operand::Val(out_ptr)], IrTy::Unit);
+                Ok(self.finish_out(out_slot))
+            }
+            BuiltinMethod::FrontOr | BuiltinMethod::BackOr | BuiltinMethod::PeekOr => {
+                let (elem, name) = match (&peeled, m) {
+                    (Ty::Deque(t), BuiltinMethod::FrontOr) => ((**t).clone(), "__flux_deque_front_or"),
+                    (Ty::Deque(t), _) => ((**t).clone(), "__flux_deque_back_or"),
+                    (Ty::Queue(t), BuiltinMethod::FrontOr) => ((**t).clone(), "__flux_queue_front_or"),
+                    (Ty::LinkedList(t), BuiltinMethod::FrontOr) => ((**t).clone(), "__flux_linked_list_front_or"),
+                    (Ty::LinkedList(t), _) => ((**t).clone(), "__flux_linked_list_back_or"),
+                    (Ty::PriorityQueue(t), BuiltinMethod::PeekOr) => ((**t).clone(), "__flux_pq_peek_or"),
+                    _ => return Err(CompileError::new("internal error: front_or/back_or/peek_or on unsupported receiver", e.span)),
+                };
+                let rp = recv_ptr(self)?;
+                let h = self.collection_handle(rp);
+                let def = self.spill_arg(&args[0], &elem)?;
+                let (out_ptr, out_slot) = self.make_out(&elem)?;
+                self.extern_call(name, vec![IrTy::Ptr, IrTy::Ptr, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h), Operand::Val(def), Operand::Val(out_ptr)], IrTy::Unit);
+                Ok(self.finish_out(out_slot))
             }
         }
     }
@@ -2088,6 +2760,21 @@ impl<'a> FnLower<'a> {
                     vec![IrTy::I64, IrTy::I64, vir],
                     IrTy::Unit,
                     vec![Operand::Val(handle), idx64, vo],
+                    IrTy::Unit,
+                );
+                Ok(Value::Unit)
+            }
+            GpuBuiltin::Upload | GpuBuiltin::Download => {
+                let bp = Self::as_place(self.lower_value(&args[0])?)?;
+                let handle = self.load(Operand::Val(bp.ptr), IrTy::I64);
+                let (data, len, elem) = self.collection_ref_data(&args[1])?;
+                let esz = size_of(&elem, &self.checked.structs);
+                let name = if g == GpuBuiltin::Upload { "__flux_gpu_upload" } else { "__flux_gpu_download" };
+                self.extern_call(
+                    name,
+                    vec![IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(handle), Operand::Val(data), len, Operand::int(esz as i128)],
                     IrTy::Unit,
                 );
                 Ok(Value::Unit)

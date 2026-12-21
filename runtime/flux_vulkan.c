@@ -2481,6 +2481,60 @@ static void vulkan_write_f64(long handle, uint64_t index, double value) {
     pthread_mutex_unlock(&g_lock);
 }
 
+static void vulkan_upload(long handle, const void *src, uint64_t count, uint64_t elem_size) {
+    pthread_mutex_lock(&g_lock);
+    size_t idx = 0;
+    VulkanBuf *b = decode_buf_locked(handle, &idx);
+    if (!b) { pthread_mutex_unlock(&g_lock); vulkan_fail("invalid GPU buffer handle"); return; }
+    if (elem_size != 4 || count != b->count || count * elem_size != b->bytes) {
+        pthread_mutex_unlock(&g_lock); vulkan_fail("GPU upload length or element size mismatch"); return;
+    }
+    if (b->bytes == 0) { pthread_mutex_unlock(&g_lock); return; }
+    drain_all_locked();
+    b = &g_bufs[idx];
+    if (buf_direct_coherent(b) && b->alloc_size >= b->bytes) {
+        memcpy(b->map, src, (size_t)b->bytes);
+    } else {
+        const uint64_t chunk = 1u << 20;
+        uint64_t off = 0;
+        const uint8_t *sp = (const uint8_t *)src;
+        while (off < b->bytes) {
+            uint64_t n = b->bytes - off;
+            if (n > chunk) n = chunk;
+            staging_write_copy_locked(b->buffer, off, sp + off, (size_t)n);
+            off += n;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void vulkan_download(long handle, void *dst, uint64_t count, uint64_t elem_size) {
+    pthread_mutex_lock(&g_lock);
+    size_t idx = 0;
+    VulkanBuf *b = decode_buf_locked(handle, &idx);
+    if (!b) { pthread_mutex_unlock(&g_lock); vulkan_fail("invalid GPU buffer handle"); return; }
+    if (elem_size != 4 || count != b->count || count * elem_size != b->bytes) {
+        pthread_mutex_unlock(&g_lock); vulkan_fail("GPU download length or element size mismatch"); return;
+    }
+    if (b->bytes == 0) { pthread_mutex_unlock(&g_lock); return; }
+    drain_all_locked();
+    b = &g_bufs[idx];
+    if (buf_direct_coherent(b) && b->alloc_size >= b->bytes) {
+        memcpy(dst, b->map, (size_t)b->bytes);
+    } else {
+        const uint64_t chunk = 1u << 20;
+        uint64_t off = 0;
+        uint8_t *dp = (uint8_t *)dst;
+        while (off < b->bytes) {
+            uint64_t n = b->bytes - off;
+            if (n > chunk) n = chunk;
+            staging_read_copy_locked(b->buffer, off, dp + off, (size_t)n);
+            off += n;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
 static float vulkan_read_f32(long handle, uint64_t index) {
     float value = 0.0f;
     pthread_mutex_lock(&g_lock);
@@ -2968,6 +3022,8 @@ const FluxGpuBackendOps flux_gpu_backend_vulkan_ops = {
     .write_f64 = vulkan_write_f64,
     .write_i32 = vulkan_write_i32,
     .write_u32 = vulkan_write_u32,
+    .upload = vulkan_upload,
+    .download = vulkan_download,
     .launch = vulkan_launch,
     .sync = vulkan_sync,
     .submit = vulkan_submit,

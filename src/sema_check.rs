@@ -1273,6 +1273,186 @@ impl Checker {
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ParMatmul), ret: Ty::Unit });
                 return Ok(Ty::Unit);
             }
+            "hash_map_new" => {
+                if !args.is_empty() {
+                    return Err(CompileError::new("hash_map_new expects no arguments", span));
+                }
+                let (k, v) = self.two_type_args(type_args, expected, ctx, "hash_map_new", span)?;
+                if !k.is_hash_key() { return Err(CompileError::new("HashMap key type must be bool, an integer, or str", span)); }
+                if !v.is_std_value() { return Err(CompileError::new("HashMap value type must be a Copy scalar or str", span)); }
+                let ret = Ty::HashMap(Box::new(k), Box::new(v));
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::HashMapNew), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "hash_map_with_capacity" => {
+                if args.len() != 1 { return Err(CompileError::new("hash_map_with_capacity expects one capacity argument", span)); }
+                let (k, v) = self.two_type_args(type_args, expected, ctx, "hash_map_with_capacity", span)?;
+                if !k.is_hash_key() { return Err(CompileError::new("HashMap key type must be bool, an integer, or str", span)); }
+                if !v.is_std_value() { return Err(CompileError::new("HashMap value type must be a Copy scalar or str", span)); }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                let ret = Ty::HashMap(Box::new(k), Box::new(v));
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::HashMapWithCapacity), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "hash_set_new" => {
+                if !args.is_empty() { return Err(CompileError::new("hash_set_new expects no arguments", span)); }
+                let k = self.one_type_arg(type_args, expected, ctx, "hash_set_new", "HashSet", span)?;
+                if !k.is_hash_key() { return Err(CompileError::new("HashSet key type must be bool, an integer, or str", span)); }
+                let ret = Ty::HashSet(Box::new(k));
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::HashSetNew), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "hash_set_with_capacity" => {
+                if args.len() != 1 { return Err(CompileError::new("hash_set_with_capacity expects one capacity argument", span)); }
+                let k = self.one_type_arg(type_args, expected, ctx, "hash_set_with_capacity", "HashSet", span)?;
+                if !k.is_hash_key() { return Err(CompileError::new("HashSet key type must be bool, an integer, or str", span)); }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                let ret = Ty::HashSet(Box::new(k));
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::HashSetWithCapacity), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "deque_new" | "deque_with_capacity" | "queue_new" | "queue_with_capacity" | "linked_list_new" | "priority_queue_new" => {
+                let with_cap = name.ends_with("with_capacity");
+                if args.len() != if with_cap { 1 } else { 0 } {
+                    return Err(CompileError::new(format!("{name} expects {} argument(s)", if with_cap { "one capacity" } else { "no" }), span));
+                }
+                let (family, builtin) = match name {
+                    "deque_new" => ("Deque", Builtin::DequeNew),
+                    "deque_with_capacity" => ("Deque", Builtin::DequeWithCapacity),
+                    "queue_new" => ("Queue", Builtin::QueueNew),
+                    "queue_with_capacity" => ("Queue", Builtin::QueueWithCapacity),
+                    "linked_list_new" => ("LinkedList", Builtin::LinkedListNew),
+                    _ => ("PriorityQueue", Builtin::PriorityQueueNew),
+                };
+                let elem = self.one_type_arg(type_args, expected, ctx, name, family, span)?;
+                let ret = match family {
+                    "Deque" => { if !elem.is_std_value() { return Err(CompileError::new("Deque element type must be a Copy scalar or str", span)); } Ty::Deque(Box::new(elem)) }
+                    "Queue" => { if !elem.is_std_value() { return Err(CompileError::new("Queue element type must be a Copy scalar or str", span)); } Ty::Queue(Box::new(elem)) }
+                    "LinkedList" => { if !elem.is_std_value() { return Err(CompileError::new("LinkedList element type must be a Copy scalar or str", span)); } Ty::LinkedList(Box::new(elem)) }
+                    _ => { if !elem.is_numeric() { return Err(CompileError::new("PriorityQueue element type must be numeric", span)); } Ty::PriorityQueue(Box::new(elem)) }
+                };
+                if with_cap { self.expect_arg(args, 0, &Ty::Usize, ctx)?; }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(builtin), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "bytes_new" => {
+                if !type_args.is_empty() || !args.is_empty() { return Err(CompileError::new("bytes_new expects no arguments or type arguments", span)); }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::BytesNew), ret: Ty::Bytes });
+                return Ok(Ty::Bytes);
+            }
+            "bytes_with_capacity" => {
+                if !type_args.is_empty() || args.len() != 1 { return Err(CompileError::new("bytes_with_capacity expects one capacity argument", span)); }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::BytesWithCapacity), ret: Ty::Bytes });
+                return Ok(Ty::Bytes);
+            }
+            "bytes_from_str" => {
+                if !type_args.is_empty() || args.len() != 1 { return Err(CompileError::new("bytes_from_str expects one str argument", span)); }
+                let at = self.check_expr(&args[0], Some(&Ty::Str), false, ctx)?;
+                if at != Ty::Str { return Err(CompileError::new(format!("bytes_from_str expects str, found {}", display_ty(&at)), args[0].span)); }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::BytesFromStr), ret: Ty::Bytes });
+                return Ok(Ty::Bytes);
+            }
+            "sort" | "sort_unstable" => {
+                if !type_args.is_empty() || args.len() != 1 { return Err(CompileError::new(format!("{name} expects one mutable collection reference: {name}(&mut v)"), span)); }
+                self.check_collection_ref(&args[0], true, ctx, name, true)?;
+                let b = if name == "sort" { Builtin::Sort } else { Builtin::SortUnstable };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(b), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
+            "binary_search" => {
+                if !type_args.is_empty() || args.len() != 2 { return Err(CompileError::new("binary_search expects a shared collection reference and a value", span)); }
+                let elem = self.check_collection_ref(&args[0], false, ctx, "binary_search", true)?;
+                let vt = self.check_expr(&args[1], Some(&elem), false, ctx)?;
+                if !ty_matches(&vt, &elem) { return Err(CompileError::new(format!("binary_search value has type {}, expected {}", display_ty(&vt), display_ty(&elem)), args[1].span)); }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::BinarySearch), ret: Ty::I64 });
+                return Ok(Ty::I64);
+            }
+            "dedup" => {
+                if !type_args.is_empty() || args.len() != 1 { return Err(CompileError::new("dedup expects one mutable Vec reference: dedup(&mut v)", span)); }
+                let elem = self.check_collection_ref(&args[0], true, ctx, "dedup", false)?;
+                let arg_ty = self.out.expr_ty.get(&args[0].id).cloned().unwrap_or(Ty::Unit);
+                if !matches!(&arg_ty, Ty::Ref(inner, _) if matches!(&**inner, Ty::Vec(_))) {
+                    return Err(CompileError::new(format!("dedup requires &mut Vec<T>, found {}", display_ty(&arg_ty)), args[0].span));
+                }
+                let _ = elem;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Dedup), ret: Ty::Usize });
+                return Ok(Ty::Usize);
+            }
+            "hash_i64" => {
+                if !type_args.is_empty() || args.len() != 1 { return Err(CompileError::new("hash_i64 expects one i64 argument", span)); }
+                self.expect_arg(args, 0, &Ty::I64, ctx)?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::HashI64), ret: Ty::U64 });
+                return Ok(Ty::U64);
+            }
+            "hash_str" => {
+                if !type_args.is_empty() || args.len() != 1 { return Err(CompileError::new("hash_str expects one str argument", span)); }
+                self.expect_arg(args, 0, &Ty::Str, ctx)?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::HashStr), ret: Ty::U64 });
+                return Ok(Ty::U64);
+            }
+            "sum_f64" | "sum_f32" | "mean_f64" | "variance_f64" | "stddev_f64" | "min_f64" | "max_f64" | "par_sum_f64" | "par_sum_f32" | "par_min_f64" | "par_max_f64" => {
+                if !type_args.is_empty() || args.len() != 1 { return Err(CompileError::new(format!("{name} expects one shared collection reference"), span)); }
+                let want = if name.contains("f32") { Ty::F32 } else { Ty::F64 };
+                let elem = self.check_collection_ref(&args[0], false, ctx, name, true)?;
+                if elem != want { return Err(CompileError::new(format!("{name} requires {} elements, found {}", display_ty(&want), display_ty(&elem)), args[0].span)); }
+                let (b, ret) = match name {
+                    "sum_f64" => (Builtin::SumF64, Ty::F64),
+                    "sum_f32" => (Builtin::SumF32, Ty::F32),
+                    "mean_f64" => (Builtin::MeanF64, Ty::F64),
+                    "variance_f64" => (Builtin::VarianceF64, Ty::F64),
+                    "stddev_f64" => (Builtin::StddevF64, Ty::F64),
+                    "min_f64" => (Builtin::MinF64, Ty::F64),
+                    "max_f64" => (Builtin::MaxF64, Ty::F64),
+                    "par_sum_f64" => (Builtin::ParSumF64, Ty::F64),
+                    "par_sum_f32" => (Builtin::ParSumF32, Ty::F32),
+                    "par_min_f64" => (Builtin::ParMinF64, Ty::F64),
+                    _ => (Builtin::ParMaxF64, Ty::F64),
+                };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(b), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "dot_f64" | "dot_f32" | "par_dot_f64" | "par_dot_f32" => {
+                if !type_args.is_empty() || args.len() != 2 { return Err(CompileError::new(format!("{name} expects two shared collection references"), span)); }
+                let want = if name.contains("f32") { Ty::F32 } else { Ty::F64 };
+                let ea = self.check_collection_ref(&args[0], false, ctx, name, true)?;
+                let eb = self.check_collection_ref(&args[1], false, ctx, name, true)?;
+                if ea != want || eb != want { return Err(CompileError::new(format!("{name} requires {} elements", display_ty(&want)), span)); }
+                let (b, ret) = match name {
+                    "dot_f64" => (Builtin::DotF64, Ty::F64),
+                    "dot_f32" => (Builtin::DotF32, Ty::F32),
+                    "par_dot_f64" => (Builtin::ParDotF64, Ty::F64),
+                    _ => (Builtin::ParDotF32, Ty::F32),
+                };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(b), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "matmul_f64" | "matmul_f32" => {
+                if !type_args.is_empty() || args.len() != 4 { return Err(CompileError::new(format!("{name} expects four arguments: {name}(&mut c, &a, &b, n)"), span)); }
+                let want = if name == "matmul_f64" { Ty::F64 } else { Ty::F32 };
+                let ce = self.check_collection_ref(&args[0], true, ctx, name, true)?;
+                let ae = self.check_collection_ref(&args[1], false, ctx, name, true)?;
+                let be = self.check_collection_ref(&args[2], false, ctx, name, true)?;
+                if ce != want || ae != want || be != want { return Err(CompileError::new(format!("{name} requires {} matrices", display_ty(&want)), span)); }
+                let nt = self.check_expr(&args[3], None, false, ctx)?;
+                if !nt.is_int() { return Err(CompileError::new(format!("{name} dimension must be an integer, found {}", display_ty(&nt)), args[3].span)); }
+                let b = if name == "matmul_f64" { Builtin::MatmulF64 } else { Builtin::MatmulF32 };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(b), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
+            "rle_encode" | "rle_decode" => {
+                if !type_args.is_empty() || args.len() != 1 { return Err(CompileError::new(format!("{name} expects one &Bytes reference"), span)); }
+                self.check_bytes_ref(&args[0], ctx, name)?;
+                let b = if name == "rle_encode" { Builtin::RleEncode } else { Builtin::RleDecode };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(b), ret: Ty::Bytes });
+                return Ok(Ty::Bytes);
+            }
+            "crc32" => {
+                if !type_args.is_empty() || args.len() != 1 { return Err(CompileError::new("crc32 expects one &Bytes reference", span)); }
+                self.check_bytes_ref(&args[0], ctx, "crc32")?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Crc32), ret: Ty::I64 });
+                return Ok(Ty::I64);
+            }
             "channel_new" => {
                 if !type_args.is_empty() || args.len() != 1 {
                     return Err(CompileError::new("channel_new expects one capacity argument", span));
@@ -1513,55 +1693,283 @@ impl Checker {
             }
             return Err(CompileError::new("only slice.len() is supported as a method inside gpu functions", span));
         }
+        let set = |this: &mut Self, m: BuiltinMethod, ret: Ty| {
+            this.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(m), ret: ret.clone() });
+            ret
+        };
         match name {
             "len" => {
-                if !args.is_empty() {
-                    return Err(CompileError::new("len() takes no arguments", span));
-                }
-                let ok = matches!(peeled, Ty::Vec(_) | Ty::String | Ty::Str | Ty::Array(_, _));
+                if !args.is_empty() { return Err(CompileError::new("len() takes no arguments", span)); }
+                let ok = matches!(peeled, Ty::Vec(_) | Ty::String | Ty::Str | Ty::Array(_, _) | Ty::Bytes)
+                    || peeled.is_collection_handle();
                 if !ok {
                     return Err(CompileError::new(format!("len() is not available on type {}", display_ty(&recv_ty)), span));
                 }
-                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(BuiltinMethod::Len), ret: Ty::Usize });
-                Ok(Ty::Usize)
+                Ok(set(self, BuiltinMethod::Len, Ty::Usize))
+            }
+            "is_empty" => {
+                if !args.is_empty() { return Err(CompileError::new("is_empty() takes no arguments", span)); }
+                let ok = matches!(peeled, Ty::Vec(_) | Ty::String | Ty::Str | Ty::Array(_, _) | Ty::Bytes)
+                    || peeled.is_collection_handle();
+                if !ok {
+                    return Err(CompileError::new(format!("is_empty() is not available on type {}", display_ty(&recv_ty)), span));
+                }
+                Ok(set(self, BuiltinMethod::IsEmpty, Ty::Bool))
+            }
+            "capacity" => {
+                if !args.is_empty() { return Err(CompileError::new("capacity() takes no arguments", span)); }
+                if !matches!(peeled, Ty::Vec(_) | Ty::String | Ty::Bytes) {
+                    return Err(CompileError::new(format!("capacity() is only available on Vec, String, and Bytes, found {}", display_ty(&recv_ty)), span));
+                }
+                Ok(set(self, BuiltinMethod::Capacity, Ty::Usize))
+            }
+            "clear" => {
+                if !args.is_empty() { return Err(CompileError::new("clear() takes no arguments", span)); }
+                let ok = matches!(peeled, Ty::Vec(_) | Ty::String | Ty::Bytes) || peeled.is_collection_handle();
+                if !ok {
+                    return Err(CompileError::new(format!("clear() is not available on type {}", display_ty(&recv_ty)), span));
+                }
+                if let Ty::Vec(elem) = &peeled {
+                    if !elem.is_std_value() {
+                        return Err(CompileError::new("clear() on Vec<T> requires a copyable element type in this milestone", span));
+                    }
+                }
+                Ok(set(self, BuiltinMethod::Clear, Ty::Unit))
+            }
+            "truncate" => {
+                if args.len() != 1 { return Err(CompileError::new("truncate() takes one usize length argument", span)); }
+                if let Ty::Vec(elem) = &peeled {
+                    if !elem.is_std_value() {
+                        return Err(CompileError::new("truncate() on Vec<T> requires a copyable element type in this milestone", span));
+                    }
+                } else if peeled != Ty::Bytes {
+                    return Err(CompileError::new(format!("truncate() is only available on Vec and Bytes, found {}", display_ty(&recv_ty)), span));
+                }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                Ok(set(self, BuiltinMethod::Truncate, Ty::Unit))
+            }
+            "reserve" => {
+                if args.len() != 1 { return Err(CompileError::new("reserve() takes one usize extra-capacity argument", span)); }
+                let ok = matches!(peeled, Ty::Vec(_) | Ty::String | Ty::Bytes | Ty::HashMap(_, _) | Ty::HashSet(_));
+                if !ok {
+                    return Err(CompileError::new(format!("reserve() is not available on type {}", display_ty(&recv_ty)), span));
+                }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                Ok(set(self, BuiltinMethod::Reserve, Ty::Unit))
+            }
+            "shrink_to_fit" => {
+                if !args.is_empty() { return Err(CompileError::new("shrink_to_fit() takes no arguments", span)); }
+                if !matches!(peeled, Ty::Vec(_) | Ty::String | Ty::Bytes) {
+                    return Err(CompileError::new(format!("shrink_to_fit() is only available on Vec, String, and Bytes, found {}", display_ty(&recv_ty)), span));
+                }
+                Ok(set(self, BuiltinMethod::ShrinkToFit, Ty::Unit))
             }
             "push" => {
-                if args.len() != 1 {
-                    return Err(CompileError::new("push() takes one argument", span));
-                }
-                let Ty::Vec(elem) = peeled else {
-                    return Err(CompileError::new(format!("push() is only available on Vec<T>, found {}", display_ty(&recv_ty)), span));
+                if args.len() != 1 { return Err(CompileError::new("push() takes one argument", span)); }
+                let elem = match &peeled {
+                    Ty::Vec(elem) | Ty::PriorityQueue(elem) => (**elem).clone(),
+                    _ => return Err(CompileError::new(format!("push() is only available on Vec<T> and PriorityQueue<T>, found {}", display_ty(&recv_ty)), span)),
                 };
                 let at = self.check_expr(&args[0], Some(&elem), false, ctx)?;
                 if !ty_matches(&at, &elem) {
                     return Err(CompileError::new(format!("push() value has type {}, expected {}", display_ty(&at), display_ty(&elem)), args[0].span));
                 }
-                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(BuiltinMethod::Push), ret: Ty::Unit });
-                Ok(Ty::Unit)
+                Ok(set(self, BuiltinMethod::Push, Ty::Unit))
             }
             "push_str" => {
-                if args.len() != 1 {
-                    return Err(CompileError::new("push_str() takes one argument", span));
-                }
-                if peeled != Ty::String {
-                    return Err(CompileError::new(format!("push_str() is only available on String, found {}", display_ty(&recv_ty)), span));
+                if args.len() != 1 { return Err(CompileError::new("push_str() takes one argument", span)); }
+                if !matches!(peeled, Ty::String | Ty::Bytes) {
+                    return Err(CompileError::new(format!("push_str() is only available on String and Bytes, found {}", display_ty(&recv_ty)), span));
                 }
                 let at = self.check_expr(&args[0], Some(&Ty::Str), false, ctx)?;
                 if at != Ty::Str {
                     return Err(CompileError::new(format!("push_str() expects str, found {}", display_ty(&at)), args[0].span));
                 }
-                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(BuiltinMethod::PushStr), ret: Ty::Unit });
-                Ok(Ty::Unit)
+                Ok(set(self, BuiltinMethod::PushStr, Ty::Unit))
+            }
+            "push_byte" => {
+                if args.len() != 1 { return Err(CompileError::new("push_byte() takes one i64 argument", span)); }
+                if peeled != Ty::Bytes {
+                    return Err(CompileError::new(format!("push_byte() is only available on Bytes, found {}", display_ty(&recv_ty)), span));
+                }
+                self.expect_arg(args, 0, &Ty::I64, ctx)?;
+                Ok(set(self, BuiltinMethod::PushByte, Ty::Unit))
             }
             "to_string" => {
-                if !args.is_empty() {
-                    return Err(CompileError::new("to_string() takes no arguments", span));
+                if !args.is_empty() { return Err(CompileError::new("to_string() takes no arguments", span)); }
+                if !matches!(peeled, Ty::Str | Ty::Bytes) {
+                    return Err(CompileError::new(format!("to_string() is only available on str and Bytes, found {}", display_ty(&recv_ty)), span));
                 }
-                if peeled != Ty::Str {
-                    return Err(CompileError::new(format!("to_string() is only available on str, found {}", display_ty(&recv_ty)), span));
+                Ok(set(self, BuiltinMethod::ToString, Ty::String))
+            }
+            "pop_or" => {
+                if args.len() != 1 { return Err(CompileError::new("pop_or(default) takes one argument", span)); }
+                let elem = match &peeled {
+                    Ty::Vec(elem) | Ty::PriorityQueue(elem) => (**elem).clone(),
+                    _ => return Err(CompileError::new(format!("pop_or() is only available on Vec<T> and PriorityQueue<T>, found {}", display_ty(&recv_ty)), span)),
+                };
+                if let Ty::Vec(_) = &peeled {
+                    if !elem.is_std_value() {
+                        return Err(CompileError::new("pop_or() on Vec<T> requires a copyable element type in this milestone", span));
+                    }
                 }
-                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(BuiltinMethod::ToString), ret: Ty::String });
-                Ok(Ty::String)
+                let at = self.check_expr(&args[0], Some(&elem), false, ctx)?;
+                if !ty_matches(&at, &elem) {
+                    return Err(CompileError::new(format!("pop_or() default has type {}, expected {}", display_ty(&at), display_ty(&elem)), args[0].span));
+                }
+                Ok(set(self, BuiltinMethod::PopOr, elem))
+            }
+            "insert" => match &peeled {
+                Ty::Vec(elem) => {
+                    if args.len() != 2 { return Err(CompileError::new("Vec::insert(index, value) takes two arguments", span)); }
+                    if !elem.is_std_value() {
+                        return Err(CompileError::new("insert() on Vec<T> requires a copyable element type in this milestone", span));
+                    }
+                    self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                    let at = self.check_expr(&args[1], Some(elem), false, ctx)?;
+                    if !ty_matches(&at, elem) {
+                        return Err(CompileError::new(format!("insert() value has type {}, expected {}", display_ty(&at), display_ty(elem)), args[1].span));
+                    }
+                    Ok(set(self, BuiltinMethod::InsertAt, Ty::Unit))
+                }
+                Ty::HashMap(k, v) => {
+                    if args.len() != 2 { return Err(CompileError::new("HashMap::insert(key, value) takes two arguments", span)); }
+                    let kt = self.check_expr(&args[0], Some(k), false, ctx)?;
+                    if !ty_matches(&kt, k) {
+                        return Err(CompileError::new(format!("insert() key has type {}, expected {}", display_ty(&kt), display_ty(k)), args[0].span));
+                    }
+                    let vt = self.check_expr(&args[1], Some(v), false, ctx)?;
+                    if !ty_matches(&vt, v) {
+                        return Err(CompileError::new(format!("insert() value has type {}, expected {}", display_ty(&vt), display_ty(v)), args[1].span));
+                    }
+                    Ok(set(self, BuiltinMethod::MapInsert, Ty::Bool))
+                }
+                Ty::HashSet(k) => {
+                    if args.len() != 1 { return Err(CompileError::new("HashSet::insert(key) takes one argument", span)); }
+                    let kt = self.check_expr(&args[0], Some(k), false, ctx)?;
+                    if !ty_matches(&kt, k) {
+                        return Err(CompileError::new(format!("insert() key has type {}, expected {}", display_ty(&kt), display_ty(k)), args[0].span));
+                    }
+                    Ok(set(self, BuiltinMethod::SetInsert, Ty::Bool))
+                }
+                _ => Err(CompileError::new(format!("insert() is not available on type {}", display_ty(&recv_ty)), span)),
+            },
+            "remove" => match &peeled {
+                Ty::Vec(elem) => {
+                    if args.len() != 1 { return Err(CompileError::new("Vec::remove(index) takes one argument", span)); }
+                    if !elem.is_std_value() {
+                        return Err(CompileError::new("remove() on Vec<T> requires a copyable element type in this milestone", span));
+                    }
+                    self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                    let ret = (**elem).clone();
+                    Ok(set(self, BuiltinMethod::RemoveAt, ret))
+                }
+                Ty::HashSet(k) => {
+                    if args.len() != 1 { return Err(CompileError::new("HashSet::remove(key) takes one argument", span)); }
+                    let kt = self.check_expr(&args[0], Some(k), false, ctx)?;
+                    if !ty_matches(&kt, k) {
+                        return Err(CompileError::new(format!("remove() key has type {}, expected {}", display_ty(&kt), display_ty(k)), args[0].span));
+                    }
+                    Ok(set(self, BuiltinMethod::SetRemove, Ty::Bool))
+                }
+                _ => Err(CompileError::new(format!("remove() is not available on type {}", display_ty(&recv_ty)), span)),
+            },
+            "swap_remove" => {
+                if args.len() != 1 { return Err(CompileError::new("swap_remove(index) takes one argument", span)); }
+                let Ty::Vec(elem) = &peeled else {
+                    return Err(CompileError::new(format!("swap_remove() is only available on Vec<T>, found {}", display_ty(&recv_ty)), span));
+                };
+                if !elem.is_std_value() {
+                    return Err(CompileError::new("swap_remove() on Vec<T> requires a copyable element type in this milestone", span));
+                }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                let ret = (**elem).clone();
+                Ok(set(self, BuiltinMethod::SwapRemove, ret))
+            }
+            "get" => {
+                if args.len() != 1 { return Err(CompileError::new("get(index) takes one argument", span)); }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                match &peeled {
+                    Ty::Deque(elem) => { let ret = (**elem).clone(); Ok(set(self, BuiltinMethod::Get, ret)) }
+                    Ty::Bytes => Ok(set(self, BuiltinMethod::Get, Ty::I64)),
+                    _ => Err(CompileError::new(format!("get() is only available on Deque<T> and Bytes, found {}", display_ty(&recv_ty)), span)),
+                }
+            }
+            "get_or" | "remove_or" => {
+                if args.len() != 2 { return Err(CompileError::new(format!("{name}(key, default) takes two arguments"), span)); }
+                let Ty::HashMap(k, v) = &peeled else {
+                    return Err(CompileError::new(format!("{name}() is only available on HashMap<K, V>, found {}", display_ty(&recv_ty)), span));
+                };
+                let kt = self.check_expr(&args[0], Some(k), false, ctx)?;
+                if !ty_matches(&kt, k) {
+                    return Err(CompileError::new(format!("{name}() key has type {}, expected {}", display_ty(&kt), display_ty(k)), args[0].span));
+                }
+                let vt = self.check_expr(&args[1], Some(v), false, ctx)?;
+                if !ty_matches(&vt, v) {
+                    return Err(CompileError::new(format!("{name}() default has type {}, expected {}", display_ty(&vt), display_ty(v)), args[1].span));
+                }
+                let ret = (**v).clone();
+                if name == "get_or" { Ok(set(self, BuiltinMethod::GetOr, ret)) } else { Ok(set(self, BuiltinMethod::MapRemoveOr, ret)) }
+            }
+            "contains" => {
+                if args.len() != 1 { return Err(CompileError::new("contains(key) takes one argument", span)); }
+                let k = match &peeled {
+                    Ty::HashMap(k, _) | Ty::HashSet(k) => k,
+                    _ => return Err(CompileError::new(format!("contains() is only available on HashMap and HashSet, found {}", display_ty(&recv_ty)), span)),
+                };
+                let kt = self.check_expr(&args[0], Some(k), false, ctx)?;
+                if !ty_matches(&kt, k) {
+                    return Err(CompileError::new(format!("contains() key has type {}, expected {}", display_ty(&kt), display_ty(k)), args[0].span));
+                }
+                Ok(set(self, BuiltinMethod::Contains, Ty::Bool))
+            }
+            "keys_to_vec" | "values_to_vec" => {
+                if !args.is_empty() { return Err(CompileError::new(format!("{name}() takes no arguments"), span)); }
+                let Ty::HashMap(k, v) = &peeled else {
+                    return Err(CompileError::new(format!("{name}() is only available on HashMap<K, V>, found {}", display_ty(&recv_ty)), span));
+                };
+                let ret = Ty::Vec(Box::new(if name == "keys_to_vec" { (**k).clone() } else { (**v).clone() }));
+                let m = if name == "keys_to_vec" { BuiltinMethod::KeysToVec } else { BuiltinMethod::ValuesToVec };
+                Ok(set(self, m, ret))
+            }
+            "to_vec" => {
+                if !args.is_empty() { return Err(CompileError::new("to_vec() takes no arguments", span)); }
+                let elem = match &peeled {
+                    Ty::HashSet(k) | Ty::Deque(k) | Ty::Queue(k) | Ty::PriorityQueue(k) | Ty::LinkedList(k) => (**k).clone(),
+                    _ => return Err(CompileError::new(format!("to_vec() is not available on type {}", display_ty(&recv_ty)), span)),
+                };
+                Ok(set(self, BuiltinMethod::ToVec, Ty::Vec(Box::new(elem))))
+            }
+            "push_back" | "push_front" | "enqueue" => {
+                if args.len() != 1 { return Err(CompileError::new(format!("{name}(value) takes one argument"), span)); }
+                let elem = match &peeled {
+                    Ty::Deque(t) | Ty::LinkedList(t) if name != "enqueue" => (**t).clone(),
+                    Ty::Queue(t) if name == "enqueue" => (**t).clone(),
+                    _ => return Err(CompileError::new(format!("{name}() is not available on type {}", display_ty(&recv_ty)), span)),
+                };
+                let at = self.check_expr(&args[0], Some(&elem), false, ctx)?;
+                if !ty_matches(&at, &elem) {
+                    return Err(CompileError::new(format!("{name}() value has type {}, expected {}", display_ty(&at), display_ty(&elem)), args[0].span));
+                }
+                let m = if name == "push_front" { BuiltinMethod::PushFront } else { BuiltinMethod::PushBack };
+                Ok(set(self, m, Ty::Unit))
+            }
+            "pop_front_or" | "dequeue_or" | "pop_back_or" | "front_or" | "back_or" | "peek_or" => {
+                if args.len() != 1 { return Err(CompileError::new(format!("{name}(default) takes one argument"), span)); }
+                let (elem, m) = match (&peeled, name) {
+                    (Ty::Deque(t) | Ty::LinkedList(t), "pop_front_or") => ((**t).clone(), BuiltinMethod::PopFrontOr),
+                    (Ty::Deque(t) | Ty::LinkedList(t), "pop_back_or") => ((**t).clone(), BuiltinMethod::PopBackOr),
+                    (Ty::Deque(t) | Ty::LinkedList(t) | Ty::Queue(t), "front_or") => ((**t).clone(), BuiltinMethod::FrontOr),
+                    (Ty::Deque(t) | Ty::LinkedList(t), "back_or") => ((**t).clone(), BuiltinMethod::BackOr),
+                    (Ty::Queue(t), "dequeue_or") => ((**t).clone(), BuiltinMethod::PopFrontOr),
+                    (Ty::PriorityQueue(t), "peek_or") => ((**t).clone(), BuiltinMethod::PeekOr),
+                    _ => return Err(CompileError::new(format!("{name}() is not available on type {}", display_ty(&recv_ty)), span)),
+                };
+                let at = self.check_expr(&args[0], Some(&elem), false, ctx)?;
+                if !ty_matches(&at, &elem) {
+                    return Err(CompileError::new(format!("{name}() default has type {}, expected {}", display_ty(&at), display_ty(&elem)), args[0].span));
+                }
+                Ok(set(self, m, elem))
             }
             _ => Err(CompileError::new(format!("unknown method '{name}' on type {}", display_ty(&recv_ty)), span)),
         }
@@ -1690,6 +2098,38 @@ impl Checker {
                 self.expect_arg(args, 2, &elem, ctx)?;
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Write), ret: Ty::Unit });
                 Ok(Ty::Unit)
+            }
+            "upload" | "download" => {
+                if !type_args.is_empty() || args.len() != 2 {
+                    return Err(CompileError::new(format!("gpu.{name}(buffer, collection) expects two arguments and no type arguments"), span));
+                }
+                let bt = self.check_expr(&args[0], None, false, ctx)?;
+                let Ty::GpuBuf(elem) = bt else {
+                    return Err(CompileError::new(format!("gpu.{name} expects a GpuBuf<T> as its first argument, found {}", display_ty(&bt)), args[0].span));
+                };
+                if !is_gpu_elem(&elem) {
+                    return Err(CompileError::new("gpu.upload/gpu.download supports f32 and i32 buffers only", args[0].span));
+                }
+                let at = self.check_expr(&args[1], None, true, ctx)?;
+                let Ty::Ref(inner, mutable) = at else {
+                    return Err(CompileError::new(format!("gpu.{name} expects a collection reference as its second argument"), args[1].span));
+                };
+                if name == "upload" && mutable {
+                    return Err(CompileError::new("gpu.upload requires a shared CPU collection reference (&v)", args[1].span));
+                }
+                if name == "download" && !mutable {
+                    return Err(CompileError::new("gpu.download requires a mutable CPU collection reference (&mut v)", args[1].span));
+                }
+                let cpu_elem = match &*inner {
+                    Ty::Vec(t) | Ty::Array(t, _) => (**t).clone(),
+                    _ => return Err(CompileError::new(format!("gpu.{name} expects a reference to a Vec or array"), args[1].span)),
+                };
+                if cpu_elem != *elem {
+                    return Err(CompileError::new(format!("gpu.{name} element type {} does not match buffer element type {}", display_ty(&cpu_elem), display_ty(&elem)), args[1].span));
+                }
+                let b = if name == "upload" { GpuBuiltin::Upload } else { GpuBuiltin::Download };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(b), ret: Ty::Unit });
+                return Ok(Ty::Unit);
             }
             "sync" => {
                 if !type_args.is_empty() || !args.is_empty() {
@@ -2021,6 +2461,82 @@ impl Checker {
             return Err(CompileError::new(format!("{what} requires numeric elements, found {}", display_ty(&elem)), arg.span));
         }
         Ok(elem)
+    }
+
+
+    fn check_collection_ref(&mut self, arg: &Expr, want_mut: bool, ctx: &mut FnCtx, what: &str, numeric_only: bool) -> Result<Ty, CompileError> {
+        let at = self.check_expr(arg, None, true, ctx)?;
+        let Ty::Ref(inner, mutable) = at else {
+            return Err(CompileError::new(format!("{what} expects a reference to a Vec or array (for example &v)"), arg.span));
+        };
+        if mutable != want_mut {
+            return Err(CompileError::new(
+                if want_mut {
+                    format!("{what} requires a mutable collection reference (&mut)")
+                } else {
+                    format!("{what} requires a shared collection reference (&)")
+                },
+                arg.span,
+            ));
+        }
+        let elem = match &*inner {
+            Ty::Vec(e) => (**e).clone(),
+            Ty::Array(e, _) => (**e).clone(),
+            _ => return Err(CompileError::new(format!("{what} expects a Vec or array, found {}", display_ty(&inner)), arg.span)),
+        };
+        if numeric_only && !par_numeric_elem(&elem) {
+            return Err(CompileError::new(format!("{what} requires numeric elements, found {}", display_ty(&elem)), arg.span));
+        }
+        if !numeric_only && !elem.is_std_value() {
+            return Err(CompileError::new(format!("{what} requires copyable scalar or str elements, found {}", display_ty(&elem)), arg.span));
+        }
+        Ok(elem)
+    }
+
+    fn check_bytes_ref(&mut self, arg: &Expr, ctx: &mut FnCtx, what: &str) -> Result<(), CompileError> {
+        let at = self.check_expr(arg, None, true, ctx)?;
+        let Ty::Ref(inner, mutable) = at else {
+            return Err(CompileError::new(format!("{what} expects a &Bytes reference (for example &b)"), arg.span));
+        };
+        if mutable {
+            return Err(CompileError::new(format!("{what} requires a shared Bytes reference (&)"), arg.span));
+        }
+        if *inner != Ty::Bytes {
+            return Err(CompileError::new(format!("{what} expects &Bytes, found {}", display_ty(&inner)), arg.span));
+        }
+        Ok(())
+    }
+
+    fn two_type_args(&mut self, type_args: &[TypeExpr], expected: Option<&Ty>, ctx: &mut FnCtx, what: &str, span: Span) -> Result<(Ty, Ty), CompileError> {
+        if type_args.len() == 2 {
+            let k = self.resolve_type(&type_args[0], &ctx.type_env, false)?;
+            let v = self.resolve_type(&type_args[1], &ctx.type_env, false)?;
+            return Ok((k, v));
+        }
+        if type_args.is_empty() {
+            if let Some(Ty::HashMap(k, v)) = expected {
+                return Ok(((**k).clone(), (**v).clone()));
+            }
+        }
+        Err(CompileError::new(format!("cannot infer type arguments for {what}; write {what}::<K, V>() or add a type annotation"), span))
+    }
+
+    fn one_type_arg(&mut self, type_args: &[TypeExpr], expected: Option<&Ty>, ctx: &mut FnCtx, what: &str, kind: &str, span: Span) -> Result<Ty, CompileError> {
+        if type_args.len() == 1 {
+            return self.resolve_type(&type_args[0], &ctx.type_env, false);
+        }
+        if !type_args.is_empty() {
+            return Err(CompileError::new(format!("{what} expects one type argument"), span));
+        }
+        let inferred = match (kind, expected) {
+            ("HashSet", Some(Ty::HashSet(k))) => Some((**k).clone()),
+            ("Deque", Some(Ty::Deque(t))) => Some((**t).clone()),
+            ("Queue", Some(Ty::Queue(t))) => Some((**t).clone()),
+            ("PriorityQueue", Some(Ty::PriorityQueue(t))) => Some((**t).clone()),
+            ("LinkedList", Some(Ty::LinkedList(t))) => Some((**t).clone()),
+            _ => None,
+        };
+        inferred.ok_or_else(|| CompileError::new(format!("cannot infer the element type for {what}; write {what}::<T>() or add a type annotation"), span))
     }
 
     fn par_loop_index_is(&self, e: &Expr, loop_bid: BindingId) -> bool {

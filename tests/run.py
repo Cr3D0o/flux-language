@@ -198,6 +198,9 @@ def main():
         ("repeated_spawn.flux", "40000"),
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),
         ("concurrency_channels_matmul.flux", "17171200\n16770000\n203998000\n203998000\n100\n33"),
+        ("stdlib_collections.flux", "251\ntrue\n84\n167\ntrue\n0\ntrue\n137\n9316\n102476\n137\n137\n0\ntrue\n38\n-1\n2\n2\n4\n4\n3\n98\n2\nscope-dropped\n3\n3\n-1\ntrue\n2\n0\n2\n2\nuno\ntwo\nnone\ntwo\nnone\n1\n2\n30\n20\ntrue\n20\nfalse\n2\ntrue\ntrue\ntrue\nfalse\n1\n181\n16290\n90\ntrue\ntrue\ntrue\n50\n119\n49\n100\n20\n190\n50\n119\n100\n20\n49\n925\n25\ntrue\n42\n43\n44\n45\n9\n9\n27\n20\n190\n27\n20\n109\n1521\n777\n8\n-50\ntrue\n73\n123\n124\n-1.25\n-1.25\n0\n3.5\n1\n9223372036854775808\n18446744073709551615\n150\n149\n148\n8760\n70\n69\n68\n5\n6\n0\n79\n80\ntrue\na\nc\nb\n!\n0\n300\n0\n7\n249\n45\n257\n0\n257\ntrue"),
+        ("stdlib_algorithms.flux", "true\n-8\n-2\n17\n7\n1\n2\n3\n9\n1\n2\n9\n0\n1\n42\n18446744073709551615\n-100\n-1\n7\n2\n2\n9\n-2\n-0\n3.5\n-1\n0\n-0\n2\n4\nNaN\ntrue\n-3\ntrue\n-2.5\n1.5\ntrue\n-48\n48\n0\n5\n3\n-1\n-1\n-1\n-1\ntrue\n2\n-1\ntrue\n5\n5\n1\n2\n3\n1\n5\n0\n1\n4\n4\ntrue\ntrue\ntrue\n10\n90\n80\n8\n999\n9\n888\n999\n0\n10\n10\n7\n3\n30\n3\ntrue\ntrue\n-7\n5\ntrue\ntrue\ntrue\ntrue\n11\nhello world\n0\ntrue\ntrue\n1\ntrue\nx\n9\n49\n57\n3421780262\n0\n0\n0\n10\n3\n97\n4\n98\n20\ntrue\n6\n255\n255\n90\n600\ntrue\n2840928002\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue"),
+        ("stdlib_numeric.flux", "36\n4.5\n5.25\n2.29128784747792\n1\n8\n120\n7.5\n6\n42.5\n42.5\n0\n0\n42.5\n42.5\n2.75\n0.6875\n-2.5\n4\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n24994.75\n62497.375\ntrue\n68744.53125\n-1.5\n2.5\n175000\n175000\ntrue\n175000\n175000\ntrue\n875000\n36\n120\n1\n8\ntrue\n5.25\n7\n5.5\n-10\ntrue\n2.28125\n1.6875\ntrue\n5.25\n7"),
     )
     for name, expected in runtime_expected:
         r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
@@ -282,12 +285,110 @@ def main():
                     print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
         else:
             print("SKIP concurrency runtime ASAN/UBSAN (sanitizer unavailable)")
+    # Part 8 standard library runtime harness: model-checked randomised
+    # operations, ownership/leak checks, allocation-failure injection,
+    # allocator sanitizers and concurrent independent collections/reductions.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        harness = td / "stdlib_runtime_safety"
+        common = [
+            "clang", "-O2", "-std=c11", "-DFLUX_RUNTIME_TEST", "-pthread",
+            str(ROOT / "runtime" / "flux_rt.c"),
+            str(ROOT / "runtime" / "flux_std.c"),
+            str(ROOT / "tests" / "runtime" / "stdlib_runtime_safety.c"),
+            "-o", str(harness), "-lm",
+        ]
+        rb = run(common)
+        modes = ("basic", "alloc", "threads")
+        if rb.returncode == 0:
+            for mode in modes:
+                rr = run([str(harness), mode])
+                ok = rr.returncode == 0 and rr.stdout.strip() == f"stdlib-runtime-{mode}-ok"
+                print(f"{'PASS' if ok else 'FAIL'} stdlib runtime {mode}")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+        else:
+            print("FAIL stdlib runtime harness build")
+            failures += 1
+            print("  ", rb.stderr[:800])
+        asan = td / "stdlib_runtime_safety_asan"
+        rb = run([
+            "clang", "-O1", "-g", "-std=c11", "-DFLUX_RUNTIME_TEST",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-pthread",
+            str(ROOT / "runtime" / "flux_rt.c"),
+            str(ROOT / "runtime" / "flux_std.c"),
+            str(ROOT / "tests" / "runtime" / "stdlib_runtime_safety.c"),
+            "-o", str(asan), "-lm",
+        ])
+        if rb.returncode == 0:
+            env = dict(os.environ)
+            env["ASAN_OPTIONS"] = "detect_leaks=0"
+            for mode in modes:
+                rr = run([str(asan), mode], env=env)
+                ok = rr.returncode == 0 and rr.stdout.strip() == f"stdlib-runtime-{mode}-ok"
+                print(f"{'PASS' if ok else 'FAIL'} stdlib runtime ASAN/UBSAN {mode}")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+        else:
+            print("SKIP stdlib runtime ASAN/UBSAN (sanitizer unavailable)")
+        tsan = td / "stdlib_runtime_safety_tsan"
+        rb = run([
+            "clang", "-O1", "-g", "-std=c11", "-DFLUX_RUNTIME_TEST",
+            "-fsanitize=thread", "-pthread",
+            str(ROOT / "runtime" / "flux_rt.c"),
+            str(ROOT / "runtime" / "flux_std.c"),
+            str(ROOT / "tests" / "runtime" / "stdlib_runtime_safety.c"),
+            "-o", str(tsan), "-lm",
+        ])
+        if rb.returncode == 0:
+            env = dict(os.environ)
+            env["TSAN_OPTIONS"] = "halt_on_error=1 second_deadlock_stack=1"
+            for mode in modes:
+                rr = run([str(tsan), mode], env=env)
+                ok = rr.returncode == 0 and rr.stdout.strip() == f"stdlib-runtime-{mode}-ok"
+                print(f"{'PASS' if ok else 'FAIL'} stdlib runtime TSAN {mode}")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+        else:
+            print("SKIP stdlib runtime TSAN (thread sanitizer unavailable)")
+        if sys.platform == "darwin" and shutil.which("leaks"):
+            col_exe = td / "stdlib_collections"
+            bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "stdlib_collections.flux"), "-o", str(col_exe)])
+            if bb.returncode == 0 and col_exe.exists():
+                rl = run(["leaks", "--atExit", "--", str(col_exe)])
+                text = rl.stdout + rl.stderr
+                ok = "0 leaks for 0 total leaked bytes" in text
+                print(f"{'PASS' if ok else 'FAIL'} stdlib runtime ownership leak check (leaks)")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rl.returncode, text[-800:])
+            else:
+                print("SKIP stdlib runtime ownership leak check (build failed)")
     for name, msg in (
         ("par_bounds_fail.flux", "bounds check failed"),
         ("par_matmul_len_fail.flux", "parallel matrix length mismatch"),
         ("bad_channel_handle.flux", "invalid channel handle"),
         ("bad_channel_closed.flux", "invalid or closed channel handle"),
         ("bad_channel_closed_buffered.flux", "invalid or closed channel handle"),
+        ("stdlib_deque_get_oob.flux", "bounds check failed"),
+        ("stdlib_bytes_get_oob.flux", "bounds check failed"),
+        ("stdlib_vec_insert_oob.flux", "bounds check failed"),
+        ("stdlib_vec_remove_oob.flux", "bounds check failed"),
+        ("stdlib_vec_swap_remove_oob.flux", "bounds check failed"),
+        ("stdlib_rle_odd.flux", "invalid RLE data: truncated block"),
+        ("stdlib_rle_zero.flux", "invalid RLE data: zero run length"),
+        ("stdlib_map_reserve_overflow.flux", "hash map capacity overflow"),
+        ("stdlib_vec_reserve_overflow.flux", "vector capacity overflow"),
+        ("stdlib_deque_capacity_overflow.flux", "deque capacity overflow"),
+        ("stdlib_dot_len_mismatch.flux", "dot product length mismatch"),
+        ("stdlib_par_dot_len_mismatch.flux", "dot product length mismatch"),
+        ("stdlib_mean_empty.flux", "mean of empty collection"),
+        ("stdlib_min_empty.flux", "min of empty collection"),
+        ("stdlib_par_min_empty.flux", "min of empty collection"),
+        ("stdlib_matmul_len_fail.flux", "matrix length mismatch"),
     ):
         r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
         ok = r.returncode != 0 and msg in r.stderr
@@ -720,6 +821,7 @@ def main():
             ("tests/runtime/sched_cpu_only.flux", {"FLUX_DISABLE_GPU": "1"},
              "nogpu\nfalse\ntrue\ntrue\n5\n0\n5\n0\n4\n0\n6\n0\n32\n0\n131072\n0\ntrue\n0\n5\n0\n0\n0\ntrue\n0"),
             ("tests/runtime/gpu_float_div.flux", None, "true\ntrue\ntrue"),
+            ("tests/runtime/gpu_upload.flux", None, "true\n2.5\n3.5\n4.5\ntrue\n4\n5\n9\n-6\n100\n200"),
         )
         for rel, extra_env, expected in gpu_tests:
             env = None
@@ -739,6 +841,16 @@ def main():
             r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
             ok = r.returncode != 0 and msg in r.stderr
             print(f"{'PASS' if ok else 'FAIL'} runtime-fail {name}")
+            if not ok:
+                failures += 1
+                print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+        for name, msg in (
+            ("gpu_upload_mismatch.flux", "GPU upload length"),
+            ("gpu_download_mismatch.flux", "GPU download length"),
+        ):
+            r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
+            ok = r.returncode != 0 and msg in r.stderr
+            print(f"{'PASS' if ok else 'FAIL'} runtime-fail {name}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'no diagnostic'}")
             if not ok:
                 failures += 1
                 print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
@@ -770,6 +882,7 @@ def main():
         ("tests/runtime/gpu_div_guard_order.flux", expected_div),
         ("tests/runtime/gpu_float_div.flux", "true\ntrue\ntrue"),
         ("tests/runtime/gpu_reuse.flux", "1560"),
+        ("tests/runtime/gpu_upload.flux", "true\n2.5\n3.5\n4.5\ntrue\n4\n5\n9\n-6\n100\n200"),
     )
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
@@ -807,6 +920,13 @@ def main():
                     print("  ", detail)
             for rel in ("tests/runtime/gpu_read_oob.flux", "tests/runtime/gpu_zero_read.flux"):
                 ok, detail = run_backend_program(td, rel, "vulkan", "", clean, expect_fail_msg="out of bounds")
+                print(f"{'PASS' if ok else 'FAIL'} runtime-fail {Path(rel).name} (Vulkan backend)")
+                if not ok:
+                    failures += 1
+                    print("  ", detail)
+            for rel, msg in (("tests/runtime/gpu_upload_mismatch.flux", "GPU upload length"),
+                             ("tests/runtime/gpu_download_mismatch.flux", "GPU download length")):
+                ok, detail = run_backend_program(td, rel, "vulkan", "", clean, expect_fail_msg=msg)
                 print(f"{'PASS' if ok else 'FAIL'} runtime-fail {Path(rel).name} (Vulkan backend)")
                 if not ok:
                     failures += 1
@@ -895,6 +1015,13 @@ def main():
                         print("  ", detail)
                 for rel in ("tests/runtime/gpu_read_oob.flux", "tests/runtime/gpu_zero_read.flux"):
                     ok, detail = run_backend_program(td, rel, backend, "", clean, expect_fail_msg="out of bounds")
+                    print(f"{'PASS' if ok else 'FAIL'} runtime-fail {Path(rel).name} ({label} backend)")
+                    if not ok:
+                        failures += 1
+                        print("  ", detail)
+                for rel, msg in (("tests/runtime/gpu_upload_mismatch.flux", "GPU upload length"),
+                                 ("tests/runtime/gpu_download_mismatch.flux", "GPU download length")):
+                    ok, detail = run_backend_program(td, rel, backend, "", clean, expect_fail_msg=msg)
                     print(f"{'PASS' if ok else 'FAIL'} runtime-fail {Path(rel).name} ({label} backend)")
                     if not ok:
                         failures += 1

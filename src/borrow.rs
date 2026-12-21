@@ -430,6 +430,55 @@ impl<'a> BorrowChecker<'a> {
                     state.pop_scope();
                     Ok(())
                 }
+                Builtin::Sort | Builtin::SortUnstable | Builtin::Dedup => {
+                    state.push_scope();
+                    if let Some(a) = args.first() {
+                        self.check_ref_arg(a, true, state, report, fn_name)?;
+                    }
+                    state.pop_scope();
+                    Ok(())
+                }
+                Builtin::BinarySearch => {
+                    state.push_scope();
+                    if let Some(a) = args.first() {
+                        self.check_ref_arg(a, false, state, report, fn_name)?;
+                    }
+                    if let Some(a) = args.get(1) {
+                        self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                    }
+                    state.pop_scope();
+                    Ok(())
+                }
+                Builtin::SumF64 | Builtin::SumF32 | Builtin::MeanF64 | Builtin::VarianceF64
+                | Builtin::StddevF64 | Builtin::MinF64 | Builtin::MaxF64
+                | Builtin::ParSumF64 | Builtin::ParSumF32 | Builtin::ParMinF64 | Builtin::ParMaxF64
+                | Builtin::RleEncode | Builtin::RleDecode | Builtin::Crc32 => {
+                    state.push_scope();
+                    if let Some(a) = args.first() {
+                        self.check_ref_arg(a, false, state, report, fn_name)?;
+                    }
+                    state.pop_scope();
+                    Ok(())
+                }
+                Builtin::DotF64 | Builtin::DotF32 | Builtin::ParDotF64 | Builtin::ParDotF32 => {
+                    state.push_scope();
+                    for a in args.iter() {
+                        self.check_ref_arg(a, false, state, report, fn_name)?;
+                    }
+                    state.pop_scope();
+                    Ok(())
+                }
+                Builtin::MatmulF64 | Builtin::MatmulF32 => {
+                    if let Some(a) = args.get(3) {
+                        self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                    }
+                    state.push_scope();
+                    for (i, a) in args.iter().take(3).enumerate() {
+                        self.check_ref_arg(a, i == 0, state, report, fn_name)?;
+                    }
+                    state.pop_scope();
+                    Ok(())
+                }
                 _ => {
                     for a in args {
                         self.check_expr(a, Mode::Value, state, report, fn_name)?;
@@ -457,10 +506,23 @@ impl<'a> BorrowChecker<'a> {
         let info = self.prog.call_info.get(&e.id).cloned().unwrap_or(CallInfo { kind: CallKind::Method(BuiltinMethod::Len), ret: Ty::Unit });
         let CallKind::Method(m) = info.kind else { return Ok(()) };
         match m {
-            BuiltinMethod::Len | BuiltinMethod::ToString => {
+            BuiltinMethod::Len | BuiltinMethod::ToString | BuiltinMethod::Capacity
+            | BuiltinMethod::IsEmpty | BuiltinMethod::Get | BuiltinMethod::GetOr
+            | BuiltinMethod::Contains | BuiltinMethod::KeysToVec | BuiltinMethod::ValuesToVec
+            | BuiltinMethod::ToVec | BuiltinMethod::FrontOr | BuiltinMethod::BackOr
+            | BuiltinMethod::PeekOr => {
+                for a in args {
+                    self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                }
                 self.check_receiver(receiver, Access::Read, state, report, fn_name)
             }
-            BuiltinMethod::Push | BuiltinMethod::PushStr => {
+            BuiltinMethod::Push | BuiltinMethod::PushStr | BuiltinMethod::Clear
+            | BuiltinMethod::Truncate | BuiltinMethod::Reserve | BuiltinMethod::ShrinkToFit
+            | BuiltinMethod::PopOr | BuiltinMethod::InsertAt | BuiltinMethod::RemoveAt
+            | BuiltinMethod::SwapRemove | BuiltinMethod::PushByte | BuiltinMethod::PushBack
+            | BuiltinMethod::PushFront | BuiltinMethod::PopFrontOr | BuiltinMethod::PopBackOr
+            | BuiltinMethod::MapInsert | BuiltinMethod::MapRemoveOr | BuiltinMethod::SetInsert
+            | BuiltinMethod::SetRemove => {
                 // Arguments are evaluated before the call's mutable borrow of
                 // the receiver (two-phase style), so v.push(v.len()) is valid.
                 for a in args {
@@ -507,6 +569,28 @@ impl<'a> BorrowChecker<'a> {
                 if let Some(buf) = args.first() {
                     self.check_receiver(buf, Access::Mutate, state, report, fn_name)?;
                 }
+                Ok(())
+            }
+            GpuBuiltin::Upload => {
+                if let Some(buf) = args.first() {
+                    self.check_receiver(buf, Access::Mutate, state, report, fn_name)?;
+                }
+                state.push_scope();
+                if let Some(src) = args.get(1) {
+                    self.check_ref_arg(src, false, state, report, fn_name)?;
+                }
+                state.pop_scope();
+                Ok(())
+            }
+            GpuBuiltin::Download => {
+                if let Some(buf) = args.first() {
+                    self.check_receiver(buf, Access::Read, state, report, fn_name)?;
+                }
+                state.push_scope();
+                if let Some(dst) = args.get(1) {
+                    self.check_ref_arg(dst, true, state, report, fn_name)?;
+                }
+                state.pop_scope();
                 Ok(())
             }
             GpuBuiltin::Launch | GpuBuiltin::LaunchThreads | GpuBuiltin::LaunchAsync | GpuBuiltin::LaunchAsyncThreads => {

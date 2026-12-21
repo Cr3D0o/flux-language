@@ -877,6 +877,36 @@ static void cuda_write_f64(long handle, uint64_t index, double value) {
     if (r != 0) cuda_fail("CUDA write failed: %s", cu_err(r));
 }
 
+static void cuda_upload(long handle, const void *src, uint64_t count, uint64_t elem_size) {
+    pthread_mutex_lock(&g_lock);
+    CudaBuf *b = decode_locked(handle, NULL);
+    if (!b) { pthread_mutex_unlock(&g_lock); cuda_fail("invalid GPU buffer handle"); return; }
+    if (elem_size != 4 || count != b->count || count * elem_size != b->bytes) {
+        pthread_mutex_unlock(&g_lock); cuda_fail("GPU upload length or element size mismatch"); return;
+    }
+    if (b->bytes > 0) {
+        cuda_sync_locked();
+        CUresult r = g_cu.cuMemcpyHtoD(b->ptr, src, (size_t)b->bytes);
+        if (r != 0) { pthread_mutex_unlock(&g_lock); cuda_fail("CUDA upload failed: %s", cu_err(r)); return; }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void cuda_download(long handle, void *dst, uint64_t count, uint64_t elem_size) {
+    pthread_mutex_lock(&g_lock);
+    CudaBuf *b = decode_locked(handle, NULL);
+    if (!b) { pthread_mutex_unlock(&g_lock); cuda_fail("invalid GPU buffer handle"); return; }
+    if (elem_size != 4 || count != b->count || count * elem_size != b->bytes) {
+        pthread_mutex_unlock(&g_lock); cuda_fail("GPU download length or element size mismatch"); return;
+    }
+    if (b->bytes > 0) {
+        cuda_sync_locked();
+        CUresult r = g_cu.cuMemcpyDtoH(dst, b->ptr, (size_t)b->bytes);
+        if (r != 0) { pthread_mutex_unlock(&g_lock); cuda_fail("CUDA download failed: %s", cu_err(r)); return; }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void cuda_launch(int kernel_id, const long *handles, int nbufs,
                         const uint64_t *slots, int nslots, long grid, long group) {
     pthread_mutex_lock(&g_lock);
@@ -1229,6 +1259,8 @@ const FluxGpuBackendOps flux_gpu_backend_cuda_ops = {
     .write_f64 = cuda_write_f64,
     .write_i32 = cuda_write_i32,
     .write_u32 = cuda_write_u32,
+    .upload = cuda_upload,
+    .download = cuda_download,
     .launch = cuda_launch,
     .sync = cuda_sync,
     .submit = cuda_submit,
