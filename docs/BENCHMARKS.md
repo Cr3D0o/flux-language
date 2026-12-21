@@ -1,11 +1,12 @@
 # FLUX Benchmarks
 
-All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the latest run is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json). Re-run with:
+All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the latest (Part 2 memory) run is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json), with snapshots at [part1.json](../benchmarks/results/part1.json) and the pre-optimisation baseline [part2_baseline.json](../benchmarks/results/part2_baseline.json). GPU measurements are in [gpu_memory.json](../benchmarks/results/gpu_memory.json). Re-run with:
 
 ```sh
 cargo build --release
 python3 benchmarks/run.py
 ./target/release/fluxc run benchmarks/gpu_bandwidth.flux
+./target/release/fluxc run benchmarks/gpu_alloc.flux
 ```
 
 ## Environment
@@ -18,7 +19,7 @@ python3 benchmarks/run.py
 | Optimization | FLUX: own `--opt 2` pipeline + `clang -O2`; Rust: `rustc -O`; C: `clang -O2 -lm`; C++: `clang++ -O2 -std=c++17 -lm` |
 | Date | December 20, 2026 |
 
-The machine was not isolated: other desktop processes, power management, and thermal state add noise. Each benchmark runs one warm-up execution, then records the full process wall-clock time for 5 runs (`fib`, `matmul`, `array_sum`, `mem_stream`) or 7 runs (`sieve`, `par_sum`); the table reports the median. Every variant must print the same verified output; a mismatch fails the run after timing. Peak RSS is measured for one execution with `/usr/bin/time -l` (reported below in MB = 10^6 bytes). Compile time is one measured build of source to native binary, including driver process startup and linking; it excludes the one-time `cargo build --release` of the compiler itself.
+The machine was not isolated: other desktop processes, power management, and thermal state add noise. Each benchmark runs one warm-up execution, then records the full process wall-clock time for 5 runs (`fib`, `matmul`, `array_sum`, `mem_stream`, `vec_grow`, `str_build`) or 7 runs (`sieve`, `par_sum`, `alloc_churn`); the table reports the median. Every variant must print the same verified output; a mismatch fails the run after timing. Peak RSS is measured for one execution with `/usr/bin/time -l` (reported below in MB = 10^6 bytes). Compile time is one measured build of source to native binary, including driver process startup and linking; it excludes the one-time `cargo build --release` of the compiler itself. On macOS, a separate one-shot run under the interposer `benchmarks/mem_track.c` records process-wide allocation and copy counts; the interposer is not present in timing runs.
 
 CPU utilisation is measured around each timed run with `resource.getrusage(resource.RUSAGE_CHILDREN)`: the delta of child user+system CPU time is divided by the wall time. This includes process startup and, for `par_sum`, worker-thread creation. Values above 100% mean multiple threads were running; it is not a percentage of the machine's 8 cores.
 
@@ -30,10 +31,15 @@ CPU utilisation is measured around each timed run with `resource.getrusage(resou
 - **array_sum**: a fixed `[i64; 4096]` array initialized with `((i * 17 + 3) % 97)`; 2000 passes each update `a[i] = (a[i] * 3 + pass) & 1023` and sum all 4096 elements. Prints `4192777152`. Tests stack-array indexing, a read-modify-write loop, and integer reduction.
 - **mem_stream**: three `Vec<f64>`/`std::vector<double>`/`malloc` buffers of 4,000,000 elements each (about 96 MB total), initialized to `a[i] = (i % 1024) * 0.5`, `b[i] = 1.0`, `c[i] = 0.0`; 10 passes of `c[i] += a[i] + b[i]`. Prints `10` and `1285` (first and last element truncated to integers). Tests streaming memory traffic over 1.28 GB of logical element traffic (4,000,000 elements × 8 bytes × 4 accesses × 10 passes) and bounds-checked `Vec` loops.
 - **par_sum**: 8 independent tasks, each running 4,000,000 steps of `x = (x * 1103515245 + 12345) & 2147483647; s += x & 1023` and combining the sums. FLUX uses `spawn`/`join` on its 8-worker work-stealing pthread pool; Rust uses 8 `std::thread`s; C uses 8 pthreads; C++ uses 8 `std::async(std::launch::async)` tasks. Prints `16367997952`. Tests parallel execution and task startup/join overhead. The M3 has 4 performance + 4 efficiency cores and each task is short (~4 ms of CPU), so observed average utilisation is about 370–420% for every language, not 800%: the four performance cores finish first and process startup/scheduling keeps the average below 8 cores.
+- **vec_grow**: push 4,000,000 `i64` values into a growable vector (FLUX `Vec<T>`, Rust `Vec<T>`, C `realloc`-grown array, C++ `std::vector<i64>`) starting with no reserved capacity; each value is `3*i + 1`. Prints the sum `23999998000000` and length `4000000`. Tests capacity doubling, growth copies, peak memory, and reuse of the old buffer.
+- **str_build**: start with an empty `String`/`std::string` and append the 8-byte text `abcdefgh` 200,000 times (1,600,000 bytes total). Prints the length `1600000`. Tests string growth and the extra copy on each append.
+- **alloc_churn**: 500,000 iterations, each creating an 8-element `i64` vector with capacity 8, filling `v[j] = k + j`, reading `v[0] + v[7]`, and dropping the vector. Prints `250003000000`. Tests repeated heap allocation/free without growth.
 
 FLUX/Rust/C++ variants use their language's safe/indexed vector API (`Vec<T>` / `std::vector::operator[]`, which does not check in C++); C uses raw `malloc` arrays. FLUX `Vec` indexing and Rust slice/Vec indexing include bounds checks; C and C++ do not.
 
-## CPU results (latest run)
+## Part 1 CPU results (commit `1b57cab`)
+
+The tables in this section are preserved from the Part 1 CPU pass (`part1.json`). The Part 2 memory pass did not change the optimizer or CPU code generation; final Part 2 wall times are in the next section and moved only within normal run-to-run noise.
 
 Median wall time in milliseconds (lower is better):
 
@@ -130,23 +136,131 @@ The measured facts:
 - Peak RSS is close across languages and dominated by the data structure size; FLUX is slightly lower than Rust on every benchmark.
 - **Not claimed:** FLUX does not beat Rust overall. In the latest run it is at parity or ahead on `fib`, `sieve`, `matmul`, `mem_stream`, and `par_sum`, and 2% behind on `array_sum`; C is still fastest on `sieve`, `array_sum`, and `mem_stream`. Remaining work is tracked in [ROADMAP.md](ROADMAP.md).
 
+## Part 2 memory optimisation (final run)
+
+### Measurement method
+
+`benchmarks/mem_track.c` is a macOS dyld-interposed dylib built by `benchmarks/run.py` and injected into one separate run of each compiled binary (never into timing runs). The runner checks that the interposed run prints the same verified output as the timing runs. The interposer counts process-wide calls to `malloc`, `calloc`, `realloc`, `free`, `posix_memalign`, `memcpy` and `memmove`, plus requested bytes; it writes JSON when `MEMTRACK_OUT` is set. Definitions used below:
+
+- `allocation_events = alloc_calls + realloc_calls` (includes `posix_memalign` calls, reported separately as `memalign_calls`).
+- `allocation_bytes_total = alloc_bytes + realloc_bytes` (total requested bytes, not peak live bytes; peak live bytes are shown by peak RSS).
+- `copy_bytes_total = copied_bytes`, the bytes passed to libc `memcpy`/`memmove`. `realloc_moved_bytes` is a separate diagnostic that compares pointers and usable sizes across `realloc`; it is **not** added because libc `realloc` can call the interposed `memmove` when it moves a block.
+- Counts include process startup: 55 allocation events (52 `malloc`/`calloc` calls plus 3 `posix_memalign` calls) totaling about 0.02 MB and about 2 KB of startup copies for a minimal CPU-only binary. FLUX user allocations are on top of that.
+- Compiler-inlined copies (for example Rust/C copying an 8-byte string append as a load/store) are not visible to the interposer. FLUX's `String::push_str` calls the C runtime, whose variable-length `memcpy` is visible; this is why FLUX `str_build` reports 1.67 MB of copies while Rust/C report 0.07 MB of `realloc` movement only. The actual 1.60 MB of append writes happen in all languages; the meaningful change is the growth-copy volume.
+
+### Final wall time and memory comparison
+
+Median wall time in milliseconds (final Part 2 run, `latest.json`):
+
+| Benchmark | FLUX | Rust | C | C++ |
+|---|---:|---:|---:|---:|
+| `fib(38)` | 101.57 | 101.14 | 104.20 | 104.70 |
+| Sieve (5,000,000) | 17.47 | 19.58 | 16.69 | 16.61 |
+| Matmul (256×256 `f64`) | 6.67 | 6.89 | 6.44 | 6.74 |
+| `array_sum` (4096 × 2000) | 7.00 | 6.77 | 6.53 | 6.29 |
+| `mem_stream` (3 × 4M × 10) | 32.69 | 35.35 | 29.53 | 40.60 |
+| `par_sum` (8 tasks × 4M) | 8.39 | 10.19 | 8.12 | 8.11 |
+| `vec_grow` (4M pushes) | 7.30 | 14.19 | 7.55 | 13.36 |
+| `str_build` (200k × 8 bytes) | 5.67 | 4.13 | 3.50 | 5.25 |
+| `alloc_churn` (500k cycles) | 13.42 | 12.60 | 11.59 | 12.98 |
+
+Peak RSS (MB, 10^6 bytes) and process-wide allocation events (final run):
+
+| Benchmark | FLUX RSS | Rust RSS | C RSS | C++ RSS | FLUX allocs | Rust allocs | C allocs | C++ allocs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fib` | 1.69 | 1.87 | 1.65 | 1.65 | 55 | 60 | 55 | 55 |
+| `sieve` | 21.71 | 21.89 | 21.69 | 21.69 | 56 | 61 | 56 | 56 |
+| `matmul` | 3.29 | 3.46 | 3.28 | 3.26 | 58 | 63 | 58 | 58 |
+| `array_sum` | 1.70 | 1.88 | 1.67 | 1.69 | 55 | 60 | 55 | 55 |
+| `mem_stream` | 97.78 | 97.99 | 97.75 | 97.76 | 58 | 63 | 58 | 58 |
+| `par_sum` | 1.95 | 2.03 | 1.77 | 1.84 | 72 | 130 | 55 | 87 |
+| `vec_grow` | 35.90 | 36.09 | 35.90 | 67.34 | 76 | 81 | 76 | 78 |
+| `str_build` | 3.39 | 3.57 | 3.38 | 6.52 | 73 | 79 | 73 | 72 |
+| `alloc_churn` | 1.69 | 1.85 | 1.69 | 1.69 | 500,055 | 500,060 | 500,055 | 500,055 |
+
+Detailed memory-heavy results (final run; `alloc bytes` and `copy bytes` in MB; copy bytes are libc-observed `memcpy`/`memmove` bytes):
+
+| Benchmark | Lang | Median ms | Peak RSS MB | Alloc events | Alloc bytes MB | Copy bytes MB (libc-observed) | Realloc calls | Memalign calls |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `vec_grow` | FLUX | 7.30 | 35.90 | 76 | 67.13 | 2.17 | 21 | 3 |
+| `vec_grow` | Rust | 14.19 | 36.09 | 81 | 67.12 | 2.17 | 20 | 3 |
+| `vec_grow` | C | 7.55 | 35.90 | 76 | 67.13 | 2.17 | 21 | 3 |
+| `vec_grow` | C++ | 13.36 | 67.34 | 78 | 67.13 | 33.56 | 0 | 3 |
+| `str_build` | FLUX | 5.67 | 3.39 | 73 | 4.22 | 1.67 | 18 | 3 |
+| `str_build` | Rust | 4.13 | 3.57 | 79 | 4.20 | 0.07 | 18 | 3 |
+| `str_build` | C | 3.50 | 3.38 | 73 | 4.22 | 0.07 | 18 | 3 |
+| `str_build` | C++ | 5.25 | 6.52 | 72 | 6.31 | 4.75 | 0 | 3 |
+| `alloc_churn` | FLUX | 13.42 | 1.69 | 500,055 | 32.02 | 0.00 | 0 | 3 |
+| `alloc_churn` | Rust | 12.60 | 1.85 | 500,060 | 32.01 | 0.00 | 0 | 3 |
+| `alloc_churn` | C | 11.59 | 1.69 | 500,055 | 32.02 | 0.00 | 0 | 3 |
+| `alloc_churn` | C++ | 12.98 | 1.69 | 500,055 | 32.02 | 0.00 | 0 | 3 |
+| `par_sum` | FLUX | 8.39 | 1.95 | 72 | 0.02 | 0.00 | 0 | 3 |
+| `par_sum` | Rust | 10.19 | 2.03 | 130 | 0.01 | 0.01 | 1 | 5 |
+| `par_sum` | C | 8.12 | 1.77 | 55 | 0.02 | 0.00 | 0 | 3 |
+| `par_sum` | C++ | 8.11 | 1.84 | 87 | 0.02 | 0.00 | 0 | 3 |
+
+### FLUX before and after the memory pass
+
+Baseline is `part2_baseline.json` on the unchanged Part 1 runtime; final is `latest.json`. The two are separate full-suite runs, so absolute timings carry the same 10–30% variance; memory and allocation counts are deterministic.
+
+| Benchmark | Time ms (before → after) | Peak RSS MB (before → after) | Alloc events (before → after) | Copy bytes MB (before → after) | Realloc calls | Memalign calls |
+|---|---|---|---|---|---|---|
+| `vec_grow` | 9.86 → 7.30 | 67.49 → 35.90 | 76 → 76 | 33.56 → 2.17 | 0 → 21 | 24 → 3 |
+| `str_build` | 5.55 → 5.67 | 5.57 → 3.39 | 73 → 73 | 3.70 → 1.67 | 0 → 18 | 21 → 3 |
+| `alloc_churn` | 15.72 → 13.42 | 1.72 → 1.69 | 500,055 → 500,055 | 0.00 → 0.00 | 0 → 0 | 500,003 → 3 |
+| `par_sum` | 8.61 → 8.39 | 1.95 → 1.95 | 88 → 72 | 0.00 → 0.00 | 0 → 0 | 3 → 3 |
+
+The original six workloads kept the same allocations and peak RSS except `par_sum` (8 tasks × two fewer allocations each). `fib`, `sieve`, `matmul`, `array_sum` and `mem_stream` show only startup allocations plus their data buffers; FLUX scalar/array loops make no heap allocations.
+
+Allocation frequency and copy bandwidth for FLUX (from `allocation_events_per_s` and `copy_bytes_per_s`; baseline → final):
+
+| Benchmark | Allocation events/s | Copy bandwidth MB/s |
+|---|---:|---:|
+| `vec_grow` | 7,709 → 10,408 | 3,404 → 297 |
+| `str_build` | 13,148 → 12,880 | 666 → 294 |
+| `alloc_churn` | 31,817,537 → 37,266,782 | 0.15 → 0.17 (startup only) |
+| `par_sum` | 10,222 → 8,577 | 0.28 → 0.29 (startup only) |
+
+The lower copy bandwidth on `vec_grow` is the expected result of copying far fewer bytes (33.56 → 2.17 MB); it is not a slower copy loop. `alloc_churn` reaches 37.3 million allocation events/s in the final run, close to C's 43.1 million/s (the raw JSON has per-language `allocation_events_per_s` and `copy_bytes_per_s` for all nine workloads). For the streaming workload, logical traffic is 1.28 GB per run (3 buffers × 4,000,000 × 8 bytes × 4 accesses × 10 passes); final median effective bandwidth is 39.16 GB/s for FLUX, 36.21 GB/s for Rust, 43.35 GB/s for C, and 31.52 GB/s for C++ (32.69/35.35/29.53/40.60 ms medians).
+
+### What was implemented and the evidence
+
+1. **Normal libc allocation fast path.** `__flux_alloc` now calls `malloc` when the requested alignment is at most `_Alignof(max_align_t)` (all FLUX scalar/aggregate alignments in layout are ≤ 8) and keeps `posix_memalign` for larger alignments. `__flux_realloc` calls libc `realloc` on the same condition, which grows or shrinks in place and copies only when it must; larger alignments keep the allocate-copy-free fallback. Evidence: `vec_grow` peak RSS 67.49 → 35.90 MB (matching Rust/C 35.90–36.09 MB vs baseline FLUX and C++ 67.3 MB), copy volume 33.56 → 2.17 MB, realloc calls 0 → 21, time 9.86 → 7.30 ms (C 7.55 ms, Rust 14.19 ms in the final run). `alloc_churn` went from 500,003 `posix_memalign` calls to 3 (startup only), with all 500,055 required allocations still present and time 15.72 → 13.42 ms (close to Rust 12.60 ms; C 11.59 ms). `vec_grow` peak RSS now matches C and Rust; the old `posix_memalign`-always path was the measured cause of the 2× RSS and 15× copy gap.
+2. **In-place string growth with overflow check.** `flux_string_reserve` now checks `len + extra + 1` for overflow and grows through `__flux_realloc` (copying only live bytes including the NUL in the large-alignment fallback) instead of allocating a new buffer, copying and freeing on every growth. Evidence: `str_build` peak RSS 5.57 → 3.39 MB (matches C 3.38 MB, below Rust 3.57 MB; baseline C++ 6.52 MB), growth copies about 2.1 MB → 65 KB (total libc-observed copies 3.70 → 1.67 MB; remaining 1.60 MB is the mandatory append copy visible because FLUX calls runtime `memcpy`), realloc calls 0 → 18, memalign 21 → 3. Wall time 5.55 → 5.67 ms is within noise; Rust/C append inlining still makes them faster (4.13/3.50 ms), and FLUX ties C++ (5.25 ms). No speed regression is claimed or measured.
+3. **One allocation per spawned task.** `__flux_task_spawn` now allocates one zeroed block containing `FluxJob`, 8-byte-aligned argument slots and the result slot; `__flux_task_join` frees that block once. Sizes are overflow-checked and arguments are copied once; ownership and task ABI are unchanged. Evidence: `par_sum` allocation events 88 → 72 (−16 = 8 jobs × 2 saved allocations), RSS and wall time within noise (8.39 vs 8.61 ms). `tests/runtime/repeated_spawn.flux` (200 spawn/join cycles, output `40000`) runs under MallocScribble.
+4. **Metal handle reuse and bounded buffer cache.** Handles are now `(generation << 32) | (slot + 1)`; freeing clears the slot, increments the generation on reuse and rejects stale handles; freed slots are reused so the handle table is bounded by maximum concurrent buffers. Freed `MTLBuffer`s are cached by exact byte length (total cap 64 MB, at most 4 per size and 64 distinct sizes) and reused before calling `newBufferWithLength:`; when a cap is full the buffer is released immediately. Bounds, multiplication-overflow checks and fatal invalid-handle checks are preserved (stale/invalid handles fail instead of touching another buffer). Evidence: `benchmarks/gpu_alloc.flux` (48 cycles of allocate/fill/read/drop on a 4 MB buffer) went from 13.98 ms median and 214.78 MB peak RSS to 2.08 ms median and 17.56 MB peak RSS, with output `48` in every run (`benchmarks/results/gpu_memory.json`). This is a larger win than any CPU choice and retains only bounded memory (17.56 MB is roughly Metal startup plus one 4 MB buffer).
+5. **Ownership and safety.** No garbage collection, no change to drop semantics, no weakened bounds checks. New tests: `examples/string_growth.flux` (multiple growth steps, content and length checked), `examples/vec_nested_grow.flux` (20 owned inner vectors grown and dropped), `tests/runtime/repeated_spawn.flux`, `tests/runtime/gpu_reuse.flux` (40 allocate/fill/read/drop cycles across five buffer sizes, output `1560`), and `tests/runtime/gpu_runtime_safety.m` (compiled directly against `runtime/flux_metal.m` by `tests/run.py` on macOS). The harness covers multi-size cache hits/overwrites, the 64-key and 4-per-size caps, zero-length buffers, double-free rejection, and stale-handle rejection after slot reuse. `tests/run.py` runs both new examples in the opt0/opt1/opt2 differential set and adds string growth, nested vector growth and repeated spawn/join to the macOS `MallocScribble=1`/`MallocPreScribble=1` runs. Full suite result: **0 failures**, including all 19 examples, BCE guard tests, LLVM declaration checks, task tests, GPU tests and compile-fail tests.
+
+### Workloads and GPU verification in the final run
+
+- CPU wall times on the original six workloads remain at parity with Rust within run-to-run noise: FLUX 101.6 vs Rust 101.1 ms (`fib`), 17.5 vs 19.6 ms (`sieve`), 6.7 vs 6.9 ms (`matmul`), 7.0 vs 6.8 ms (`array_sum`), 32.7 vs 35.3 ms (`mem_stream`), 8.4 vs 10.2 ms (`par_sum`). No Part 3 compiler work was started.
+- FLUX peak RSS on `vec_grow` and `str_build` is now at the C/Rust level rather than 2× higher; `alloc_churn` RSS is unchanged at 1.69 MB (identical to C/C++). C++ `vec_grow`/`str_build` still use allocate-copy-free (`std::vector`/`std::string` growth without `realloc`), which is why their RSS and copies match the old FLUX numbers.
+
 ## GPU measurement (real M3 hardware)
 
-`benchmarks/gpu_bandwidth.flux` allocates three 64 MB `f32` shared Metal buffers (16,777,216 elements each), runs `out[i] = a[i] + b[i]` 20 times with `gpu.sync()` after each launch, and computes effective bandwidth. The loop includes command-buffer commit, dispatch, and wait overhead, so this is an end-to-end application-level number, not peak GPU bandwidth.
+`benchmarks/gpu_alloc.flux` measures repeated allocate/fill/read/drop cycles on a 1,048,576-element `f32` buffer (4 MB). Baseline and final each ran 7 times with `/usr/bin/time -l`; output was `48` every run. Raw data: `benchmarks/results/gpu_memory.json`.
+
+| Bridge | Runs (ms) | Median ms | Peak RSS | Output |
+|---|---|---:|---:|---|
+| Before (always new buffer, never-reused slots) | 26.587, 15.587, 15.158, 13.981, 13.146, 13.208, 13.442 | 13.981 | 214.78 MB | 48 |
+| After (generation handles, slot reuse, bounded cache) | 2.212, 2.076, 2.074, 2.069, 2.152, 2.055, 2.593 | 2.076 | 17.56 MB | 48 |
+
+`benchmarks/gpu_bandwidth.flux` allocates three 64 MB `f32` shared Metal buffers (16,777,216 elements each), runs `out[i] = a[i] + b[i]` 20 times with `gpu.sync()` after each launch, and computes effective bandwidth. The loop includes command-buffer commit, dispatch, and wait overhead, so this is an end-to-end application-level number, not peak GPU bandwidth. Part 1 measured 57.181–60.093 ms (67.01–70.42 GB/s); the final Part 2 run measured:
 
 | Run | Total for 20 launches | Effective bandwidth | Output at index 0 / last |
 |---|---:|---:|---|
-| 1 | 57.581 ms | 69.93 GB/s | 3 / 3 |
-| 2 | 57.181 ms | 70.42 GB/s | 3 / 3 |
-| 3 | 60.093 ms | 67.01 GB/s | 3 / 3 |
+| 1 | 59.104 ms | 68.13 GB/s | 3 / 3 |
+| 2 | 56.799 ms | 70.89 GB/s | 3 / 3 |
+| 3 | 56.381 ms | 71.42 GB/s | 3 / 3 |
 
-Traffic per launch: 2 reads + 1 write × 4 bytes × 16,777,216 = 201,326,592 bytes; 20 launches = 4,026,531,840 bytes. Outputs were verified after synchronization by reading both the first and last element from the GPU buffer and printing them (both `3.0`). `examples/gpu_add.flux` additionally verifies SAXPY with an `f32` scalar slot, in-place GPU buffer writes after `gpu.write`, and `i32` kernel arithmetic on real buffers. The CPU performance pass did not change the GPU bridge or MSL generation; `tests/run.py` still passes the GPU runtime and compile-fail tests.
+Traffic per launch: 2 reads + 1 write × 4 bytes × 16,777,216 = 201,326,592 bytes; 20 launches = 4,026,531,840 bytes. Outputs were verified after synchronization by reading both the first and last element from the GPU buffer and printing them (both `3.0`). `examples/gpu_add.flux` additionally verifies SAXPY with an `f32` scalar slot, in-place GPU buffer writes after `gpu.write`, and `i32` kernel arithmetic on real buffers. `tests/run.py` also runs `tests/runtime/gpu_reuse.flux` (40 reuse cycles across five buffer sizes, output `1560`), the GPU runtime safety harness (`tests/runtime/gpu_runtime_safety.m`: cache caps, zero-length buffer, double-free and stale-handle-after-reuse failures), and keeps the out-of-bounds/zero-length GPU failure tests. `MTLResourceStorageModeShared` unified memory was already zero-copy between CPU and GPU (no explicit blit copies); Part 2 did not change that path, and bandwidth stayed within noise (56.4–59.1 ms vs 57.2–60.1 ms). The host/device buffer cache is bounded (64 MB total, 4 per size, 64 distinct sizes) and all buffers are released at process exit; stale handles are rejected.
 
-There is no Rust/C/C++ GPU comparison in this repository yet; adding a Metal (or other API) comparison would need equivalent host/device code and is left as future work. FLUX's GPU advantage today is integration and safety (typed buffers, automatic slot ABI, bounds guards), not a measured speed lead over another language's Metal bindings.
+There is no Rust/C/C++ GPU comparison in this repository yet; adding a Metal (or other API) comparison would need equivalent host/device code and is left as future work. FLUX's GPU advantage today is integration, safety (typed buffers, automatic slot ABI, bounds guards), and measured buffer reuse, not a speed lead over another language's Metal bindings.
 
 ## Reproducibility notes
 
 - The runner raises an error if any language prints a different result for a benchmark.
 - `--opt 0` disables FLUX's own passes and compiles with `clang -O0`; corpora here use the default `--opt 2` (FLUX passes + `clang -O2`).
 - The M3 has heterogeneous cores; macOS schedules the single-threaded benchmark processes on performance cores when possible, but this is not pinned. Run-to-run variance is large on millisecond-scale process runs (10–30% on absolute times between the last two runs); compare languages within one run. The large improvements on `sieve`/`matmul` over the old baseline are far above that variance. FLUX-vs-Rust differences of a few percent should be read as parity, not a stable lead or gap; `matmul` varied from ~1% to 16% between runs.
-- These benchmarks are small microbenchmarks chosen to compare language implementations on identical algorithms. They do not cover all workloads (huge heaps, I/O, startup-heavy applications, long-running multithreaded scaling).
+- These benchmarks are small microbenchmarks chosen to compare language implementations on identical algorithms. They do not cover all workloads (huge heaps, I/O, startup-heavy applications, long-running multithreaded scaling). Memory-copy volume is libc-call volume: inlined copies are invisible to the interposer, and `realloc` movement can appear in both `realloc_moved_bytes` and `copied_bytes` when libc calls the interposed `memmove`. Only `copied_bytes` is reported as `copy_bytes_total`; use `part2_baseline.json` vs `latest.json` for the same methodology.
+- The macOS memory interposer requires `DYLD_INSERT_LIBRARIES`; builds are not run under it for timing, so timing and memory numbers are separate runs. Peak RSS uses `/usr/bin/time -l` (`ru_maxrss`), which reports resident pages including shared library/Metal startup memory. The GPU cache's 64 MB cap is a fixed policy, not a tuned optimum across all hardware; it was chosen to bound retention while keeping the measured 4 MB repeated-allocation case reused.

@@ -1,0 +1,101 @@
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+long __flux_gpu_alloc(uint64_t count, uint64_t elem_size);
+void __flux_gpu_free(long handle);
+void __flux_gpu_fill_f32(long handle, uint64_t count, float value);
+float __flux_gpu_read_f32(long handle, uint64_t index);
+uint64_t __flux_gpu_bytes(long handle);
+
+static int check(int cond, const char *msg) {
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s\n", msg);
+        return 0;
+    }
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        const char *mode = argc > 1 ? argv[1] : "normal";
+        if (strcmp(mode, "stale") == 0) {
+            long h = __flux_gpu_alloc(16, 4);
+            if (h <= 0) return 2;
+            __flux_gpu_free(h);
+            __flux_gpu_free(h); // double free must be rejected (exit 1)
+            return 3;
+        }
+        if (strcmp(mode, "stale_after_reuse") == 0) {
+            long h1 = __flux_gpu_alloc(16, 4);
+            if (h1 <= 0) return 2;
+            __flux_gpu_free(h1);
+            long h2 = __flux_gpu_alloc(16, 4);
+            if (h2 <= 0) return 2;
+            __flux_gpu_free(h1); // old generation must be rejected (exit 1)
+            return 3;
+        }
+
+        int ok = 1;
+        long h = __flux_gpu_alloc(16, 4);
+        ok &= check(h > 0, "alloc 64 bytes");
+        __flux_gpu_fill_f32(h, 16, 7.0f);
+        ok &= check(__flux_gpu_read_f32(h, 0) == 7.0f && __flux_gpu_read_f32(h, 15) == 7.0f,
+                    "fill/read before free");
+        __flux_gpu_free(h);
+        ok &= check(__flux_gpu_bytes(h) == 0, "freed handle is invalid");
+
+        // 70 distinct sizes: exercises the distinct-key cap (64) and cache hits.
+        for (uint64_t i = 1; i <= 70; i++) {
+            long b = __flux_gpu_alloc(i, 4);
+            if (!check(b > 0, "alloc distinct size")) {
+                ok = 0;
+                break;
+            }
+            float v = (float)i;
+            __flux_gpu_fill_f32(b, i, v);
+            if (!check(__flux_gpu_read_f32(b, 0) == v && __flux_gpu_read_f32(b, i - 1) == v,
+                       "distinct size fill/read")) {
+                ok = 0;
+                break;
+            }
+            __flux_gpu_free(b);
+        }
+
+        // Five live same-size buffers: exercises slot/generation reuse and the
+        // per-size cache cap (only four are retained).
+        long hs[5];
+        for (int i = 0; i < 5; i++) {
+            hs[i] = __flux_gpu_alloc(64, 4);
+            if (!check(hs[i] > 0, "alloc five")) ok = 0;
+            if (hs[i] > 0) __flux_gpu_fill_f32(hs[i], 64, (float)(i + 1));
+        }
+        for (int i = 0; i < 5; i++) {
+            if (hs[i] > 0) {
+                if (!check(__flux_gpu_read_f32(hs[i], 63) == (float)(i + 1), "five read")) ok = 0;
+                __flux_gpu_free(hs[i]);
+            }
+        }
+        for (int i = 0; i < 5; i++) {
+            long b = __flux_gpu_alloc(64, 4);
+            if (!check(b > 0, "realloc five")) {
+                ok = 0;
+                break;
+            }
+            __flux_gpu_fill_f32(b, 64, (float)(10 + i));
+            if (!check(__flux_gpu_read_f32(b, 0) == (float)(10 + i), "reuse overwrite")) ok = 0;
+            __flux_gpu_free(b);
+        }
+
+        // Logical zero-length buffer: allocation/fill/free remain safe.
+        long z = __flux_gpu_alloc(0, 4);
+        ok &= check(z > 0, "zero count alloc");
+        __flux_gpu_fill_f32(z, 0, 1.0f);
+        __flux_gpu_free(z);
+
+        if (!ok) return 1;
+        printf("gpu-runtime-safety-ok\n");
+        return 0;
+    }
+}

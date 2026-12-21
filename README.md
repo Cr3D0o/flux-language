@@ -68,6 +68,7 @@ Run the tests and benchmarks:
 python3 tests/run.py        # examples, opt0-vs-opt2, runtime and compile-fail safety tests
 python3 benchmarks/run.py   # builds and times FLUX, Rust, C, C++ versions
 ./target/release/fluxc run benchmarks/gpu_bandwidth.flux
+./target/release/fluxc run benchmarks/gpu_alloc.flux
 ```
 
 ## A small FLUX program
@@ -104,44 +105,52 @@ See [examples/](examples/) for working programs, including [`gpu_add.flux`](exam
 
 ## Benchmarks (measured on this machine)
 
-Machine: Apple M3, 8 GB unified memory, 8 CPU cores (4P + 4E), 10-core GPU, macOS 27.2.0 (Darwin 27.2.0), `rustc 1.100.1`, Apple `clang 21.0.0`. FLUX and Rust were built with `-O2`-class optimization; C/C++ with `clang -O2`. Each number is the median of repeated process runs after one warm-up; all variants print the same verified output. CPU time is child-process user+system time from `getrusage`, shown with utilisation (CPU time / wall time); values above 100% come from worker threads. Full data and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md), raw data: [benchmarks/results/latest.json](benchmarks/results/latest.json).
+Machine: Apple M3, 8 GB unified memory, 8 CPU cores (4P + 4E), 10-core GPU, macOS 27.2.0 (Darwin 27.2.0), `rustc 1.100.1`, Apple `clang 21.0.0`. FLUX and Rust were built with `-O2`-class optimization; C/C++ with `clang -O2`. The latest run is the Part 2 memory pass (`benchmarks/results/latest.json`); Part 1 CPU results are preserved at `benchmarks/results/part1.json`, and the pre-optimisation memory baseline at `benchmarks/results/part2_baseline.json`. Each timing is the median of 5 or 7 process runs after one warm-up; all variants print the same verified output. Memory figures come from a macOS interposer over process-wide `malloc`/`realloc` and libc `memcpy`/`memmove` and include startup allocations (about 55 for a CPU-only program). Full data, definitions and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 Median wall time (lower is better):
 
 | Workload | FLUX | Rust | C | C++ |
 |---|---:|---:|---:|---:|
-| `fib(38)` recursive (`i64`) | 100.9 ms | 102.1 ms | 104.1 ms | 103.9 ms |
-| Sieve of Eratosthenes to 5,000,000 (`Vec<i32>`) | 18.1 ms | 18.4 ms | 16.3 ms | 16.8 ms |
-| 256×256 `f64` matrix multiply (`Vec<f64>`) | 7.0 ms | 7.0 ms | 7.1 ms | 6.8 ms |
-| 4096-element array update/sum, 2000 passes | 7.0 ms | 6.9 ms | 6.7 ms | 6.8 ms |
-| 3×4,000,000 `f64` stream add, 10 passes | 31.8 ms | 35.8 ms | 30.0 ms | 45.8 ms |
-| 8 tasks × 4,000,000 LCG steps (`spawn`/threads) | 8.5 ms | 9.5 ms | 8.0 ms | 8.3 ms |
+| `fib(38)` recursive (`i64`) | 101.6 ms | 101.1 ms | 104.2 ms | 104.7 ms |
+| Sieve of Eratosthenes to 5,000,000 (`Vec<i32>`) | 17.5 ms | 19.6 ms | 16.7 ms | 16.6 ms |
+| 256×256 `f64` matrix multiply (`Vec<f64>`) | 6.7 ms | 6.9 ms | 6.4 ms | 6.7 ms |
+| 4096-element array update/sum, 2000 passes | 7.0 ms | 6.8 ms | 6.5 ms | 6.3 ms |
+| 3×4,000,000 `f64` stream add, 10 passes | 32.7 ms | 35.3 ms | 29.5 ms | 40.6 ms |
+| 8 tasks × 4,000,000 LCG steps (`spawn`/threads) | 8.4 ms | 10.2 ms | 8.1 ms | 8.1 ms |
+| `Vec<i64>` growth to 4,000,000 pushes | 7.3 ms | 14.2 ms | 7.5 ms | 13.4 ms |
+| `String` append of 200,000 × 8 bytes | 5.7 ms | 4.1 ms | 3.5 ms | 5.3 ms |
+| 500,000 short `Vec` allocate/fill/drop cycles | 13.4 ms | 12.6 ms | 11.6 ms | 13.0 ms |
 
-Median CPU time (utilisation):
+Peak RSS (MB, 10^6 bytes) and process-wide allocation events:
 
-| Workload | FLUX | Rust | C | C++ |
-|---|---:|---:|---:|---:|
-| `fib` | 99.2 ms (98%) | 100.3 ms (98%) | 102.4 ms (98%) | 101.9 ms (98%) |
-| `sieve` | 16.4 ms (91%) | 17.0 ms (92%) | 14.8 ms (90%) | 15.2 ms (90%) |
-| `matmul` | 5.6 ms (80%) | 5.8 ms (79%) | 5.5 ms (78%) | 5.7 ms (80%) |
-| `array_sum` | 5.7 ms (80%) | 5.6 ms (81%) | 5.3 ms (79%) | 5.4 ms (80%) |
-| `mem_stream` | 29.6 ms (93%) | 34.2 ms (94%) | 27.8 ms (93%) | 43.0 ms (94%) |
-| `par_sum` | 33.7 ms (380%) | 32.7 ms (368%) | 33.7 ms (419%) | 32.6 ms (408%) |
+| Workload | FLUX RSS | Rust RSS | C RSS | C++ RSS | FLUX allocs | Rust allocs | C allocs | C++ allocs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fib` | 1.69 | 1.87 | 1.65 | 1.65 | 55 | 60 | 55 | 55 |
+| `sieve` | 21.71 | 21.89 | 21.69 | 21.69 | 56 | 61 | 56 | 56 |
+| `matmul` | 3.29 | 3.46 | 3.28 | 3.26 | 58 | 63 | 58 | 58 |
+| `array_sum` | 1.70 | 1.88 | 1.67 | 1.69 | 55 | 60 | 55 | 55 |
+| `mem_stream` | 97.78 | 97.99 | 97.75 | 97.76 | 58 | 63 | 58 | 58 |
+| `par_sum` | 1.95 | 2.03 | 1.77 | 1.84 | 72 | 130 | 55 | 87 |
+| `vec_grow` | 35.90 | 36.09 | 35.90 | 67.34 | 76 | 81 | 76 | 78 |
+| `str_build` | 3.39 | 3.57 | 3.38 | 6.52 | 73 | 79 | 73 | 72 |
+| `alloc_churn` | 1.69 | 1.85 | 1.69 | 1.69 | 500,055 | 500,060 | 500,055 | 500,055 |
 
-| Workload | FLUX compile | Rust compile | FLUX peak RSS | Rust peak RSS | FLUX binary | Rust binary |
-|---|---:|---:|---:|---:|---:|---:|
-| `fib` | 0.047 s | 0.170 s | 1.69 MB | 1.87 MB | 54.8 KB | 436.6 KB |
-| `sieve` | 0.046 s | 0.134 s | 21.7 MB | 21.9 MB | 54.8 KB | 437.0 KB |
-| `matmul` | 0.057 s | 0.106 s | 3.3 MB | 3.5 MB | 54.7 KB | 437.0 KB |
-| `array_sum` | 0.051 s | 0.089 s | 1.69 MB | 1.88 MB | 54.7 KB | 436.6 KB |
-| `mem_stream` | 0.056 s | 0.141 s | 97.8 MB | 98.0 MB | 54.8 KB | 453.5 KB |
-| `par_sum` | 0.058 s | 0.196 s | 1.95 MB | 2.02 MB | 55.2 KB | 482.4 KB |
+FLUX memory before (baseline runtime) → after (Part 2 runtime):
 
-**What this means:** Before the CPU optimisation pass, FLUX measured 26.1 ms vs Rust 18.8 ms on `sieve` (1.38× slower) and 14.2 ms vs 6.6 ms on `matmul` (2.16× slower). The new pass cut those to 18.1 ms and 7.0 ms in this run (the machine was slower overall in this run; an earlier run measured 14.4 ms and 5.6 ms). Within this run FLUX ties or beats Rust on `fib` (0.99× time), `sieve` (0.98×), `matmul` (1.00×), `mem_stream` (0.89×, 1.13× faster), and `par_sum` (0.90×, 1.11× faster), and is 2% slower on `array_sum` (7.04 vs 6.91 ms). C is faster than FLUX on `sieve` (16.3 ms), `array_sum` (6.7 ms), and `mem_stream` (30.0 ms); C++ is faster on `array_sum` (6.8 ms) and slightly ahead on `par_sum` (8.3 vs 8.5 ms). These are small microbenchmarks with large run-to-run noise (absolute times moved 10–30% between runs); **we do not claim FLUX beats Rust overall.**
+| Workload | Time (ms) | Peak RSS (MB) | Copy volume (MB) | Realloc calls | `posix_memalign` calls |
+|---|---|---|---|---|---|
+| `vec_grow` | 9.86 → 7.30 | 67.49 → 35.90 | 33.56 → 2.17 | 0 → 21 | 24 → 3 |
+| `str_build` | 5.55 → 5.67 (noise) | 5.57 → 3.39 | 3.70 → 1.67 | 0 → 18 | 21 → 3 |
+| `alloc_churn` | 15.72 → 13.42 | 1.72 → 1.69 | 0 → 0 | 0 → 0 | 500,003 → 3 |
+| `par_sum` | 8.61 → 8.39 | 1.95 → 1.95 | 0 → 0 | 0 → 0 | 3 → 3 (alloc events 88 → 72) |
 
-The main changes are (1) a field-based `Vec` runtime ABI and lowering that keeps `{ptr,len,cap}` in SSA and avoids spilling Vec metadata around push/growth, (2) LLVM runtime declarations with `nocapture`/`noalias`, which lets LLVM promote metadata and auto-vectorize inner loops, and (3) safe innermost-loop bounds-check elimination by loop versioning: a preheader guard proves the index range fits the length, a cloned fast loop drops proven checks, and the original checked loop remains as the fallback. Checks are never removed without that guard; `tests/runtime/bce_guard_false.flux`, `bce_offset_guard_false.flux`, and `bce_overflow_guard_false.flux` verify the fallback still aborts, and the ownership/drop alias tests pass with `MallocScribble=1` in the test suite. FLUX still compiles these programs faster than `rustc` and emits much smaller binaries. The GPU path is unchanged.
+Memory-copy volume is libc-observed `memcpy`/`memmove` bytes; copies inlined into loads/stores are not visible. In `str_build`, FLUX's runtime copies each 8-byte append through libc (1.60 MB), while Rust/C inline those appends, so the meaningful change is the growth-copy component: about 2.1 MB before, 65 KB after. `realloc`-moved bytes are reported separately in the raw JSON and are not added to `copied_bytes` because libc `realloc` can call the interposed `memmove` when it moves a block.
 
-Real GPU result on the same machine: `examples/gpu_add.flux` computes float vector add, SAXPY with an `f32` scalar argument, and `i32` scaling on the M3 GPU and prints `3, 3, 10.5, 7, 42`. A 16,777,216-element `f32` vector-add loop (20 launches, 64 MB per buffer) took 57.2–60.1 ms across three runs, about 67–70 GB/s effective bandwidth including launch/sync overhead (`benchmarks/gpu_bandwidth.flux`).
+**What changed in Part 2:** (1) `__flux_alloc`/`__flux_realloc` use `malloc`/`realloc` when alignment fits `max_align_t`, so vector and string growth can extend in place; `posix_memalign` remains only for larger alignments. (2) String growth uses `__flux_realloc` with an overflow-checked `len + extra + 1`, and the old buffer copy/free is gone. (3) A spawned task allocates one zeroed block for the job, argument slots and result instead of three separate allocations. (4) Metal buffer slots are reused with generation-tagged handles (stale handles are rejected), and freed buffers enter a bounded exact-size cache (64 MB total, at most 4 per size and 64 distinct sizes; otherwise released immediately). All ownership, drop-flag and bounds checks are unchanged. `tests/run.py` passes all examples, `--opt 0/1/2` differential checks, runtime/GPU checks and compile-fail tests with **0 failures**, including new `string_growth`, `vec_nested_grow`, `repeated_spawn` and `gpu_reuse` tests, MallocScribble runs of owned/string/vector growth paths, and a GPU runtime safety harness for cache bounds and stale/double-free handles. No garbage collector was added.
+
+The Part 1 CPU pass changes remain in place: field-based `Vec` lowering, LLVM `nocapture`/`noalias` declarations, safe loop-versioning bounds-check elimination, and dead-phi cleanup. Absolute timings vary 10–30% between full runs, so the unchanged workloads above are not evidence of a CPU speedup; FLUX stays at parity with Rust on the original six microbenchmarks, and its binaries remain about 8× smaller than Rust's. **We do not claim FLUX beats Rust overall.**
+
+Real GPU result on the same machine: `examples/gpu_add.flux` computes float vector add, SAXPY with an `f32` scalar argument, and `i32` scaling on the M3 GPU and prints `3, 3, 10.5, 7, 42`. A 16,777,216-element `f32` vector-add loop (20 launches, 64 MB per buffer) took 56.4–59.1 ms across three runs, about 68–71 GB/s effective bandwidth including launch/sync overhead (`benchmarks/gpu_bandwidth.flux`). `benchmarks/gpu_alloc.flux` performs 48 cycles of allocating, filling, reading and dropping a 4 MB shared buffer: the old bridge took 13.98 ms median and 214.78 MB peak RSS; slot reuse plus the bounded buffer cache reduced that to 2.08 ms median and 17.56 MB peak RSS with output `48` (`benchmarks/results/gpu_memory.json`). The CPU/GPU shared-memory zero-copy path is unchanged; the win comes from reusing Metal buffers instead of allocating fresh backing pages every cycle.
 
 ## Repository layout
 

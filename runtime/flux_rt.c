@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,9 +35,19 @@ _Noreturn void __flux_exit(int32_t code) {
     exit((int)code);
 }
 
+// Use the normal malloc/realloc path when the requested alignment fits
+// max_align_t (the common case: all FLUX scalar and aggregate alignments are
+// at most 8). This lets realloc extend buffers in place instead of always
+// allocating a new block and copying. Larger alignments keep the portable
+// posix_memalign + copy fallback.
 void *__flux_alloc(uint64_t size, uint64_t align) {
     if (size == 0) size = 1;
     if (align < sizeof(void *)) align = sizeof(void *);
+    if (align <= (uint64_t)_Alignof(max_align_t)) {
+        void *p = malloc((size_t)size);
+        if (!p) __flux_panic("out of memory");
+        return p;
+    }
     void *p = NULL;
     if (posix_memalign(&p, (size_t)align, (size_t)size) != 0 || !p) {
         __flux_panic("out of memory");
@@ -45,6 +56,17 @@ void *__flux_alloc(uint64_t size, uint64_t align) {
 }
 
 void *__flux_realloc(void *ptr, uint64_t old_size, uint64_t new_size, uint64_t align) {
+    // Callers must pass the same alignment used to allocate ptr, so the libc
+    // realloc fast path never sees a pointer from the posix_memalign fallback.
+    if (new_size == 0) new_size = 1;
+    if (align < sizeof(void *)) align = sizeof(void *);
+    if (align <= (uint64_t)_Alignof(max_align_t)) {
+        // The libc allocator may grow or shrink the block in place. When it
+        // moves it, it copies the old bytes itself.
+        void *p = realloc(ptr, (size_t)new_size);
+        if (!p) __flux_panic("out of memory");
+        return p;
+    }
     void *p = __flux_alloc(new_size, align);
     if (ptr && old_size) memcpy(p, ptr, (size_t)(old_size < new_size ? old_size : new_size));
     free(ptr);
@@ -66,6 +88,7 @@ typedef struct FluxString {
 } FluxString;
 
 static void flux_string_reserve(FluxString *s, uint64_t extra) {
+    if (s->len >= UINT64_MAX || extra > UINT64_MAX - s->len - 1) __flux_panic("string capacity overflow");
     uint64_t need = s->len + extra + 1;
     if (need <= s->cap) return;
     uint64_t cap = s->cap ? s->cap : 8;
@@ -73,12 +96,13 @@ static void flux_string_reserve(FluxString *s, uint64_t extra) {
         if (cap > (UINT64_MAX / 2)) __flux_panic("string capacity overflow");
         cap *= 2;
     }
-    char *np = (char *)__flux_alloc(cap, 1);
-    if (s->ptr && s->len) memcpy(np, s->ptr, (size_t)s->len);
-    np[s->len] = '\0';
-    free(s->ptr);
+    // Reallocate in place when the allocator can; old_size is the live bytes
+    // including the terminating NUL, so the larger-alignment fallback copies
+    // only initialized data.
+    char *np = (char *)__flux_realloc(s->ptr, s->len + 1, cap, 1);
     s->ptr = np;
     s->cap = cap;
+    s->ptr[s->len] = '\0';
 }
 
 void __flux_string_new(void *out) {
@@ -268,6 +292,10 @@ typedef struct FluxJob {
     struct FluxJob *next;
 } FluxJob;
 
+// Task slots hold 8-byte scalars and the payload starts after the struct.
+_Static_assert(_Alignof(FluxJob) <= 8, "FluxJob alignment must fit 8-byte task slots");
+_Static_assert(sizeof(FluxJob) % 8 == 0, "FluxJob size must keep the payload 8-byte aligned");
+
 #define FLUX_DEQUE_CAP 1024
 #define FLUX_MAX_WORKERS 16
 
@@ -440,18 +468,25 @@ static void pool_init(void) {
 
 void *__flux_task_spawn(void *entry_ptr, const void *args, uint64_t args_size, uint64_t result_size) {
     pool_init();
-    FluxJob *job = (FluxJob *)calloc(1, sizeof(FluxJob));
+    // One allocation holds the job, argument bytes, and result slot. Task
+    // arguments/results are 8-byte scalar slots; align the payload to 8.
+    if (args_size > UINT64_MAX - 7) __flux_panic("out of memory for task");
+    uint64_t aligned_args = (args_size + 7) & ~(uint64_t)7;
+    uint64_t result_bytes = result_size ? result_size : 1;
+    if (aligned_args > UINT64_MAX - sizeof(FluxJob) ||
+        result_bytes > UINT64_MAX - sizeof(FluxJob) - aligned_args) {
+        __flux_panic("out of memory for task");
+    }
+    size_t total = (size_t)(sizeof(FluxJob) + aligned_args + result_bytes);
+    FluxJob *job = (FluxJob *)calloc(1, total);
     if (!job) __flux_panic("out of memory for task");
+    unsigned char *payload = (unsigned char *)(job + 1);
     job->entry = (FluxTaskEntry)entry_ptr;
     job->args_size = (size_t)args_size;
     job->result_size = (size_t)result_size;
-    if (args_size) {
-        job->args = malloc((size_t)args_size);
-        if (!job->args) __flux_panic("out of memory for task arguments");
-        memcpy(job->args, args, (size_t)args_size);
-    }
-    job->result = calloc(1, result_size ? (size_t)result_size : 1);
-    if (!job->result) __flux_panic("out of memory for task result");
+    job->args = args_size ? payload : NULL;
+    job->result = payload + aligned_args;
+    if (args_size) memcpy(job->args, args, (size_t)args_size);
     atomic_init(&job->state, 0);
     pthread_mutex_init(&job->mu, NULL);
     pthread_cond_init(&job->cv, NULL);
@@ -509,8 +544,6 @@ void __flux_task_join(void *handle, void *result_out) {
         }
     }
     if (result_out && job->result_size) memcpy(result_out, job->result, job->result_size);
-    free(job->args);
-    free(job->result);
     pthread_mutex_destroy(&job->mu);
     pthread_cond_destroy(&job->cv);
     free(job);

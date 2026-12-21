@@ -29,6 +29,8 @@ EXAMPLES = {
     "bce_loop.flux": "10\n13\n16\n19\n22\n10\n20\n30\n40",
     "bce_offsets.flux": "35\n65\n110\n245\n575",
     "vec_growth.flux": "135\n20\n2470",
+    "string_growth.flux": "23\nababababababababababXYZ",
+    "vec_nested_grow.flux": "20\n1980",
 }
 
 DIFF_EXAMPLES = [
@@ -41,6 +43,8 @@ DIFF_EXAMPLES = [
     "bce_loop.flux",
     "bce_offsets.flux",
     "vec_growth.flux",
+    "string_growth.flux",
+    "vec_nested_grow.flux",
 ]
 
 
@@ -72,12 +76,13 @@ def main():
             failures += 1
             print("  ", outs)
     # CPU-only runtime checks.
-    r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "nested_spawn.flux")])
-    ok = r.returncode == 0 and r.stdout.strip() == "42"
-    print(f"{'PASS' if ok else 'FAIL'} runtime nested_spawn.flux")
-    if not ok:
-        failures += 1
-        print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:500])
+    for name, expected in (("nested_spawn.flux", "42"), ("repeated_spawn.flux", "40000")):
+        r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
+        ok = r.returncode == 0 and r.stdout.strip() == expected
+        print(f"{'PASS' if ok else 'FAIL'} runtime {name}")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:500])
     # Bounds-check elimination must actually remove proven checks while keeping
     # the checked fallback when its guard can be false.
     for name, _expected in (("bce_loop.flux", "10\n13\n16\n19\n22\n10\n20\n30\n40"), ("bce_offsets.flux", "35\n65\n110\n245\n575")):
@@ -161,13 +166,17 @@ def main():
     if sys.platform == "darwin":
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
-            for name, expected in (
-                ("vec_push_alias.flux", "3\n1\n2"),
-                ("vec_growth.flux", "135\n20\n2470"),
-                ("owned_array.flux", "hello\nworld\n5\nbeta\n4"),
+            for rel, expected in (
+                ("examples/vec_push_alias.flux", "3\n1\n2"),
+                ("examples/vec_growth.flux", "135\n20\n2470"),
+                ("examples/owned_array.flux", "hello\nworld\n5\nbeta\n4"),
+                ("examples/string_growth.flux", "23\nababababababababababXYZ"),
+                ("examples/vec_nested_grow.flux", "20\n1980"),
+                ("tests/runtime/repeated_spawn.flux", "40000"),
             ):
+                name = Path(rel).name
                 exe = td / (Path(name).stem + "_scribble")
-                rb = run([str(FLUXC), "build", str(ROOT / "examples" / name), "-o", str(exe)])
+                rb = run([str(FLUXC), "build", str(ROOT / rel), "-o", str(exe)])
                 ok = False
                 if rb.returncode == 0:
                     env = dict(os.environ)
@@ -205,6 +214,39 @@ def main():
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+        r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "gpu_reuse.flux")])
+        ok = r.returncode == 0 and r.stdout.strip() == "1560"
+        print(f"{'PASS' if ok else 'FAIL'} runtime gpu_reuse.flux")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "gpu_runtime_safety"
+            rb = run([
+                "clang", "-O2", "-fobjc-arc", "-Wno-deprecated-declarations",
+                "-framework", "Foundation", "-framework", "Metal", "-lobjc",
+                str(ROOT / "tests" / "runtime" / "gpu_runtime_safety.m"),
+                str(ROOT / "runtime" / "flux_metal.m"), "-o", str(exe),
+            ])
+            ok = rb.returncode == 0 and exe.exists()
+            if ok:
+                rr = run([str(exe), "normal"])
+                ok = rr.returncode == 0 and rr.stdout.strip() == "gpu-runtime-safety-ok"
+                err = rr.stderr[:800]
+            else:
+                err = rb.stderr[:800]
+            print(f"{'PASS' if ok else 'FAIL'} runtime gpu_runtime_safety cache/reuse")
+            if not ok:
+                failures += 1
+                print("  ", err)
+            if exe.exists():
+                for mode in ("stale", "stale_after_reuse"):
+                    rr = run([str(exe), mode])
+                    ok = rr.returncode == 1 and "invalid GPU buffer handle in free" in rr.stderr
+                    print(f"{'PASS' if ok else 'FAIL'} runtime gpu_runtime_safety {mode}")
+                    if not ok:
+                        failures += 1
+                        print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
         for name in ("gpu_read_oob.flux", "gpu_zero_read.flux"):
             r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
             ok = r.returncode != 0 and "out of bounds" in r.stderr and "after" not in r.stdout and "no gpu" not in r.stdout

@@ -3,6 +3,8 @@
 
 Usage: python3 benchmarks/run.py
 Requires: FLUX release compiler (built automatically if missing), clang, clang++, rustc.
+On macOS, a small interposer dylib records process-wide allocation and copy
+statistics for each benchmark language variant.
 """
 import json
 import os
@@ -12,6 +14,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -27,11 +30,14 @@ BENCHMARKS = {
     "array_sum": {"iters": 5, "warmup": 1},
     "mem_stream": {"iters": 5, "warmup": 1},
     "par_sum": {"iters": 7, "warmup": 1},
+    "vec_grow": {"iters": 5, "warmup": 1},
+    "str_build": {"iters": 5, "warmup": 1},
+    "alloc_churn": {"iters": 7, "warmup": 1},
 }
 
 
-def run(cmd, cwd=None, check=True):
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=check)
+def run(cmd, cwd=None, check=True, env=None):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=check, env=env)
 
 
 def build_fluxc():
@@ -40,6 +46,20 @@ def build_fluxc():
         print("building fluxc (release)...", file=sys.stderr)
         run(["cargo", "build", "--release"], cwd=ROOT)
     return fluxc
+
+
+def build_memtrack():
+    if sys.platform != "darwin":
+        return None
+    src = BENCH_DIR / "mem_track.c"
+    out = BUILD / "libmemtrack.dylib"
+    r = run(
+        ["clang", "-O2", "-dynamiclib", "-fPIC", "-Wno-deprecated-declarations", str(src), "-o", str(out)],
+        check=False,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"mem_track build failed:\n{r.stdout}\n{r.stderr}")
+    return out
 
 
 def compile_one(lang, bench, fluxc):
@@ -83,6 +103,28 @@ def measure_rss(exe):
     return int(m.group(1)) * 1024 if m else None
 
 
+def measure_memory(exe, memtrack, expected_output=None):
+    """Run one process under the allocation/copy interposer and read its stats."""
+    if not memtrack:
+        return None
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "mem.json"
+        env = dict(os.environ)
+        env["DYLD_INSERT_LIBRARIES"] = str(memtrack)
+        env["MEMTRACK_OUT"] = str(out)
+        r = run([str(exe)], check=False, env=env)
+        if r.returncode != 0:
+            raise RuntimeError(f"memory tracking failed: {exe}\n{r.stdout}\n{r.stderr}")
+        if expected_output is not None and r.stdout.strip() != expected_output.strip():
+            raise RuntimeError(
+                f"memory tracking changed output for {exe}: "
+                f"expected {expected_output.strip()!r}, got {r.stdout.strip()!r}\n{r.stderr}"
+            )
+        if not out.exists():
+            raise RuntimeError(f"memory tracker wrote no data for {exe}")
+        return json.loads(out.read_text())
+
+
 def child_cpu_seconds():
     ru = resource.getrusage(resource.RUSAGE_CHILDREN)
     return ru.ru_utime + ru.ru_stime
@@ -117,6 +159,7 @@ def main():
     fluxc = build_fluxc()
     BUILD.mkdir(exist_ok=True)
     RESULTS.mkdir(exist_ok=True)
+    memtrack = build_memtrack()
     langs = ["flux", "rust", "c", "cpp"]
     results = {"benchmarks": {}, "system": {}}
     for bench, cfg in BENCHMARKS.items():
@@ -126,11 +169,26 @@ def main():
             exe, compile_s = compile_one(lang, bench, fluxc)
             times, cpu_times, cpu_percents, output = measure_time(exe, cfg["iters"], cfg["warmup"])
             rss = measure_rss(exe)
+            memory = measure_memory(exe, memtrack, output)
+            median_ms = statistics.median(times)
+            if memory is not None:
+                events = memory["alloc_calls"] + memory["realloc_calls"]
+                total_bytes = memory["alloc_bytes"] + memory["realloc_bytes"]
+                # libc realloc can call the interposed memmove when it moves a
+                # block, so realloc_moved_bytes may overlap copied_bytes.
+                # Report the directly observed copy volume to avoid double counting.
+                copy_bytes = memory["copied_bytes"]
+                median_s = median_ms / 1000.0
+                memory["allocation_events"] = events
+                memory["allocation_bytes_total"] = total_bytes
+                memory["copy_bytes_total"] = copy_bytes
+                memory["allocation_events_per_s"] = round(events / median_s, 1) if median_s > 0 else 0.0
+                memory["copy_bytes_per_s"] = round(copy_bytes / median_s, 1) if median_s > 0 else 0.0
             outputs[lang] = output
             size = exe.stat().st_size if exe.exists() else None
             results["benchmarks"][bench][lang] = {
                 "output": output,
-                "median_ms": round(statistics.median(times), 3),
+                "median_ms": round(median_ms, 3),
                 "min_ms": round(min(times), 3),
                 "max_ms": round(max(times), 3),
                 "median_cpu_ms": round(statistics.median(cpu_times), 3),
@@ -139,16 +197,26 @@ def main():
                 "peak_rss_bytes": rss,
                 "binary_bytes": size,
                 "runs_ms": [round(t, 3) for t in times],
+                "memory": memory,
             }
         if len(set(outputs.values())) != 1:
             raise RuntimeError(f"benchmark {bench} output mismatch: {outputs}")
         print(f"== {bench} (output {outputs['flux']}) ==")
         for lang in langs:
             r = results["benchmarks"][bench][lang]
+            mem = r["memory"]
+            mem_s = ""
+            if mem:
+                mem_s = (
+                    f"  allocs {mem['allocation_events']} ({mem['allocation_events_per_s']:.0f}/s)"
+                    f" bytes {mem['allocation_bytes_total'] / 1e6:.2f} MB"
+                    f" copy {mem['copy_bytes_total'] / 1e6:.2f} MB"
+                    f" realloc {mem['realloc_calls']}"
+                )
             print(
                 f"  {lang:5s} median {r['median_ms']:8.2f} ms  min {r['min_ms']:8.2f} ms  "
                 f"cpu {r['median_cpu_ms']:8.2f} ms ({r['cpu_percent']:5.1f}%)  "
-                f"compile {r['compile_s']:5.3f} s  rss {r['peak_rss_bytes']} B  size {r['binary_bytes']} B"
+                f"compile {r['compile_s']:5.3f} s  rss {r['peak_rss_bytes']} B  size {r['binary_bytes']} B{mem_s}"
             )
     results["system"] = {
         "platform": sys.platform,

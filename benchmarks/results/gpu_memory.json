@@ -1,0 +1,61 @@
+{
+  "benchmark": "benchmarks/gpu_alloc.flux",
+  "description": "48 iterations of gpu.alloc::<f32>(1,048,576, 1.0), read last element, drop; 4 MB shared Metal buffer",
+  "baseline": {
+    "runs_ms": [
+      26.587,
+      15.587,
+      15.158,
+      13.981,
+      13.146,
+      13.208,
+      13.442
+    ],
+    "median_ms": 13.981,
+    "peak_rss_bytes": 214777856,
+    "outputs": [
+      "48",
+      "48",
+      "48",
+      "48",
+      "48",
+      "48",
+      "48"
+    ]
+  },
+  "optimized": {
+    "runs_ms": [
+      2.212,
+      2.076,
+      2.074,
+      2.069,
+      2.152,
+      2.055,
+      2.593
+    ],
+    "median_ms": 2.076,
+    "peak_rss_bytes": 17563648,
+    "outputs": [
+      "48",
+      "48",
+      "48",
+      "48",
+      "48",
+      "48",
+      "48"
+    ]
+  },
+  "system": {
+    "platform": "darwin",
+    "fluxc": "fluxc 0.1.0",
+    "uname": "Darwin Kanishks-MacBook-Pro.local 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:43:44 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8122 arm64",
+    "cpu": "Apple M3",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+    "gpu": "Apple M3, Metal 4"
+  },
+  "commands": [
+    "./target/release/fluxc build benchmarks/gpu_alloc.flux -o /tmp/gpu_alloc",
+    "/usr/bin/time -l /tmp/gpu_alloc"
+  ]
+}
