@@ -1,72 +1,73 @@
 {
-  "method": "Interleaved process-wall medians (ms); saved pre-Part-5 IR compiled with old flags vs new IR/flags; 15 rounds (7 for fib)",
+  "method": "Interleaved process-wall medians (ms); saved pre-Part-5 IR compiled with old flags vs new IR/flags; 15 rounds (7 for fib), randomized order, outputs verified identical",
+  "rounds": 15,
   "workloads": {
-    "fib": {
-      "base": 100.04,
-      "oldir_newflags": 100.32,
-      "newir_oldflags": 99.71,
-      "new": 99.53,
-      "new_vs_base_percent": -0.5
-    },
-    "sieve": {
-      "base": 14.49,
-      "oldir_newflags": 14.0,
-      "newir_oldflags": 13.79,
-      "new": 14.31,
-      "new_vs_base_percent": -1.2
-    },
-    "matmul": {
-      "base": 4.57,
-      "oldir_newflags": 4.39,
-      "newir_oldflags": 4.58,
-      "new": 4.57,
-      "new_vs_base_percent": 0.0
+    "alloc_churn": {
+      "base": 12.28,
+      "oldir_newflags": 12.17,
+      "newir_oldflags": 12.1,
+      "new": 11.9,
+      "new_vs_base_percent": -3.1
     },
     "array_sum": {
-      "base": 4.45,
-      "oldir_newflags": 4.16,
-      "newir_oldflags": 4.43,
-      "new": 4.54,
-      "new_vs_base_percent": 2.0
+      "base": 4.75,
+      "oldir_newflags": 4.46,
+      "newir_oldflags": 4.85,
+      "new": 4.45,
+      "new_vs_base_percent": -6.3
+    },
+    "fib": {
+      "base": 100.05,
+      "oldir_newflags": 100.37,
+      "newir_oldflags": 100.76,
+      "new": 99.48,
+      "new_vs_base_percent": -0.6
+    },
+    "matmul": {
+      "base": 5.07,
+      "oldir_newflags": 4.67,
+      "newir_oldflags": 4.81,
+      "new": 4.74,
+      "new_vs_base_percent": -6.5
     },
     "mem_stream": {
-      "base": 28.6,
-      "oldir_newflags": 28.49,
-      "newir_oldflags": 28.43,
-      "new": 28.57,
-      "new_vs_base_percent": -0.1
-    },
-    "vec_grow": {
-      "base": 5.13,
-      "oldir_newflags": 4.9,
-      "newir_oldflags": 5.06,
-      "new": 5.06,
-      "new_vs_base_percent": -1.4
-    },
-    "str_build": {
-      "base": 3.33,
-      "oldir_newflags": 3.15,
-      "newir_oldflags": 3.04,
-      "new": 3.09,
-      "new_vs_base_percent": -7.2
-    },
-    "alloc_churn": {
-      "base": 12.67,
-      "oldir_newflags": 12.32,
-      "newir_oldflags": 12.2,
-      "new": 12.16,
-      "new_vs_base_percent": -4.0
-    },
-    "poly": {
-      "newir_oldflags": 30.38,
-      "new": 30.2
+      "base": 28.08,
+      "oldir_newflags": 28.0,
+      "newir_oldflags": 28.06,
+      "new": 27.99,
+      "new_vs_base_percent": -0.3
     },
     "par_sum": {
-      "base": 7.23,
-      "oldir_newflags": 7.02,
-      "newir_oldflags": 6.98,
-      "new": 7.05,
-      "new_vs_base_percent": -2.5
+      "base": 8.14,
+      "oldir_newflags": 7.88,
+      "newir_oldflags": 7.62,
+      "new": 8.04,
+      "new_vs_base_percent": -1.2
+    },
+    "poly": {
+      "newir_oldflags": 30.62,
+      "new": 30.5
+    },
+    "sieve": {
+      "base": 15.06,
+      "oldir_newflags": 15.47,
+      "newir_oldflags": 15.3,
+      "new": 15.34,
+      "new_vs_base_percent": 1.9
+    },
+    "str_build": {
+      "base": 3.53,
+      "oldir_newflags": 3.48,
+      "newir_oldflags": 3.53,
+      "new": 3.3,
+      "new_vs_base_percent": -6.5
+    },
+    "vec_grow": {
+      "base": 5.57,
+      "oldir_newflags": 5.44,
+      "newir_oldflags": 5.47,
+      "new": 5.62,
+      "new_vs_base_percent": 0.9
     }
   }
 }

@@ -11,6 +11,30 @@ pub enum ConstVal {
     Bool(bool),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CacheVal {
+    Unit,
+    Int(i128),
+    Float(u64),
+    Bool(bool),
+}
+
+impl CacheVal {
+    fn from_val(v: &ConstVal) -> Self {
+        match v {
+            ConstVal::Unit => CacheVal::Unit,
+            ConstVal::Int(i) => CacheVal::Int(*i),
+            ConstVal::Float(f) => CacheVal::Float(f.to_bits()),
+            ConstVal::Bool(b) => CacheVal::Bool(*b),
+        }
+    }
+}
+
+// Comptime functions are pure over their arguments and the constant table, so a
+// per-evaluation memo table removes repeated recursive work (for example the
+// overlapping subtrees of fib(n)) without changing results.
+type ComptimeCache = HashMap<(String, Vec<CacheVal>), ConstVal>;
+
 #[derive(Clone, Debug)]
 enum Flow {
     Value(ConstVal),
@@ -172,9 +196,9 @@ fn const_cast_op(v: ConstVal, target: &str, span: Span) -> Result<ConstVal, Comp
     })
 }
 
-fn eval_binary(op: BinOp, lhs: &Expr, rhs: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, ConstVal>, fns: &HashMap<String, FnDecl>, fuel: &mut u64, depth: u32) -> Result<Flow, CompileError> {
+fn eval_binary(op: BinOp, lhs: &Expr, rhs: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, ConstVal>, fns: &HashMap<String, FnDecl>, cache: &mut ComptimeCache, fuel: &mut u64, depth: u32) -> Result<Flow, CompileError> {
     if op == BinOp::And || op == BinOp::Or {
-        let lv = eval_expr(lhs, scopes, consts, fns, fuel, depth)?;
+        let lv = eval_expr(lhs, scopes, consts, fns, cache, fuel, depth)?;
         let lb = match lv {
             Flow::Value(v) => as_bool(&v, lhs.span)?,
             Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -187,7 +211,7 @@ fn eval_binary(op: BinOp, lhs: &Expr, rhs: &Expr, scopes: &mut ConstScopes, cons
         if op == BinOp::Or && lb {
             return Ok(Flow::Value(ConstVal::Bool(true)));
         }
-        let rv = eval_expr(rhs, scopes, consts, fns, fuel, depth)?;
+        let rv = eval_expr(rhs, scopes, consts, fns, cache, fuel, depth)?;
         let rb = match rv {
             Flow::Value(v) => as_bool(&v, rhs.span)?,
             Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -196,25 +220,25 @@ fn eval_binary(op: BinOp, lhs: &Expr, rhs: &Expr, scopes: &mut ConstScopes, cons
         };
         return Ok(Flow::Value(ConstVal::Bool(rb)));
     }
-    let a = match eval_expr(lhs, scopes, consts, fns, fuel, depth)? {
+    let a = match eval_expr(lhs, scopes, consts, fns, cache, fuel, depth)? {
         Flow::Value(v) => v,
         other => return Ok(other),
     };
-    let b = match eval_expr(rhs, scopes, consts, fns, fuel, depth)? {
+    let b = match eval_expr(rhs, scopes, consts, fns, cache, fuel, depth)? {
         Flow::Value(v) => v,
         other => return Ok(other),
     };
     Ok(Flow::Value(fold_binary(op, a, b, lhs.span)?))
 }
 
-fn eval_block(block: &Block, scopes: &mut ConstScopes, consts: &HashMap<String, ConstVal>, fns: &HashMap<String, FnDecl>, fuel: &mut u64, depth: u32) -> Result<Flow, CompileError> {
+fn eval_block(block: &Block, scopes: &mut ConstScopes, consts: &HashMap<String, ConstVal>, fns: &HashMap<String, FnDecl>, cache: &mut ComptimeCache, fuel: &mut u64, depth: u32) -> Result<Flow, CompileError> {
     scopes.push(HashMap::new());
     let mut result = Flow::Value(ConstVal::Unit);
     for stmt in &block.stmts {
         tick(fuel, stmt.span)?;
         match &stmt.kind {
             StmtKind::Let { name, init, .. } => {
-                let v = eval_expr(init, scopes, consts, fns, fuel, depth)?;
+                let v = eval_expr(init, scopes, consts, fns, cache, fuel, depth)?;
                 match v {
                     Flow::Value(val) => {
                         scopes.last_mut().unwrap().insert(name.clone(), val);
@@ -234,7 +258,7 @@ fn eval_block(block: &Block, scopes: &mut ConstScopes, consts: &HashMap<String, 
                     }
                 }
             }
-            StmtKind::Expr(e) => match eval_expr(e, scopes, consts, fns, fuel, depth)? {
+            StmtKind::Expr(e) => match eval_expr(e, scopes, consts, fns, cache, fuel, depth)? {
                 Flow::Value(_) => {}
                 other => {
                     result = other;
@@ -245,13 +269,13 @@ fn eval_block(block: &Block, scopes: &mut ConstScopes, consts: &HashMap<String, 
         }
     }
     if let Some(tail) = &block.tail {
-        result = eval_expr(tail, scopes, consts, fns, fuel, depth)?;
+        result = eval_expr(tail, scopes, consts, fns, cache, fuel, depth)?;
     }
     scopes.pop();
     Ok(result)
 }
 
-fn eval_call(call: &Expr, name: &str, args: &[Expr], scopes: &mut ConstScopes, consts: &HashMap<String, ConstVal>, fns: &HashMap<String, FnDecl>, fuel: &mut u64, depth: u32, span: Span) -> Result<Flow, CompileError> {
+fn eval_call(call: &Expr, name: &str, args: &[Expr], scopes: &mut ConstScopes, consts: &HashMap<String, ConstVal>, fns: &HashMap<String, FnDecl>, cache: &mut ComptimeCache, fuel: &mut u64, depth: u32, span: Span) -> Result<Flow, CompileError> {
     let f = fns
         .get(name)
         .ok_or_else(|| CompileError::new(format!("'{name}' is not a comptime function"), span))?;
@@ -269,26 +293,31 @@ fn eval_call(call: &Expr, name: &str, args: &[Expr], scopes: &mut ConstScopes, c
     }
     let mut vals = Vec::new();
     for a in args {
-        match eval_expr(a, scopes, consts, fns, fuel, depth)? {
+        match eval_expr(a, scopes, consts, fns, cache, fuel, depth)? {
             Flow::Value(v) => vals.push(v),
             other => return Ok(other),
         }
+    }
+    let key = (f.name.clone(), vals.iter().map(CacheVal::from_val).collect::<Vec<_>>());
+    if let Some(v) = cache.get(&key) {
+        return Ok(Flow::Value(v.clone()));
     }
     let mut local: ConstScopes = vec![HashMap::new()];
     for (p, v) in f.params.iter().zip(vals.into_iter()) {
         local[0].insert(p.name.clone(), v);
     }
-    let body_res = eval_block(&f.body, &mut local, consts, fns, fuel, depth + 1)?;
+    let body_res = eval_block(&f.body, &mut local, consts, fns, cache, fuel, depth + 1)?;
     let _ = call;
-    Ok(match body_res {
-        Flow::Value(v) => Flow::Value(v),
-        Flow::Return(v) => Flow::Value(v),
+    let value = match body_res {
+        Flow::Value(v) | Flow::Return(v) => v,
         Flow::Break => return Err(CompileError::new("'break' outside a loop in comptime function", span)),
         Flow::Continue => return Err(CompileError::new("'continue' outside a loop in comptime function", span)),
-    })
+    };
+    cache.insert(key, value.clone());
+    Ok(Flow::Value(value))
 }
 
-fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, ConstVal>, fns: &HashMap<String, FnDecl>, fuel: &mut u64, depth: u32) -> Result<Flow, CompileError> {
+fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, ConstVal>, fns: &HashMap<String, FnDecl>, cache: &mut ComptimeCache, fuel: &mut u64, depth: u32) -> Result<Flow, CompileError> {
     tick(fuel, expr.span)?;
     let span = expr.span;
     let val = match &expr.kind {
@@ -322,7 +351,7 @@ fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, Con
             }
         }
         ExprKind::Unary { op, expr: inner } => {
-            let v = match eval_expr(inner, scopes, consts, fns, fuel, depth)? {
+            let v = match eval_expr(inner, scopes, consts, fns, cache, fuel, depth)? {
                 Flow::Value(v) => v,
                 other => return Ok(other),
             };
@@ -341,14 +370,14 @@ fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, Con
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            return eval_binary(*op, lhs, rhs, scopes, consts, fns, fuel, depth);
+            return eval_binary(*op, lhs, rhs, scopes, consts, fns, cache, fuel, depth);
         }
         ExprKind::Assign { op, lhs, rhs } => {
             let name = match &lhs.kind {
                 ExprKind::Var(n) => n.clone(),
                 _ => return Err(CompileError::new("only local variables can be assigned in compile-time expressions", span)),
             };
-            let rv = match eval_expr(rhs, scopes, consts, fns, fuel, depth)? {
+            let rv = match eval_expr(rhs, scopes, consts, fns, cache, fuel, depth)? {
                 Flow::Value(v) => v,
                 other => return Ok(other),
             };
@@ -377,7 +406,7 @@ fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, Con
             Flow::Value(ConstVal::Unit)
         }
         ExprKind::Cast { expr: inner, ty } => {
-            let v = match eval_expr(inner, scopes, consts, fns, fuel, depth)? {
+            let v = match eval_expr(inner, scopes, consts, fns, cache, fuel, depth)? {
                 Flow::Value(v) => v,
                 other => return Ok(other),
             };
@@ -388,20 +417,20 @@ fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, Con
             Flow::Value(const_cast_op(v, target, span)?)
         }
         ExprKind::Call { name, args, .. } => {
-            return eval_call(expr, name, args, scopes, consts, fns, fuel, depth, span);
+            return eval_call(expr, name, args, scopes, consts, fns, cache, fuel, depth, span);
         }
         ExprKind::Block(b) => {
-            return eval_block(b, scopes, consts, fns, fuel, depth);
+            return eval_block(b, scopes, consts, fns, cache, fuel, depth);
         }
         ExprKind::If { cond, then_block, else_branch } => {
-            let c = match eval_expr(cond, scopes, consts, fns, fuel, depth)? {
+            let c = match eval_expr(cond, scopes, consts, fns, cache, fuel, depth)? {
                 Flow::Value(v) => as_bool(&v, cond.span)?,
                 other => return Ok(other),
             };
             if c {
-                return eval_block(then_block, scopes, consts, fns, fuel, depth);
+                return eval_block(then_block, scopes, consts, fns, cache, fuel, depth);
             } else if let Some(eb) = else_branch {
-                return eval_expr(eb, scopes, consts, fns, fuel, depth);
+                return eval_expr(eb, scopes, consts, fns, cache, fuel, depth);
             } else {
                 Flow::Value(ConstVal::Unit)
             }
@@ -409,7 +438,7 @@ fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, Con
         ExprKind::While { cond, body } => {
             loop {
                 tick(fuel, span)?;
-                let c = match eval_expr(cond, scopes, consts, fns, fuel, depth)? {
+                let c = match eval_expr(cond, scopes, consts, fns, cache, fuel, depth)? {
                     Flow::Value(v) => as_bool(&v, cond.span)?,
                     Flow::Return(v) => return Ok(Flow::Return(v)),
                     Flow::Break => break,
@@ -418,7 +447,7 @@ fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, Con
                 if !c {
                     break;
                 }
-                match eval_block(body, scopes, consts, fns, fuel, depth)? {
+                match eval_block(body, scopes, consts, fns, cache, fuel, depth)? {
                     Flow::Value(_) => {}
                     Flow::Return(v) => return Ok(Flow::Return(v)),
                     Flow::Break => break,
@@ -428,11 +457,11 @@ fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, Con
             Flow::Value(ConstVal::Unit)
         }
         ExprKind::For { var, start, end, body } => {
-            let s = match eval_expr(start, scopes, consts, fns, fuel, depth)? {
+            let s = match eval_expr(start, scopes, consts, fns, cache, fuel, depth)? {
                 Flow::Value(v) => as_int(&v, start.span)?,
                 other => return Ok(other),
             };
-            let e = match eval_expr(end, scopes, consts, fns, fuel, depth)? {
+            let e = match eval_expr(end, scopes, consts, fns, cache, fuel, depth)? {
                 Flow::Value(v) => as_int(&v, end.span)?,
                 other => return Ok(other),
             };
@@ -441,7 +470,7 @@ fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, Con
                 tick(fuel, span)?;
                 scopes.push(HashMap::new());
                 scopes.last_mut().unwrap().insert(var.clone(), ConstVal::Int(i));
-                let r = eval_block(body, scopes, consts, fns, fuel, depth)?;
+                let r = eval_block(body, scopes, consts, fns, cache, fuel, depth)?;
                 scopes.pop();
                 match r {
                     Flow::Value(_) => {}
@@ -456,7 +485,7 @@ fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, Con
         ExprKind::Loop { body } => {
             loop {
                 tick(fuel, span)?;
-                match eval_block(body, scopes, consts, fns, fuel, depth)? {
+                match eval_block(body, scopes, consts, fns, cache, fuel, depth)? {
                     Flow::Value(_) => {}
                     Flow::Return(v) => return Ok(Flow::Return(v)),
                     Flow::Break => break,
@@ -467,7 +496,7 @@ fn eval_expr(expr: &Expr, scopes: &mut ConstScopes, consts: &HashMap<String, Con
         }
         ExprKind::Return(v) => {
             let rv = if let Some(e) = v {
-                match eval_expr(e, scopes, consts, fns, fuel, depth)? {
+                match eval_expr(e, scopes, consts, fns, cache, fuel, depth)? {
                     Flow::Value(v) => v,
                     other => return Ok(other),
                 }
@@ -490,8 +519,9 @@ pub fn eval_const_expr(
     fns: &HashMap<String, FnDecl>,
 ) -> Result<ConstVal, CompileError> {
     let mut scopes: ConstScopes = vec![HashMap::new()];
+    let mut cache = ComptimeCache::new();
     let mut fuel = STEP_LIMIT;
-    match eval_expr(expr, &mut scopes, consts, fns, &mut fuel, 0)? {
+    match eval_expr(expr, &mut scopes, consts, fns, &mut cache, &mut fuel, 0)? {
         Flow::Value(v) => Ok(v),
         Flow::Return(v) => Ok(v),
         Flow::Break => Err(CompileError::new("'break' outside a loop in compile-time expression", expr.span)),

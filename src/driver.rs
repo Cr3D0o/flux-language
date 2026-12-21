@@ -165,10 +165,10 @@ pub struct BuildFlags {
 }
 
 // Incremental native-build cache. The key covers the exact optimised LLVM IR,
-// runtime archive, host triple, optimization level and GPU-link choice, so a
-// cached executable is never reused for a different compiler output. The
-// front-end and optimizer still run, but repeated builds skip clang codegen
-// and linking.
+// runtime archive, host triple, host CPU model, clang executable identity,
+// optimization level and GPU-link choice, so a cached executable is not reused
+// for different codegen input or machine tuning. The front-end and optimizer
+// still run, but repeated builds skip clang codegen and linking.
 fn fnv_update(state: &mut u64, bytes: &[u8]) {
     for &b in bytes {
         *state ^= b as u64;
@@ -182,12 +182,108 @@ fn fnv_field(state: &mut u64, tag: &str, bytes: &[u8]) {
     fnv_update(state, bytes);
 }
 
+fn host_cpu_identity() -> Vec<u8> {
+    let mut id = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_void, CString};
+        extern "C" {
+            fn sysctlbyname(
+                name: *const i8,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *mut c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        for name in ["hw.model", "machdep.cpu.brand_string"] {
+            let Ok(cname) = CString::new(name) else { continue };
+            let mut len = 0usize;
+            let ok = unsafe {
+                sysctlbyname(cname.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) == 0
+                    && len > 0
+            };
+            if !ok {
+                continue;
+            }
+            let mut buf = vec![0u8; len];
+            let got = unsafe {
+                sysctlbyname(cname.as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) == 0
+            };
+            if got {
+                buf.truncate(len);
+                id.extend_from_slice(name.as_bytes());
+                id.push(b'=');
+                id.extend_from_slice(&buf);
+                id.push(0);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = fs::read_to_string("/proc/cpuinfo") {
+            for line in text.lines() {
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("model name") || lower.starts_with("hardware") || lower.starts_with("processor") {
+                    if lower.starts_with("processor") && !id.is_empty() {
+                        continue;
+                    }
+                    id.extend_from_slice(line.as_bytes());
+                    id.push(b'\n');
+                }
+            }
+        }
+    }
+    if id.is_empty() {
+        id.extend_from_slice(std::env::consts::ARCH.as_bytes());
+    }
+    id
+}
+
+fn clang_identity() -> Vec<u8> {
+    let mut id = Vec::new();
+    for key in ["SDKROOT", "DEVELOPER_DIR", "TOOLCHAIN_DIR", "MACOSX_DEPLOYMENT_TARGET"] {
+        if let Some(v) = std::env::var_os(key) {
+            id.extend_from_slice(key.as_bytes());
+            id.push(b'=');
+            id.extend_from_slice(v.to_string_lossy().as_bytes());
+            id.push(0);
+        }
+    }
+    let mut clang_path: Option<PathBuf> = None;
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join("clang");
+            if cand.is_file() {
+                clang_path = Some(cand);
+                break;
+            }
+        }
+    }
+    let cand = clang_path.unwrap_or_else(|| PathBuf::from("clang"));
+    let resolved = fs::canonicalize(&cand).unwrap_or(cand);
+    id.extend_from_slice(resolved.to_string_lossy().as_bytes());
+    id.push(0);
+    if let Ok(meta) = fs::metadata(&resolved) {
+        id.extend_from_slice(&meta.len().to_le_bytes());
+        if let Ok(modified) = meta.modified() {
+            if let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH) {
+                id.extend_from_slice(&since.as_secs().to_le_bytes());
+                id.extend_from_slice(&since.subsec_nanos().to_le_bytes());
+            }
+        }
+    }
+    id
+}
+
 fn build_cache_key(llvm: &str, opt_level: u32, uses_gpu: bool) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
-    fnv_field(&mut h, "flux-link-v1", b"");
+    fnv_field(&mut h, "flux-link-v2", b"");
     fnv_field(&mut h, "llvm", llvm.as_bytes());
     fnv_field(&mut h, "runtime", RUNTIME_ARCHIVE);
     fnv_field(&mut h, "triple", host_triple().as_bytes());
+    fnv_field(&mut h, "cpu", &host_cpu_identity());
+    fnv_field(&mut h, "clang", &clang_identity());
     fnv_field(&mut h, "opt", &opt_level.to_le_bytes());
     fnv_field(&mut h, "gpu", &[uses_gpu as u8]);
     h

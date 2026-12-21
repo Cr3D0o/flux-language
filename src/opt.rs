@@ -88,24 +88,37 @@ fn reachable_blocks(func: &IrFunction) -> Vec<bool> {
 
 pub fn prune_unreachable(func: &mut IrFunction) -> bool {
     let n = func.blocks.len();
+    if n == 0 {
+        return false;
+    }
     let vis = reachable_blocks(func);
-    if vis.iter().all(|x| *x) {
-        // Still filter phi incoming values from non-predecessors.
-        let (preds, _) = preds_succs(func);
-        let mut changed = false;
-        for b in 0..n {
-            for inst in &mut func.blocks[b].insts {
-                if let Inst::Phi { incoming, dst, .. } = inst {
-                    let pred_set: HashSet<u32> = preds[b].iter().map(|p| *p as u32).collect();
-                    let before = incoming.len();
-                    incoming.retain(|(_, pb)| pred_set.contains(pb));
-                    if incoming.len() != before {
-                        changed = true;
-                    }
-                    let _ = dst;
+    let (preds, _) = preds_succs(func);
+    let mut changed = false;
+    // A phi must have exactly one incoming value per actual predecessor edge
+    // in the retained CFG. Filtering only by reachability left stale entries
+    // when branch folding/threading removed one edge from a live predecessor.
+    for b in 0..n {
+        if !vis[b] {
+            continue;
+        }
+        let pred_set: HashSet<u32> = preds[b]
+            .iter()
+            .copied()
+            .filter(|p| *p < n && vis[*p])
+            .map(|p| p as u32)
+            .collect();
+        for inst in &mut func.blocks[b].insts {
+            if let Inst::Phi { incoming, .. } = inst {
+                let before = incoming.len();
+                let mut seen: HashSet<u32> = HashSet::new();
+                incoming.retain(|(_, pb)| pred_set.contains(pb) && seen.insert(*pb));
+                if incoming.len() != before {
+                    changed = true;
                 }
             }
         }
+    }
+    if vis.iter().all(|x| *x) {
         return changed;
     }
     let mut map = vec![u32::MAX; n];
@@ -128,7 +141,7 @@ pub fn prune_unreachable(func: &mut IrFunction) -> bool {
         b.id = map[old];
         for inst in &mut b.insts {
             if let Inst::Phi { incoming, .. } = inst {
-                incoming.retain(|(_, pb)| (*pb as usize) < n && vis[*pb as usize]);
+                // Entries were validated against live predecessor edges above.
                 for (_, pb) in incoming.iter_mut() {
                     *pb = map[*pb as usize];
                 }
@@ -590,6 +603,18 @@ pub fn simplify(func: &mut IrFunction) -> u64 {
     count
 }
 
+// Structural identity for operands used by value-folding passes. Floats must
+// compare by bit pattern: IEEE +0.0 == -0.0, but they produce different results
+// for operations such as 1.0 / x and must never be merged by phi/SCCP folding.
+fn operand_identical(a: &Operand, b: &Operand) -> bool {
+    match (a, b) {
+        (Operand::Val(x), Operand::Val(y)) => x == y,
+        (Operand::Const(Const::Float(x)), Operand::Const(Const::Float(y))) => x.to_bits() == y.to_bits(),
+        (Operand::Const(x), Operand::Const(y)) => x == y,
+        _ => false,
+    }
+}
+
 fn migrate_phi_incoming(func: &mut IrFunction) -> bool {
     let mut changed = false;
     for bi in 0..func.blocks.len() {
@@ -603,7 +628,7 @@ fn migrate_phi_incoming(func: &mut IrFunction) -> bool {
                         .filter(|o| **o != Operand::Val(*dst));
                     let first = non_self.next().cloned();
                     match first {
-                        Some(first) if non_self.all(|o| *o == first) => Some((*dst, first)),
+                        Some(first) if non_self.all(|o| operand_identical(o, &first)) => Some((*dst, first)),
                         _ => None,
                     }
                 }
@@ -1450,7 +1475,6 @@ pub fn licm(func: &mut IrFunction) -> u64 {
             pre_insts.extend(to_hoist);
             // The preheader terminator stays Br(header).
         }
-        let _ = (&header_map, &header_map.len());
     }
     hoisted
 }
@@ -2231,18 +2255,28 @@ pub fn eliminate_redundant_casts(func: &mut IrFunction) -> u64 {
 // Sparse conditional constant propagation (SCCP)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum Lat {
     Top,
     Const(Operand),
     Bottom,
 }
 
+impl PartialEq for Lat {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Lat::Top, Lat::Top) | (Lat::Bottom, Lat::Bottom) => true,
+            (Lat::Const(x), Lat::Const(y)) => operand_identical(x, y),
+            _ => false,
+        }
+    }
+}
+
 fn lat_meet(a: Lat, b: Lat) -> Lat {
     match (a, b) {
         (Lat::Bottom, _) | (_, Lat::Bottom) => Lat::Bottom,
         (Lat::Top, x) | (x, Lat::Top) => x,
-        (Lat::Const(x), Lat::Const(y)) if x == y => Lat::Const(x),
+        (Lat::Const(x), Lat::Const(y)) if operand_identical(&x, &y) => Lat::Const(x),
         (Lat::Const(_), Lat::Const(_)) => Lat::Bottom,
     }
 }
@@ -2379,7 +2413,7 @@ pub fn sccp(func: &mut IrFunction) -> u64 {
                 q.push_back(target);
             }
         };
-        let edge_and_push = |from: usize, to: usize, edges: &mut HashSet<(usize, usize)>, exec: &mut Vec<bool>, in_q: &mut Vec<bool>, q: &mut VecDeque<usize>, changed: &mut bool| {
+        let edge_and_push = |from: usize, to: usize, edges: &mut HashSet<(usize, usize)>, exec: &mut Vec<bool>, in_q: &mut Vec<bool>, q: &mut VecDeque<usize>| {
             if to >= exec.len() {
                 return;
             }
@@ -2387,17 +2421,15 @@ pub fn sccp(func: &mut IrFunction) -> u64 {
             let new_block = !exec[to];
             exec[to] = true;
             if inserted || new_block {
-                *changed = true;
                 if !in_q[to] {
                     in_q[to] = true;
                     q.push_back(to);
                 }
             }
         };
-        let mut edge_changed = false;
         match func.blocks[b].term.clone() {
             Term::Br(t) => {
-                edge_and_push(b, t as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue, &mut edge_changed);
+                edge_and_push(b, t as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue);
             }
             Term::CondBr { cond, t, f } => {
                 let known = match &cond {
@@ -2409,17 +2441,16 @@ pub fn sccp(func: &mut IrFunction) -> u64 {
                     _ => None,
                 };
                 match known {
-                    Some(true) => edge_and_push(b, t as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue, &mut edge_changed),
-                    Some(false) => edge_and_push(b, f as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue, &mut edge_changed),
+                    Some(true) => edge_and_push(b, t as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue),
+                    Some(false) => edge_and_push(b, f as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue),
                     None => {
-                        edge_and_push(b, t as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue, &mut edge_changed);
-                        edge_and_push(b, f as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue, &mut edge_changed);
+                        edge_and_push(b, t as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue);
+                        edge_and_push(b, f as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue);
                     }
                 }
             }
             _ => {}
         }
-        let _ = edge_changed;
         for ub in requeue {
             push_block(ub, &mut executable, &mut in_queue, &mut queue);
         }
@@ -2489,8 +2520,7 @@ pub fn dse(func: &mut IrFunction) -> u64 {
                     let load_span = access_span(func, &defs, ptr, *ty);
                     pending.retain(|(_, sp, _, _)| !spans_may_alias(*sp, load_span));
                 }
-                Inst::Store { ptr, val, ty } => {
-                    let _ = val;
+                Inst::Store { ptr, ty, .. } => {
                     let new_span = access_span(func, &defs, ptr, *ty);
                     let new_bytes = ty_store_bytes(*ty);
                     pending.retain(|(idx, old_span, old_ptr, old_ty)| {
@@ -2991,7 +3021,18 @@ pub fn check_module(module: &IrModule) -> Result<(), String> {
         if f.blocks.is_empty() {
             return Err(format!("function '{}' has no blocks", f.name));
         }
+        if f.entry != 0 {
+            return Err(format!("function '{}': entry block must be 0", f.name));
+        }
         let n = f.blocks.len();
+        let mut actual_preds: Vec<HashSet<BlockId>> = vec![HashSet::new(); n];
+        for b in &f.blocks {
+            for s in b.term.successors() {
+                if (s as usize) < n {
+                    actual_preds[s as usize].insert(b.id);
+                }
+            }
+        }
         for (bi, b) in f.blocks.iter().enumerate() {
             if b.id as usize != bi {
                 return Err(format!("function '{}': block id {} is not at index {}", f.name, b.id, bi));
@@ -3003,9 +3044,30 @@ pub fn check_module(module: &IrModule) -> Result<(), String> {
                         if seen_non_phi {
                             return Err(format!("function '{}': phi node is not at the start of block {}", f.name, b.id));
                         }
+                        let mut incoming_preds: HashSet<BlockId> = HashSet::new();
                         for (_, pb) in incoming {
                             if *pb as usize >= n {
                                 return Err(format!("function '{}': phi incoming block {} does not exist", f.name, pb));
+                            }
+                            if !actual_preds[bi].contains(pb) {
+                                return Err(format!(
+                                    "function '{}': phi incoming block {} is not a predecessor of block {}",
+                                    f.name, pb, b.id
+                                ));
+                            }
+                            if !incoming_preds.insert(*pb) {
+                                return Err(format!(
+                                    "function '{}': duplicate phi incoming block {} in block {}",
+                                    f.name, pb, b.id
+                                ));
+                            }
+                        }
+                        for p in &actual_preds[bi] {
+                            if !incoming_preds.contains(p) {
+                                return Err(format!(
+                                    "function '{}': phi node in block {} is missing predecessor {}",
+                                    f.name, b.id, p
+                                ));
                             }
                         }
                     }
@@ -3039,6 +3101,90 @@ pub fn check_module(module: &IrModule) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // Pipeline
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sccp_lattice_preserves_signed_zero() {
+        let pos = Lat::Const(Operand::Const(Const::Float(0.0)));
+        let neg = Lat::Const(Operand::Const(Const::Float(-0.0)));
+        assert!(pos != neg);
+        assert_eq!(lat_meet(pos.clone(), neg.clone()), Lat::Bottom);
+        assert_eq!(lat_meet(pos.clone(), pos.clone()), pos);
+        let same_neg = Lat::Const(Operand::Const(Const::Float(-0.0)));
+        assert_eq!(lat_meet(neg.clone(), same_neg), neg);
+    }
+
+    #[test]
+    fn prune_removes_stale_phi_edge_and_verifier_rejects_it() {
+        let mut func = IrFunction {
+            name: "f".into(),
+            params: Vec::new(),
+            ret: IrTy::I64,
+            entry: 0,
+            blocks: vec![
+                IrBlock {
+                    id: 0,
+                    insts: Vec::new(),
+                    term: Term::CondBr { cond: Operand::Const(Const::Bool(true)), t: 1, f: 2 },
+                },
+                IrBlock { id: 1, insts: Vec::new(), term: Term::Br(3) },
+                IrBlock { id: 2, insts: Vec::new(), term: Term::Br(4) },
+                IrBlock {
+                    id: 3,
+                    insts: vec![Inst::Phi {
+                        dst: 1,
+                        ty: IrTy::I64,
+                        incoming: vec![(Operand::int(7), 1), (Operand::int(9), 2)],
+                    }],
+                    term: Term::Return(Some(Operand::Val(1))),
+                },
+                IrBlock { id: 4, insts: Vec::new(), term: Term::Return(Some(Operand::int(0))) },
+            ],
+        };
+        let mut module = IrModule::new();
+        module.functions.push(func.clone());
+        assert!(check_module(&module).is_err());
+        assert!(prune_unreachable(&mut func));
+        let phi = func
+            .blocks
+            .iter()
+            .find_map(|b| {
+                b.insts.iter().find_map(|i| match i {
+                    Inst::Phi { incoming, .. } => Some(incoming.clone()),
+                    _ => None,
+                })
+            });
+        assert_eq!(phi, Some(vec![(Operand::int(7), 1)]));
+        module.functions = vec![func];
+        assert!(check_module(&module).is_ok());
+    }
+
+    #[test]
+    fn trivial_phi_does_not_merge_signed_zero() {
+        let mut func = IrFunction {
+            name: "f".into(),
+            params: Vec::new(),
+            ret: IrTy::F64,
+            entry: 0,
+            blocks: vec![
+                IrBlock { id: 0, insts: Vec::new(), term: Term::Br(1) },
+                IrBlock {
+                    id: 1,
+                    insts: vec![Inst::Phi {
+                        dst: 1,
+                        ty: IrTy::F64,
+                        incoming: vec![(Operand::Const(Const::Float(0.0)), 0), (Operand::Const(Const::Float(-0.0)), 0)],
+                    }],
+                    term: Term::Return(Some(Operand::Val(1))),
+                },
+            ],
+        };
+        assert!(!migrate_phi_incoming(&mut func));
+    }
+}
 
 fn bump(stats: &mut Vec<(String, u64)>, name: &str, n: u64) {
     if n == 0 {

@@ -45,6 +45,9 @@ DIFF_EXAMPLES = list(EXAMPLES.keys()) + [
     "optim_nested_generics_borrow.flux",
     "optim_cfg_casts.flux",
     "optim_vector.flux",
+    "optim_float_signed_zero.flux",
+    "optim_branch_thread.flux",
+    "optim_comptime_memo.flux",
 ]
 
 
@@ -88,6 +91,9 @@ def main():
         ("optim_loop_param.flux", "511388\n627243\n0", ()),
         ("optim_nested_generics_borrow.flux", "32\n0\n-2\n2", ("CFG simplifications:", "GVN/CSE:", "inlined calls:")),
         ("optim_cfg_casts.flux", "33", ("CFG simplifications:", "redundant casts removed:", "functions specialised:")),
+        ("optim_float_signed_zero.flux", "-1\n1", ()),
+        ("optim_branch_thread.flux", "8\n13", ("redundant branches removed:",)),
+        ("optim_comptime_memo.flux", "9227465", ()),
     )
     for name, expected, needed_stats in optimizer_cases:
         path = ROOT / "tests" / "runtime" / name
