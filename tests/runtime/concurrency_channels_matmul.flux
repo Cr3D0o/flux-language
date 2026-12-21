@@ -59,5 +59,14 @@ fn main() -> i32 {
         round += 1;
     }
     println(round);
+
+    // Two simultaneously live channels must be independent.
+    let ca = channel_new(4);
+    let cb = channel_new(4);
+    channel_send(ca, 11);
+    channel_send(cb, 22);
+    println(channel_recv(ca) + channel_recv(cb));
+    channel_close(ca);
+    channel_close(cb);
     return 0;
 }

@@ -312,23 +312,95 @@ _Static_assert(offsetof(FluxJob, inline_payload) % 8 == 0, "inline task payload 
 // cache needs no locks, so workers and joiners never contend for task memory;
 // overflow blocks return to libc's per-thread allocator. Large payloads keep
 // one malloc/free pair.
-static _Thread_local FluxJob *tls_job_cache = NULL;
-static _Thread_local int tls_job_cache_count = 0;
+typedef struct FluxJobCache {
+    FluxJob *head;
+    int count;
+} FluxJobCache;
+
+// The cache object is owned by a pthread-specific slot, not only by
+// _Thread_local storage: macOS tears down _Thread_local before pthread key
+// destructors, so the destructor must receive the cache pointer directly.
+static _Thread_local FluxJobCache *tls_job_cache = NULL;
+static pthread_key_t g_job_cache_key;
+static int g_job_cache_key_ok = 0;
+static pthread_once_t g_job_cache_once = PTHREAD_ONCE_INIT;
+#ifdef FLUX_RUNTIME_TEST
+static _Atomic int g_test_thread_exit_flushes = 0;
+int __flux_test_tls_cache_flushes(void) {
+    return atomic_load_explicit(&g_test_thread_exit_flushes, memory_order_relaxed);
+}
+#endif
+
+static void job_cache_destroy(FluxJobCache *cache) {
+    if (!cache) return;
+    FluxJob *j = cache->head;
+    while (j) {
+        FluxJob *next = j->next;
+        free(j);
+        j = next;
+    }
+    free(cache);
+}
 
 static void flush_tls_job_cache(void) {
-    while (tls_job_cache) {
-        FluxJob *j = tls_job_cache;
-        tls_job_cache = j->next;
+    if (!tls_job_cache) return;
+    FluxJob *j = tls_job_cache->head;
+    while (j) {
+        FluxJob *next = j->next;
         free(j);
+        j = next;
     }
-    tls_job_cache_count = 0;
+    tls_job_cache->head = NULL;
+    tls_job_cache->count = 0;
+}
+
+static void job_cache_thread_exit(void *ptr) {
+    FluxJobCache *cache = (FluxJobCache *)ptr;
+    if (!cache) return;
+#ifdef FLUX_RUNTIME_TEST
+    if (cache->count > 0) atomic_fetch_add_explicit(&g_test_thread_exit_flushes, 1, memory_order_relaxed);
+#endif
+    job_cache_destroy(cache);
+}
+
+static void job_cache_atexit(void) {
+    if (g_job_cache_key_ok) {
+        FluxJobCache *cache = (FluxJobCache *)pthread_getspecific(g_job_cache_key);
+        if (cache) {
+            (void)pthread_setspecific(g_job_cache_key, NULL);
+            job_cache_destroy(cache);
+            return;
+        }
+    }
+    flush_tls_job_cache();
+}
+
+static void job_cache_key_init(void) {
+    g_job_cache_key_ok = pthread_key_create(&g_job_cache_key, job_cache_thread_exit) == 0;
+    (void)atexit(job_cache_atexit);
+}
+
+// Register a cache object and destructor once per host thread so cached jobs
+// are freed when the thread exits without shutdown_threads(); atexit covers main.
+static int job_cache_register_thread(void) {
+    if (tls_job_cache) return 1;
+    pthread_once(&g_job_cache_once, job_cache_key_init);
+    if (!g_job_cache_key_ok) return 0;
+    FluxJobCache *cache = (FluxJobCache *)calloc(1, sizeof(FluxJobCache));
+    if (!cache) return 0;
+    if (pthread_setspecific(g_job_cache_key, cache) != 0) {
+        free(cache);
+        return 0;
+    }
+    tls_job_cache = cache;
+    return 1;
 }
 
 static FluxJob *job_pool_alloc_small(void) {
-    if (tls_job_cache) {
-        FluxJob *j = tls_job_cache;
-        tls_job_cache = j->next;
-        tls_job_cache_count--;
+    if (tls_job_cache && tls_job_cache->head) {
+        FluxJob *j = tls_job_cache->head;
+        tls_job_cache->head = j->next;
+        tls_job_cache->count--;
         return j;
     }
     return (FluxJob *)malloc(sizeof(FluxJob));
@@ -339,11 +411,14 @@ static void job_release(FluxJob *job) {
         free(job);
         return;
     }
-    if (tls_job_cache_count < FLUX_JOB_TLS_CACHE) {
-        job->next = tls_job_cache;
-        tls_job_cache = job;
-        tls_job_cache_count++;
-        return;
+    if (job_cache_register_thread()) {
+        FluxJobCache *cache = tls_job_cache;
+        if (cache && cache->count < FLUX_JOB_TLS_CACHE) {
+            job->next = cache->head;
+            cache->head = job;
+            cache->count++;
+            return;
+        }
     }
     free(job);
 }
@@ -511,18 +586,20 @@ static void global_push_locked(FluxJob *job) {
     if (g_pool.global_tail) g_pool.global_tail->next = job;
     else g_pool.global_head = job;
     g_pool.global_tail = job;
-    atomic_fetch_add_explicit(&g_global_queued, 1, memory_order_release);
+    // seq_cst pairs with the worker's idle_count++ -> global_queued scan so
+    // a spawn and a worker going to sleep cannot both miss each other.
+    atomic_fetch_add_explicit(&g_global_queued, 1, memory_order_seq_cst);
 }
 
 static FluxJob *global_pop(void) {
-    if (atomic_load_explicit(&g_global_queued, memory_order_acquire) == 0) return NULL;
+    if (atomic_load_explicit(&g_global_queued, memory_order_seq_cst) == 0) return NULL;
     pthread_mutex_lock(&g_global_mu);
     FluxJob *job = g_pool.global_head;
     if (job) {
         g_pool.global_head = job->next;
         if (!g_pool.global_head) g_pool.global_tail = NULL;
         job->next = NULL;
-        atomic_fetch_sub_explicit(&g_global_queued, 1, memory_order_release);
+        atomic_fetch_sub_explicit(&g_global_queued, 1, memory_order_seq_cst);
     }
     pthread_mutex_unlock(&g_global_mu);
     return job;
@@ -544,7 +621,7 @@ static FluxJob *find_job(FluxWorker *self) {
         FluxJob *job = deque_pop(self);
         if (job) return job;
     }
-    int n = g_pool.worker_count;
+    int n = atomic_load_explicit(&g_pool.worker_count, memory_order_acquire);
     if (n > 1) {
         int start = 0;
         if (self) start = (int)(self->rng++ % (uint64_t)n);
@@ -624,9 +701,16 @@ static void join_job(FluxJob *job, void *result_out) {
     job_release(job);
 }
 
+#ifdef __linux__
+static void maybe_pin_worker(int index);
+#endif
+
 static void *worker_main(void *arg) {
     FluxWorker *self = (FluxWorker *)arg;
     tls_worker = self;
+#ifdef __linux__
+    maybe_pin_worker(self->index);
+#endif
     for (;;) {
         FluxJob *job = find_job(self);
         if (job) {
@@ -653,7 +737,7 @@ static void *worker_main(void *arg) {
             if (t < b) { have_work = 1; break; }
         }
         if (!have_work) {
-            have_work = atomic_load_explicit(&g_global_queued, memory_order_acquire) > 0;
+            have_work = atomic_load_explicit(&g_global_queued, memory_order_seq_cst) > 0;
         }
         if (have_work) {
             atomic_fetch_sub_explicit(&g_idle_count, 1, memory_order_seq_cst);
@@ -731,9 +815,6 @@ static void pool_init(void) {
             break;
         }
         started++;
-#ifdef __linux__
-        maybe_pin_worker(i);
-#endif
     }
     atomic_store_explicit(&g_pool.worker_count, started, memory_order_release);
     atomic_store_explicit(&g_pool.initialized, 1, memory_order_release);
@@ -743,7 +824,7 @@ static void pool_init(void) {
 void *__flux_task_spawn(void *entry_ptr, const void *args, uint64_t args_size, uint64_t result_size) {
     pool_init();
     FluxJob *job = job_create((FluxTaskEntry)entry_ptr, args, (size_t)args_size, (size_t)result_size);
-    if (g_pool.worker_count == 0) {
+    if (atomic_load_explicit(&g_pool.worker_count, memory_order_acquire) == 0) {
         execute_job(job);
         return job;
     }
@@ -1206,7 +1287,7 @@ static pthread_mutex_t g_channel_table_mu = PTHREAD_MUTEX_INITIALIZER;
 static FluxChannel g_channels[FLUX_MAX_CHANNELS];
 
 static uint64_t channel_handle(int slot, uint32_t gen) {
-    return ((uint64_t)gen << 16) | (uint64_t)slot | 1u;
+    return ((uint64_t)gen << 16) | (uint64_t)(slot + 1u);
 }
 
 static FluxChannel *channel_acquire(uint64_t handle) {
@@ -1309,13 +1390,18 @@ void __flux_channel_send(uint64_t handle, int64_t value) {
 int64_t __flux_channel_recv(uint64_t handle) {
     FluxChannel *ch = channel_acquire(handle);
     pthread_mutex_lock(&ch->mu);
+    if (ch->closed) {
+        pthread_mutex_unlock(&ch->mu);
+        channel_release(ch);
+        __flux_panic("channel is closed");
+    }
     while (ch->count == 0 && !ch->closed) {
         pthread_cond_wait(&ch->not_empty, &ch->mu);
     }
-    if (ch->count == 0 && ch->closed) {
+    if (ch->closed) {
         pthread_mutex_unlock(&ch->mu);
         channel_release(ch);
-        __flux_panic("channel is closed and empty");
+        __flux_panic("channel is closed");
     }
     int64_t value = ch->buf[ch->head];
     ch->head = (ch->head + 1u) % ch->cap;

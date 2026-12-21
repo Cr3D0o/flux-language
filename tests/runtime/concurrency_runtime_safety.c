@@ -35,6 +35,7 @@ extern void __flux_completion_signal(void *event);
 extern void __flux_completion_wait(void *event);
 extern void __flux_completion_free(void *event);
 extern void __flux_test_fail_create_after(int count);
+extern int __flux_test_tls_cache_flushes(void);
 
 typedef struct {
     int64_t a;
@@ -235,6 +236,7 @@ static int mode_stress(void) {
     pthread_t threads[HOSTS];
     HostArgs args[HOSTS];
     atomic_int failures = 0;
+    int flushes_before = __flux_test_tls_cache_flushes();
     for (int i = 0; i < HOSTS; i++) {
         args[i].id = i + 1;
         args[i].iterations = ITERS;
@@ -242,6 +244,10 @@ static int mode_stress(void) {
         if (pthread_create(&threads[i], NULL, host_thread, &args[i]) != 0) return 1;
     }
     for (int i = 0; i < HOSTS; i++) pthread_join(threads[i], NULL);
+    if (__flux_test_tls_cache_flushes() <= flushes_before) {
+        fprintf(stderr, "stress: host thread TLS job cache was not flushed on exit\n");
+        atomic_fetch_add(&failures, 1);
+    }
     __flux_pool_shutdown();
     return atomic_load(&failures) ? 1 : 0;
 }
@@ -298,6 +304,35 @@ static void entry_consume(const void *args, void *result) {
 static int mode_channel(void) {
     int failures = 0;
     setenv("FLUX_THREADS", "8", 1);
+    // Multiple live channels must have distinct handles and independent data.
+    {
+        enum { LIVE = 64 };
+        uint64_t handles[LIVE];
+        for (int i = 0; i < LIVE; i++) {
+            handles[i] = __flux_channel_new(4);
+            for (int j = 0; j < i; j++) {
+                if (handles[i] == handles[j]) {
+                    fprintf(stderr, "channel: duplicate live handle at %d/%d\n", i, j);
+                    failures++;
+                }
+            }
+        }
+        for (int i = 0; i < LIVE; i++) __flux_channel_send(handles[i], 1000 + i);
+        for (int i = 0; i < LIVE; i++) {
+            int64_t got = __flux_channel_recv(handles[i]);
+            if (got != 1000 + i) {
+                fprintf(stderr, "channel: independent traffic mismatch %d got %lld\n", i, (long long)got);
+                failures++;
+            }
+        }
+        for (int i = 0; i < LIVE; i += 2) __flux_channel_close(handles[i]);
+        // Remaining odd channels are still live after even channels closed.
+        for (int i = 1; i < LIVE; i += 2) {
+            __flux_channel_send(handles[i], -i);
+            if (__flux_channel_recv(handles[i]) != -i) failures++;
+        }
+        for (int i = 1; i < LIVE; i += 2) __flux_channel_close(handles[i]);
+    }
     // Reuse more slots than the table holds to exercise close/reclaim.
     for (int i = 0; i < 200; i++) {
         uint64_t ch = __flux_channel_new(4);

@@ -2164,13 +2164,21 @@ impl<'a> FnLower<'a> {
 
     fn binding_array_data(&mut self, bid: BindingId) -> Result<(Val, Operand, Ty), CompileError> {
         let loc = self.binding_locs.get(&bid).cloned().ok_or_else(|| CompileError::new("internal error: missing array binding", Span::default()))?;
-        match &loc.ty {
+        let mut cur = loc.ty.clone();
+        let mut base_ptr = loc.ptr;
+        // A reference binding stores a pointer value in its scalar slot; load
+        // it (and any nested reference level) to reach the collection value.
+        while let Ty::Ref(inner, _) = cur {
+            base_ptr = self.load(Operand::Val(base_ptr), IrTy::Ptr);
+            cur = *inner;
+        }
+        match &cur {
             Ty::Vec(elem) => {
-                let data = self.load(Operand::Val(loc.ptr), IrTy::Ptr);
-                let len = self.load_i64(loc.ptr, 8);
+                let data = self.load(Operand::Val(base_ptr), IrTy::Ptr);
+                let len = self.load_i64(base_ptr, 8);
                 Ok((data, Operand::Val(len), (**elem).clone()))
             }
-            Ty::Array(elem, n) => Ok((loc.ptr, Operand::int(*n as i128), (**elem).clone())),
+            Ty::Array(elem, n) => Ok((base_ptr, Operand::int(*n as i128), (**elem).clone())),
             _ => Err(CompileError::new("internal error: parallel loop target is not an array or Vec", Span::default())),
         }
     }

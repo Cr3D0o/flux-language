@@ -80,7 +80,7 @@ def main():
         ("nested_spawn.flux", "42"),
         ("repeated_spawn.flux", "40000"),
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),
-        ("concurrency_channels_matmul.flux", "17171200\n16770000\n203998000\n203998000\n100"),
+        ("concurrency_channels_matmul.flux", "17171200\n16770000\n203998000\n203998000\n100\n33"),
     )
     for name, expected in runtime_expected:
         r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
@@ -89,6 +89,18 @@ def main():
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:500])
+    # Auto-parallel loops must also work through collection reference parameters.
+    ref_file = ROOT / "tests" / "runtime" / "concurrency_ref_params.flux"
+    r = run([str(FLUXC), "run", str(ref_file), "--stats"])
+    ok = (
+        r.returncode == 0
+        and r.stdout.strip() == "799967\n8000\n0"
+        and "auto-parallel loops: 3" in r.stderr
+    )
+    print(f"{'PASS' if ok else 'FAIL'} runtime concurrency_ref_params.flux auto-parallel references")
+    if not ok:
+        failures += 1
+        print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
     # Concurrency runtime safety harness: channels, parallel helpers, spawn/join,
     # cancellation, shutdown, worker-creation failure and completion events.
     with tempfile.TemporaryDirectory() as td:
@@ -133,11 +145,32 @@ def main():
                     print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
         else:
             print("SKIP concurrency runtime TSAN (thread sanitizer unavailable)")
+        asan = td / "concurrency_runtime_safety_asan"
+        rb = run([
+            "clang", "-O1", "-g", "-std=c11", "-DFLUX_RUNTIME_TEST",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-pthread",
+            str(ROOT / "runtime" / "flux_rt.c"),
+            str(ROOT / "tests" / "runtime" / "concurrency_runtime_safety.c"),
+            "-o", str(asan),
+        ])
+        if rb.returncode == 0:
+            env = dict(os.environ)
+            env["ASAN_OPTIONS"] = "detect_leaks=0"
+            for mode in modes:
+                rr = run([str(asan), mode], env=env)
+                ok = rr.returncode == 0 and rr.stdout.strip() == f"concurrency-runtime-{mode}-ok"
+                print(f"{'PASS' if ok else 'FAIL'} concurrency runtime ASAN/UBSAN {mode}")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+        else:
+            print("SKIP concurrency runtime ASAN/UBSAN (sanitizer unavailable)")
     for name, msg in (
         ("par_bounds_fail.flux", "bounds check failed"),
         ("par_matmul_len_fail.flux", "parallel matrix length mismatch"),
         ("bad_channel_handle.flux", "invalid channel handle"),
         ("bad_channel_closed.flux", "invalid or closed channel handle"),
+        ("bad_channel_closed_buffered.flux", "invalid or closed channel handle"),
     ):
         r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
         ok = r.returncode != 0 and msg in r.stderr

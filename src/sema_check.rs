@@ -1783,7 +1783,13 @@ impl Checker {
         if *bid == loop_bid {
             return None;
         }
-        let elem = match &self.out.bindings[*bid as usize].ty {
+        // Indexing peels references, so loops over &Vec, &mut Vec and array
+        // reference parameters are eligible just like owned bindings.
+        let mut ty = &self.out.bindings[*bid as usize].ty;
+        while let Ty::Ref(inner, _) = ty {
+            ty = inner;
+        }
+        let elem = match ty {
             Ty::Vec(e) => (**e).clone(),
             Ty::Array(e, _) => (**e).clone(),
             _ => return None,
