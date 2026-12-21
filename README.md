@@ -160,16 +160,16 @@ Real GPU result on the same machine: `examples/gpu_add.flux` computes float vect
 
 | Workload | FLUX GPU / wall ms | Native Metal GPU / wall ms | C ms | C++ ms | Rust ms |
 |---|---:|---:|---:|---:|---:|
-| `vec_add` 16M f32 × 20 | 48.06 / 48.98 (83.8 GB/s) | 49.77 / 50.15 (80.9 GB/s) | 54.73 | 53.83 | 54.18 |
-| `bandwidth` copy 16M f32 × 20 | 32.43 / 32.75 (82.8 GB/s) | 32.74 / 33.09 (82.0 GB/s) | 35.88 | 35.05 | 35.99 |
-| `matmul` 512³ f32 × 5 | 4.32 / 4.83 (310 GFLOPS) | 1.68 / 2.19 (800 GFLOPS) | 46.38 | 46.28 | 46.33 |
-| `reduce` 16M i32 × 10 | 9.69 / 10.56 | 9.55 / 9.84 | 11.07 | 10.79 | 11.53 |
-| `image` 2048² stencil × 10 | 23.47 / 24.00 | 4.49 / 5.22 | 28.09 | 25.97 | 39.87 |
-| `large_scale` 64M i32 × 4 | 26.45 / 26.75 | 25.54 / 25.83 | 35.60 | 30.27 | 33.07 |
-| `multi` 4×2M add batched | 12.82 / 15.79 | 13.04 / 16.01 | 12.68 | 12.95 | 13.62 |
-| `fused` affine 8M × 20 | 17.75 / 18.02 | 16.62 / 16.96 | 17.86 | 18.64 | 18.72 |
+| `vec_add` 16M f32 × 20 | 47.93 / 48.33 (84.0 GB/s) | 48.70 / 49.04 (82.7 GB/s) | 53.53 | 52.78 | 53.53 |
+| `bandwidth` copy 16M f32 × 20 | 31.72 / 32.39 (84.6 GB/s) | 32.49 / 33.03 (82.6 GB/s) | 35.88 | 34.91 | 35.68 |
+| `matmul` 512³ f32 × 5 | 4.07 / 4.77 (330 GFLOPS) | 2.19 / 2.52 (613 GFLOPS) | 46.30 | 46.27 | 46.36 |
+| `reduce` 16M i32 × 10 | 10.65 / 11.22 | 11.89 / 12.38 | 13.44 | 12.34 | 11.15 |
+| `image` 2048² stencil × 10 | 21.85 / 22.21 | 4.19 / 4.49 | 27.84 | 25.94 | 39.42 |
+| `large_scale` 64M i32 × 4 | 25.82 / 26.18 | 25.16 / 25.71 | 34.99 | 30.04 | 33.34 |
+| `multi` 4×2M add batched | 12.81 / 16.00 | 14.04 / 17.43 | 12.97 | 12.75 | 13.46 |
+| `fused` affine 8M × 20 | 16.02 / 16.36 | 16.16 / 16.50 | 17.58 | 16.97 | 17.38 |
 
-Measured findings: FLUX fuses scale+bias into one affine kernel for a **2.01×** wall-time reduction vs the unfused two-kernel sequence (native 1.99×); batching four independent 2M-element adds cuts wall time **1.51×** vs sync-per-kernel (native 1.61×); 4×4 register blocking gives 4.32 ms GPU vs 13.84 ms for the 16×16 shared-memory tile with the same checksum; naive matmul probes show **1.83×** faster MSL from Part 2 to Part 3 guard batching/CSE alone (37.16 → 20.33 ms), and the explicit-grid 4×4 kernel reaches 4.83 ms wall. GPU utilization is 0.92–0.99 on sustained workloads (`gpu_ms / wall_ms`, command-buffer active fraction), encode overhead is 0.03–0.08 ms per timed batch of 4–20 launches, and peak RSS/setup are reported separately. Native Metal remains faster on `image` (4.6× wall) and `matmul` (2.2× wall); closing that gap needs broader GPU bounds/vector codegen, not fewer checks. Tests pass with **0 failures**, including `gpu_kernel_features.flux`, threadgroup compile-fail checks, and runtime safety tests for allocation overflow, invalid/stale launch handles, bad grid/group, hidden-length launch, repeated execution and GPU timing (`benchmarks/results/gpu_part3_baseline_probes.json` preserves the before/after probe data).
+Measured findings: FLUX fuses scale+bias into one affine kernel for a **2.01×** wall-time reduction vs the unfused two-kernel sequence (native 2.00×; fused and unfused outputs both verified); batching four independent 2M-element adds per batch (10 batches) cuts wall time **1.75×** by medians vs sync-per-kernel (native 1.49×); 4×4 register blocking gives 4.07 ms GPU vs 13.91 ms for the 16×16 shared-memory tile with the same checksum; naive matmul probes show **1.83×** faster MSL from Part 2 to Part 3 guard batching/CSE alone (37.16 → 20.33 ms), and the explicit-grid 4×4 kernel reaches 4.77 ms wall. GPU utilization is 0.93–0.99 on sustained single workloads (`gpu_ms / wall_ms`, command-buffer active fraction; 0.80 for `multi`), encode overhead is 0.026–0.159 ms per timed batch of 4–20 launches, and peak RSS/setup are reported separately. Native Metal remains faster on `image` (4.9× wall) and `matmul` (1.9× wall); closing that gap needs broader GPU bounds/vector codegen, not fewer checks. Tests pass with **0 failures**, including `gpu_kernel_features.flux`, `gpu_div_guard_order.flux`, threadgroup compile-fail checks, and runtime safety tests for allocation overflow, invalid/stale launch handles, bad grid/group, hidden-length launch, repeated execution, churn and GPU timing (`benchmarks/results/gpu_part3_baseline_probes.json` preserves the before/after probe data).
 
 ## Repository layout
 

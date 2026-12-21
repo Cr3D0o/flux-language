@@ -24,7 +24,7 @@ IMPLS = ["flux", "native_metal", "c", "cpp", "rust"]
 BASE_KEYS = ["checksum", "setup_ns", "encode_ns", "wall_ns", "gpu_ns"]
 MATMUL_KEYS = BASE_KEYS + ["shared_checksum", "shared_encode_ns", "shared_wall_ns", "shared_gpu_ns"]
 MULTI_KEYS = BASE_KEYS + ["serial_encode_ns", "serial_wall_ns", "serial_gpu_ns"]
-FUSED_KEYS = BASE_KEYS + ["unfused_encode_ns", "unfused_wall_ns", "unfused_gpu_ns"]
+FUSED_KEYS = BASE_KEYS + ["unfused_encode_ns", "unfused_wall_ns", "unfused_gpu_ns", "unfused_checksum"]
 
 SCHEMAS = {
     "vec_add": BASE_KEYS,
@@ -125,6 +125,9 @@ def analyse(workload, impl, values, process_ms, peak_rss, extra):
     if workload == "matmul" and impl in ("flux", "native_metal"):
         if data["shared_checksum"] != EXPECTED[workload]:
             raise RuntimeError(f"{impl}/matmul: shared checksum {data['shared_checksum']} mismatch")
+    if workload == "fused":
+        if data["unfused_checksum"] != EXPECTED[workload]:
+            raise RuntimeError(f"{impl}/fused: unfused checksum {data['unfused_checksum']} mismatch")
     wall = data["wall_ns"]
     gpu = data["gpu_ns"]
     eff_ns = gpu if (impl in ("flux", "native_metal") and gpu > 0) else wall
@@ -244,7 +247,6 @@ def main():
                 builds_impl = builds[("flux", w)]["binary"] if impl == "flux" else builds[impl]["binary"]
                 cmd = [str(builds_impl)] + ([] if impl == "flux" else [w])
                 trials = []
-                raw_extra = {}
                 for trial in range(args.trials):
                     lines, process_ms, peak_rss = run_trial(cmd)
                     vals = []
@@ -259,10 +261,8 @@ def main():
                     merged = dict(data)
                     merged.update(derived)
                     merged.update(extra)
-                    # Keep serialized/fused extra timings and checksum.
+                    # Keep serialized/fused extra timings and checksums.
                     trials.append(merged)
-                    for k, v in merged.items():
-                        raw_extra.setdefault(k, []).append(v)
                 med = median_fields(trials, list(trials[0].keys()))
                 results["results"][w][impl] = {"median": med, "trials": trials}
 
@@ -278,7 +278,7 @@ def main():
         for impl in IMPLS:
             m = results["results"][w][impl]["median"]
             rss = m.get("peak_rss_bytes")
-            rss_mb = rss / (1024 * 1024) if rss else None
+            rss_mb = rss / 1_000_000 if rss else None
             gbps = m.get("gbps_effective")
             gflops = m.get("gflops_effective")
             print(f"{w:12s} {impl:13s} {fmt(m.get('gpu_ms'),3):>9s} {fmt(m.get('wall_ms'),3):>9s} "

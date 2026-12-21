@@ -223,7 +223,8 @@ int main(int argc, char **argv) {
         }
         wall_ns = (long long)(now_ns() - f0);
         checksum = (long long)(outf[0] + outf[n / 2] + outf[n - 1]);
-        ok &= check_ll((long long)(out[0] + out[n / 2] + out[n - 1]), 195, "fused-unfused");
+        a4 = (long long)(out[0] + out[n / 2] + out[n - 1]);
+        ok &= check_ll(a4, 195, "fused-unfused");
         ok &= check_ll(checksum, 195, mode);
         free(a); free(tmp); free(out); free(outf);
     } else {
@@ -241,8 +242,8 @@ int main(int argc, char **argv) {
         printf("%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n",
                checksum, setup_ns, enc_ns, wall_ns, gpu_ns, a1, a2, a3);
     } else if (strcmp(mode, "fused") == 0) {
-        printf("%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n",
-               checksum, setup_ns, enc_ns, wall_ns, gpu_ns, a1, a2, a3);
+        printf("%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n",
+               checksum, setup_ns, enc_ns, wall_ns, gpu_ns, a1, a2, a3, a4);
     }
     return 0;
 }

@@ -126,13 +126,20 @@ impl<'a> Msl<'a> {
         self.batch_guards = !exprs.iter().any(|e| expr_has_nested_index(e));
     }
 
-    fn take_prelude(&mut self) -> String {
-        let mut s = std::mem::take(&mut self.prelude);
+    /// Flushes pending combined bounds guards into the prelude before any
+    /// statement code that will actually load from memory (for example the
+    /// operand temporaries of integer division/remainder).
+    fn flush_guards(&mut self) {
         if !self.guard_conds.is_empty() {
             let conds = self.guard_conds.join(" || ");
-            s.push_str(&format!("if ({}) {{ return; }}\n", conds));
+            self.prelude.push_str(&format!("if ({}) {{ return; }}\n", conds));
             self.guard_conds.clear();
         }
+    }
+
+    fn take_prelude(&mut self) -> String {
+        self.flush_guards();
+        let mut s = std::mem::take(&mut self.prelude);
         self.idx_temps.clear();
         self.batch_guards = false;
         s
@@ -227,6 +234,15 @@ impl<'a> Msl<'a> {
                 let r = self.emit_expr(rhs)?;
                 let pre = self.take_prelude();
                 self.emit_pre_lines(&pre);
+                let lty = self.p.expr_ty.get(&lhs.id).cloned().unwrap_or(Ty::I64);
+                if matches!(op, AssignOp::DivAssign | AssignOp::RemAssign) && lty.is_int() {
+                    let t = self.fresh();
+                    self.line(&format!("const {} {} = {};", msl_ty(&lty), t, r));
+                    self.line(&format!("if ({} == 0) {{ return; }}", t));
+                    let ops = if *op == AssignOp::DivAssign { "/=" } else { "%=" };
+                    self.line(&format!("{} {} {};", l, ops, t));
+                    return Ok(());
+                }
                 let opstr = match op {
                     AssignOp::Assign => "=",
                     AssignOp::AddAssign => "+=",
@@ -444,6 +460,9 @@ impl<'a> Msl<'a> {
                 let lv = self.emit_expr(lhs)?;
                 let rv = self.emit_expr(rhs)?;
                 if matches!(op, BinOp::Div | BinOp::Rem) && lty.is_int() {
+                    // Materialising the operands reads memory, so all pending
+                    // slice/shared guards for this statement must run first.
+                    self.flush_guards();
                     let a = self.fresh();
                     let b = self.fresh();
                     self.prelude.push_str(&format!("const {} {} = {};\n", msl_ty(&lty), a, lv));

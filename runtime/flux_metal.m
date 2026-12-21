@@ -337,6 +337,7 @@ void __flux_gpu_write_u32(long handle, uint64_t index, uint32_t value) {
 void __flux_gpu_launch(int kernel_id, const long *handles, int nbufs,
                        const uint64_t *slots, int nslots, long grid, long group) {
     @autoreleasepool {
+      @synchronized ([NSObject class]) {
         if (!g_ready) {
             flux_gpu_fail(@"GPU runtime is not initialized");
             return;
@@ -456,6 +457,7 @@ void __flux_gpu_launch(int kernel_id, const long *handles, int nbufs,
         }
         [enc dispatchThreads:MTLSizeMake((NSUInteger)total, 1, 1)
         threadsPerThreadgroup:MTLSizeMake((NSUInteger)g, 1, 1)];
+      }
     }
 }
 
@@ -473,7 +475,9 @@ long __flux_gpu_available(void) {
 }
 
 int64_t __flux_gpu_last_gpu_ns(void) {
-    return (int64_t)g_last_gpu_ns;
+    @synchronized ([NSObject class]) {
+        return (int64_t)g_last_gpu_ns;
+    }
 }
 
 uint64_t __flux_gpu_bytes(long handle) {

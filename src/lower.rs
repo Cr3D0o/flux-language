@@ -1983,6 +1983,18 @@ impl<'a> FnLower<'a> {
                 let nbuf = kernel.params.iter().filter(|p| matches!(p.ty, Ty::Slice(_, _))).count();
                 let n_scalars = kernel.params.len() - nbuf;
                 let nslots = n_scalars + nbuf;
+                // Host argument order is grid, group, then kernel arguments.
+                // Lower grid/group first so side effects in those expressions
+                // happen in source order, before kernel parameter expressions.
+                let (grid, group) = if li.explicit_config {
+                    let (gv, gty) = self.lower_scalar(&all_args[1])?;
+                    let g64 = self.to_index_i64(gv, gty, &self.checked.expr_ty[&all_args[1].id].clone());
+                    let (tv, tty) = self.lower_scalar(&all_args[2])?;
+                    let t64 = self.to_index_i64(tv, tty, &self.checked.expr_ty[&all_args[2].id].clone());
+                    (g64, t64)
+                } else {
+                    (Operand::int(0), Operand::int(0))
+                };
                 let handles_slot = self.new_alloca(((nbuf as u64) * 8).max(8), 8, None);
                 let slots_slot = self.new_alloca(((nslots as u64) * 8).max(8), 8, None);
                 let mut scalar_index = 0usize;
@@ -2009,15 +2021,6 @@ impl<'a> FnLower<'a> {
                 // The runtime fills the hidden slice lengths from the buffer
                 // table after decoding each handle once, so the host launch
                 // path does not call __flux_gpu_bytes per slice per launch.
-                let (grid, group) = if li.explicit_config {
-                    let (gv, gty) = self.lower_scalar(&all_args[1])?;
-                    let g64 = self.to_index_i64(gv, gty, &self.checked.expr_ty[&all_args[1].id].clone());
-                    let (tv, tty) = self.lower_scalar(&all_args[2])?;
-                    let t64 = self.to_index_i64(tv, tty, &self.checked.expr_ty[&all_args[2].id].clone());
-                    (g64, t64)
-                } else {
-                    (Operand::int(0), Operand::int(0))
-                };
                 self.extern_call(
                     "__flux_gpu_launch",
                     vec![IrTy::I32, IrTy::Ptr, IrTy::I32, IrTy::Ptr, IrTy::I32, IrTy::I64, IrTy::I64],

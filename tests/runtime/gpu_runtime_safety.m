@@ -98,6 +98,20 @@ int main(int argc, char **argv) {
             printf("gpu-launch-safety-ok\n");
             return 0;
         }
+        if (strcmp(mode, "churn") == 0) {
+            __flux_gpu_init(kLaunchMsl, 1);
+            for (int i = 0; i < 2000; i++) {
+                long h = __flux_gpu_alloc(4, 4);
+                if (h <= 0) return 2;
+                uint64_t slots[1] = {0};
+                __flux_gpu_launch(0, &h, 1, slots, 1, 4, 4);
+                __flux_gpu_sync();
+                if (!check(__flux_gpu_read_i32(h, 0) == 42 && __flux_gpu_read_i32(h, 3) == 42, "churn launch result")) return 1;
+                __flux_gpu_free(h);
+            }
+            printf("gpu-churn-safety-ok\n");
+            return 0;
+        }
 
         int ok = 1;
         long h = __flux_gpu_alloc(16, 4);

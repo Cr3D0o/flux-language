@@ -56,6 +56,8 @@ impl Checker {
             if !matches!(body_ty, Ty::Unit | Ty::Never) {
                 return Err(CompileError::new(format!("gpu function '{}' must return unit", decl.name), decl.span));
             }
+            let mut shared_bytes = 0u64;
+            self.check_kernel_shared_total(&decl.body, &mut shared_bytes)?;
             self.out.kernels_in_order.push(index);
             self.out.kernel_by_name.insert(decl.name.clone(), index);
             self.out.kernels.push(KernelInfo {
@@ -65,6 +67,57 @@ impl Checker {
                 body: decl.body.clone(),
                 span: decl.span,
             });
+        }
+        Ok(())
+    }
+
+    fn check_kernel_shared_total(&self, block: &Block, total: &mut u64) -> Result<(), CompileError> {
+        for stmt in &block.stmts {
+            if let StmtKind::Let { init, .. } = &stmt.kind {
+                if let Some(bid) = self.out.let_binding.get(&stmt.id) {
+                    if let Ty::GpuShared(elem) = &self.out.bindings[*bid as usize].ty {
+                        if let Some(len) = self.out.shared_binding_lens.get(bid) {
+                            let elem_size = match elem.as_ref() { Ty::F32 | Ty::I32 => 4u64, _ => 4u64 };
+                            let bytes = *len as u64 * elem_size;
+                            if *total + bytes > 32768 {
+                                return Err(CompileError::new("total threadgroup storage per kernel exceeds the 32768-byte device limit", stmt.span));
+                            }
+                            *total += bytes;
+                        }
+                    }
+                }
+            }
+            match &stmt.kind {
+                StmtKind::Let { init, .. } => self.check_kernel_shared_expr(init, total)?,
+                StmtKind::Expr(e) => self.check_kernel_shared_expr(e, total)?,
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.check_kernel_shared_expr(tail, total)?;
+        }
+        Ok(())
+    }
+
+    fn check_kernel_shared_expr(&self, e: &Expr, total: &mut u64) -> Result<(), CompileError> {
+        match &e.kind {
+            ExprKind::If { cond, then_block, else_branch } => {
+                self.check_kernel_shared_expr(cond, total)?;
+                self.check_kernel_shared_total(then_block, total)?;
+                if let Some(eb) = else_branch {
+                    self.check_kernel_shared_expr(eb, total)?;
+                }
+            }
+            ExprKind::While { cond, body } => {
+                self.check_kernel_shared_expr(cond, total)?;
+                self.check_kernel_shared_total(body, total)?;
+            }
+            ExprKind::For { start, end, body, .. } => {
+                self.check_kernel_shared_expr(start, total)?;
+                self.check_kernel_shared_expr(end, total)?;
+                self.check_kernel_shared_total(body, total)?;
+            }
+            ExprKind::Block(b) => self.check_kernel_shared_total(b, total)?,
+            _ => {}
         }
         Ok(())
     }
@@ -362,20 +415,25 @@ impl Checker {
                 if ctx.in_kernel && !is_kernel_local_ty(&final_ty) {
                     return Err(CompileError::new(format!("gpu kernel local variables must have scalar types or threadgroup storage (got {})", display_ty(&final_ty)), stmt.span));
                 }
-                if let Ty::GpuShared(_) = &final_ty {
+                let shared_len = if let Ty::GpuShared(_) = &final_ty {
                     if !ctx.in_kernel {
                         return Err(CompileError::new("gpu.threadgroup storage is only available inside gpu functions", init.span));
                     }
                     let Some(len) = self.out.gpu_shared_lens.get(&init.id).copied() else {
                         return Err(CompileError::new("threadgroup storage must be initialized with gpu.threadgroup::<T>(len)", init.span));
                     };
-                    self.out.shared_binding_lens.insert(self.out.bindings.len() as BindingId, len);
-                }
+                    Some(len)
+                } else {
+                    None
+                };
                 if matches!(final_ty, Ty::Task(_)) && ctx.unsafe_depth > 0 {
                     // allowed; no special rule
                 }
                 let bind_mut = *mutable && !matches!(final_ty, Ty::GpuShared(_));
                 let bid = self.alloc_binding(name, final_ty, bind_mut, false, stmt.span);
+                if let Some(len) = shared_len {
+                    self.out.shared_binding_lens.insert(bid, len);
+                }
                 ctx.scopes.last_mut().unwrap().insert(name.clone(), bid);
                 self.out.let_binding.insert(stmt.id, bid);
                 Ok(Ty::Unit)
@@ -1406,8 +1464,8 @@ impl Checker {
                 }
                 let cv = eval_const_expr(&args[0], &self.out.const_vals, &self.comptime_fns)?;
                 let len = match cv {
-                    ConstVal::Int(i) if i >= 1 && i <= 16384 => i as usize,
-                    _ => return Err(CompileError::new("threadgroup storage length must be a compile-time integer between 1 and 16384", args[0].span)),
+                    ConstVal::Int(i) if i >= 1 && i <= 8192 => i as usize,
+                    _ => return Err(CompileError::new("threadgroup storage length must be a compile-time integer between 1 and 8192 (32 KB maximum per array)", args[0].span)),
                 };
                 self.out.gpu_shared_lens.insert(e.id, len);
                 let ret = Ty::GpuShared(Box::new(elem));

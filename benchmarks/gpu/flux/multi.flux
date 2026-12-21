@@ -52,27 +52,27 @@ fn main() -> i32 {
     for _ in 0..iters {
         let e0 = time_ns();
         gpu.launch(add, a0, b0, o0);
-        gpu.sync();
         let e1 = time_ns();
         serial_enc_ns += e1 - e0;
+        gpu.sync();
         serial_gpu_ns += gpu.last_gpu_ns();
         let e2 = time_ns();
         gpu.launch(add, a1, b1, o1);
-        gpu.sync();
         let e3 = time_ns();
         serial_enc_ns += e3 - e2;
+        gpu.sync();
         serial_gpu_ns += gpu.last_gpu_ns();
         let e4 = time_ns();
         gpu.launch(add, a2, b2, o2);
-        gpu.sync();
         let e5 = time_ns();
         serial_enc_ns += e5 - e4;
+        gpu.sync();
         serial_gpu_ns += gpu.last_gpu_ns();
         let e6 = time_ns();
         gpu.launch(add, a3, b3, o3);
-        gpu.sync();
         let e7 = time_ns();
         serial_enc_ns += e7 - e6;
+        gpu.sync();
         serial_gpu_ns += gpu.last_gpu_ns();
     }
     let sw1 = time_ns();

@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
         long long compile_ns = (long long)(now_ns() - c0);
 
         double t_setup0 = now_ns();
-        long long checksum = 0, extra1 = 0, extra2 = 0;
+        long long checksum = 0, extra1 = 0, extra2 = 0, unfused_checksum = 0;
         long long setup_ns = 0;
         Timing main_t = {0,0,0}, shared_t = {0,0,0}, serial_t = {0,0,0}, unfused_t = {0,0,0};
 
@@ -371,6 +371,7 @@ int main(int argc, char **argv) {
                 main_t = finish_cb(cfb, cfe, f0, fe);
                 float *po = outf.contents;
                 checksum = sum3_f(po, 0, n / 2, n - 1);
+                unfused_checksum = sum3_f((const float *)out.contents, 0, n / 2, n - 1);
             } else {
                 uint32_t n = 2097152u;
                 id<MTLBuffer> a[4], b[4], o[4];
@@ -453,9 +454,9 @@ int main(int argc, char **argv) {
                    checksum, setup_ns, main_t.enc, main_t.wall, main_t.gpu,
                    serial_t.enc, serial_t.wall, serial_t.gpu, compile_ns);
         } else if (strcmp(mode, "fused") == 0) {
-            printf("%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n",
+            printf("%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n%lld\n",
                    checksum, setup_ns, main_t.enc, main_t.wall, main_t.gpu,
-                   unfused_t.enc, unfused_t.wall, unfused_t.gpu, compile_ns);
+                   unfused_t.enc, unfused_t.wall, unfused_t.gpu, unfused_checksum, compile_ns);
         } else {
             fprintf(stderr, "unknown mode %s\n", mode);
             return 2;

@@ -227,6 +227,13 @@ def main():
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+        r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "gpu_div_guard_order.flux")])
+        expected_div = "5\n7\n5\n7\n5\n7\n5\n7\n5\n7\n5\n5\n7\n7\n7"
+        ok = r.returncode == 0 and r.stdout.strip() == expected_div
+        print(f"{'PASS' if ok else 'FAIL'} runtime gpu_div_guard_order.flux")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / "gpu_runtime_safety"
             rb = run([
@@ -270,6 +277,12 @@ def main():
                 rr = run([str(exe), "launch_valid"])
                 ok = rr.returncode == 0 and rr.stdout.strip() == "gpu-launch-safety-ok"
                 print(f"{'PASS' if ok else 'FAIL'} runtime gpu_runtime_safety launch_valid")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+                rr = run([str(exe), "churn"])
+                ok = rr.returncode == 0 and rr.stdout.strip() == "gpu-churn-safety-ok"
+                print(f"{'PASS' if ok else 'FAIL'} runtime gpu_runtime_safety churn")
                 if not ok:
                     failures += 1
                     print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])

@@ -261,7 +261,8 @@ fn main() {
             }
             wall_ns = f0.elapsed().as_nanos() as i64;
             checksum = (outf[0] + outf[n / 2] + outf[n - 1]) as i64;
-            ok &= check_ll((out[0] + out[n / 2] + out[n - 1]) as i64, 195, "fused-unfused");
+            a4 = (out[0] + out[n / 2] + out[n - 1]) as i64;
+            ok &= check_ll(a4, 195, "fused-unfused");
             ok &= check_ll(checksum, 195, mode);
         }
         _ => {
@@ -282,7 +283,7 @@ fn main() {
             println!("{}", a3);
             println!("{}", a4);
         }
-        "multi" | "fused" => {
+        "multi" => {
             println!("{}", checksum);
             println!("{}", setup_ns);
             println!("{}", enc_ns);
@@ -291,6 +292,17 @@ fn main() {
             println!("{}", a1);
             println!("{}", a2);
             println!("{}", a3);
+        }
+        "fused" => {
+            println!("{}", checksum);
+            println!("{}", setup_ns);
+            println!("{}", enc_ns);
+            println!("{}", wall_ns);
+            println!("{}", gpu_ns);
+            println!("{}", a1);
+            println!("{}", a2);
+            println!("{}", a3);
+            println!("{}", a4);
         }
         _ => {
             println!("{}", checksum);

@@ -65,6 +65,7 @@ fn main() -> i32 {
 
     let mid = n / 2;
     let checksum = (gpu.read(outf, 0) as i64) + (gpu.read(outf, mid) as i64) + (gpu.read(outf, n - 1) as i64);
+    let unfused_checksum = (gpu.read(out, 0) as i64) + (gpu.read(out, mid) as i64) + (gpu.read(out, n - 1) as i64);
     println(checksum);
     println(setup_ns);
     println(f1 - f0);
@@ -73,5 +74,6 @@ fn main() -> i32 {
     println(u1 - u0);
     println(u2 - u0);
     println(unfused_gpu_ns);
+    println(unfused_checksum);
     return 0;
 }
