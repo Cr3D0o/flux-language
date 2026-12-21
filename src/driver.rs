@@ -354,7 +354,9 @@ pub fn build_file(path: &Path, out: &Path, flags: &BuildFlags) -> Result<(), Str
         }
         eprintln!("  functions emitted: {}", output.function_count);
     }
-    let uses_gpu = output.msl.is_some() || output.llvm.contains("__flux_gpu_");
+    let uses_gpu = output.msl.is_some()
+        || output.llvm.contains("__flux_gpu_")
+        || output.llvm.contains("__flux_sched_");
     let cache_key = build_cache_key(&output.llvm, flags.opt_level, uses_gpu);
     if !try_cache_copy(cache_key, out) {
         link_llvm_to_binary(&output.llvm, out, flags.opt_level, uses_gpu)?;
@@ -398,7 +400,9 @@ pub fn run_file(path: &Path, program_args: &[String], opt_level: u32, stats: boo
     }
     let dir = temp_dir()?;
     let exe = dir.join("program");
-    let uses_gpu = output.msl.is_some() || output.llvm.contains("__flux_gpu_");
+    let uses_gpu = output.msl.is_some()
+        || output.llvm.contains("__flux_gpu_")
+        || output.llvm.contains("__flux_sched_");
     link_llvm_to_binary(&output.llvm, &exe, opt_level, uses_gpu)?;
     let status = Command::new(&exe).args(program_args).status().map_err(|e| {
         let _ = fs::remove_dir_all(&dir);

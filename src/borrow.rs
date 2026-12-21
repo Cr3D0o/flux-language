@@ -437,7 +437,7 @@ impl<'a> BorrowChecker<'a> {
                     Ok(())
                 }
             },
-            CallKind::Method(_) | CallKind::Gpu(_) => Ok(()), // handled through their own expression nodes
+            CallKind::Method(_) | CallKind::Gpu(_) | CallKind::Sched(_) => Ok(()), // handled through their own expression nodes
         }
     }
 
@@ -477,7 +477,8 @@ impl<'a> BorrowChecker<'a> {
         match g {
             GpuBuiltin::Alloc | GpuBuiltin::Sync | GpuBuiltin::Available | GpuBuiltin::ThreadId
             | GpuBuiltin::LocalId | GpuBuiltin::GroupId | GpuBuiltin::GroupSize | GpuBuiltin::Barrier
-            | GpuBuiltin::Threadgroup | GpuBuiltin::LastGpuNs => {
+            | GpuBuiltin::Threadgroup | GpuBuiltin::LastGpuNs | GpuBuiltin::Submit
+            | GpuBuiltin::Wait | GpuBuiltin::Done | GpuBuiltin::FutureGpuNs => {
                 for a in args {
                     self.check_expr(a, Mode::Value, state, report, fn_name)?;
                 }
@@ -503,10 +504,10 @@ impl<'a> BorrowChecker<'a> {
                 }
                 Ok(())
             }
-            GpuBuiltin::Launch | GpuBuiltin::LaunchThreads => {
+            GpuBuiltin::Launch | GpuBuiltin::LaunchThreads | GpuBuiltin::LaunchAsync | GpuBuiltin::LaunchAsyncThreads => {
                 let Some(li) = self.prog.gpu_launch_info.get(&e.id) else { return Ok(()) };
                 let kernel = &self.prog.kernels[li.kernel];
-                let offset = if matches!(g, GpuBuiltin::LaunchThreads) { 3 } else { 1 };
+                let offset = if matches!(g, GpuBuiltin::LaunchThreads | GpuBuiltin::LaunchAsyncThreads) { 3 } else { 1 };
                 for a in args.iter().take(offset).skip(1) {
                     self.check_expr(a, Mode::Value, state, report, fn_name)?;
                 }
@@ -521,6 +522,64 @@ impl<'a> BorrowChecker<'a> {
                             self.check_expr(actual, Mode::Value, state, report, fn_name)?;
                         }
                     }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn check_sched(&self, e: &Expr, args: &[Expr], state: &mut State, report: bool, fn_name: &str) -> Result<(), CompileError> {
+        let info = self.prog.call_info.get(&e.id).cloned().unwrap_or(CallInfo { kind: CallKind::Sched(SchedBuiltin::Wait), ret: Ty::Unit });
+        let CallKind::Sched(sb) = info.kind else { return Ok(()) };
+        let mut buffer_arg = |arg: &Expr, access: Access, state: &mut State| -> Result<(), CompileError> {
+            self.check_receiver(arg, access, state, report, fn_name)
+        };
+        match sb {
+            SchedBuiltin::AddF32 | SchedBuiltin::AddF32Async => {
+                for (i, a) in args.iter().enumerate() {
+                    buffer_arg(a, if i == 0 { Access::Mutate } else { Access::Read }, state)?;
+                }
+                Ok(())
+            }
+            SchedBuiltin::MatmulF32 | SchedBuiltin::MatmulF32Async => {
+                for (i, a) in args.iter().enumerate() {
+                    if i < 3 {
+                        buffer_arg(a, if i == 0 { Access::Mutate } else { Access::Read }, state)?;
+                    } else {
+                        self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                    }
+                }
+                Ok(())
+            }
+            SchedBuiltin::ScaleF32 | SchedBuiltin::ScaleF32Async => {
+                for (i, a) in args.iter().enumerate() {
+                    if i < 2 {
+                        buffer_arg(a, if i == 0 { Access::Mutate } else { Access::Read }, state)?;
+                    } else {
+                        self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                    }
+                }
+                Ok(())
+            }
+            SchedBuiltin::StencilI32 | SchedBuiltin::StencilI32Async => {
+                for (i, a) in args.iter().enumerate() {
+                    if i < 2 {
+                        buffer_arg(a, if i == 0 { Access::Mutate } else { Access::Read }, state)?;
+                    } else {
+                        self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                    }
+                }
+                Ok(())
+            }
+            SchedBuiltin::ReduceI32 => {
+                if let Some(a) = args.first() {
+                    buffer_arg(a, Access::Read, state)?;
+                }
+                Ok(())
+            }
+            _ => {
+                for a in args {
+                    self.check_expr(a, Mode::Value, state, report, fn_name)?;
                 }
                 Ok(())
             }
@@ -600,6 +659,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Call { args, .. } => self.check_call(e, args, state, report, fn_name),
             ExprKind::MethodCall { receiver, args, .. } => self.check_method(e, receiver, args, state, report, fn_name),
             ExprKind::GpuCall { args, .. } => self.check_gpu(e, args, state, report, fn_name),
+            ExprKind::SchedCall { args, .. } => self.check_sched(e, args, state, report, fn_name),
             ExprKind::StructLit { fields, .. } => {
                 for (_, fe) in fields {
                     self.check_expr(fe, Mode::Value, state, report, fn_name)?;

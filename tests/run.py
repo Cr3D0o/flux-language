@@ -421,8 +421,9 @@ def main():
             exe = Path(td) / "gpu_runtime_safety"
             rb = run([
                 "clang", "-O2", "-fobjc-arc", "-Wno-deprecated-declarations",
-                "-framework", "Foundation", "-framework", "Metal", "-lobjc",
+                "-framework", "Foundation", "-framework", "Metal", "-lobjc", "-pthread",
                 str(ROOT / "tests" / "runtime" / "gpu_runtime_safety.m"),
+                str(ROOT / "runtime" / "flux_rt.c"),
                 str(ROOT / "runtime" / "flux_metal.m"), "-o", str(exe),
             ])
             ok = rb.returncode == 0 and exe.exists()
@@ -469,6 +470,45 @@ def main():
                 if not ok:
                     failures += 1
                     print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+                for mode, expected_out in (("sched_async_free", "sched-async-free-ok"),
+                                           ("future_safety", "gpu-future-safety-ok")):
+                    rr = run([str(exe), mode])
+                    ok = rr.returncode == 0 and rr.stdout.strip() == expected_out
+                    print(f"{'PASS' if ok else 'FAIL'} runtime gpu_runtime_safety {mode}")
+                    if not ok:
+                        failures += 1
+                        print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+        gpu_tests = (
+            ("tests/runtime/gpu_async_futures.flux", None,
+             "true\ntrue\ntrue\ntrue\n5\n5\ntrue\ntrue\n10\ntrue\ntrue\n35\ntrue\n9\nfalse\nfalse\n0\ntrue\ntrue\ntrue\ntrue\nfalse\n1\n299\ntrue"),
+            ("tests/runtime/sched_ops.flux", None,
+             "0\n1\n2\n3\n3\ntrue\ntrue\ntrue\ntrue\n5\n0\n262144\n5\n1\n262144\n5\n2\n262144\n4\n0\n262144\n4\n1\n262144\n4\n2\n262144\n6\n7\n0\n65536\n6\n7\n1\n65536\n6\n7\n2\n65536\n64\n64\n0\n4096\n64\n64\n1\n4096\n64\n64\n2\n4096\n262144\n0\n262144\n262144\n1\n262144\n262144\n2\n262144\n5\n0\ntrue\ntrue\n0\n0\n512\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\n5\n0\ntrue\nfalse\n0"),
+            ("tests/runtime/sched_async.flux", None,
+             "true\ntrue\ntrue\ntrue\ntrue\n0\n5\n8\ntrue\ntrue\n1\ntrue\n10\ntrue\n2\ntrue\n5\n262144\ntrue\n6\n65536\ntrue\n64\n4096\ntrue\ntrue\ntrue\ntrue\n6\n512\nfalse\nfalse\n-1\ntrue\n1\nfalse\n3\ntrue\n0\n5\ntrue\ntrue\ntrue\n0"),
+            ("tests/runtime/sched_cpu_only.flux", {"FLUX_DISABLE_GPU": "1"},
+             "nogpu\nfalse\ntrue\ntrue\n5\n0\n5\n0\n4\n0\n6\n0\n32\n0\n131072\n0\ntrue\n0\n5\n0\n0\n0\ntrue\n0"),
+        )
+        for rel, extra_env, expected in gpu_tests:
+            env = None
+            if extra_env is not None:
+                env = dict(os.environ)
+                env.update(extra_env)
+            r = run([str(FLUXC), "run", str(ROOT / rel)], env=env)
+            ok = r.returncode == 0 and r.stdout.strip() == expected
+            print(f"{'PASS' if ok else 'FAIL'} runtime {Path(rel).name}")
+            if not ok:
+                failures += 1
+                print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+        for name, msg in (
+            ("sched_bad_mode.flux", "sched.set_mode expects"),
+            ("sched_bad_len.flux", "sched.add_f32 buffer length mismatch"),
+        ):
+            r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
+            ok = r.returncode != 0 and msg in r.stderr
+            print(f"{'PASS' if ok else 'FAIL'} runtime-fail {name}")
+            if not ok:
+                failures += 1
+                print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
         for name in ("gpu_read_oob.flux", "gpu_zero_read.flux"):
             r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
             ok = r.returncode != 0 and "out of bounds" in r.stderr and "after" not in r.stdout and "no gpu" not in r.stdout

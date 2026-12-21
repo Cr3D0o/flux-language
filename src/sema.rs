@@ -184,6 +184,59 @@ pub enum GpuBuiltin {
     Threadgroup,
     LastGpuNs,
     Available,
+    Submit,
+    Wait,
+    Done,
+    FutureGpuNs,
+    LaunchAsync,
+    LaunchAsyncThreads,
+}
+
+#[derive(Clone, Debug)]
+pub enum SchedBuiltin {
+    ModeAuto,
+    ModeCpu,
+    ModeGpu,
+    ModeHybrid,
+    SetMode,
+    GetMode,
+    Available,
+    Calibrate,
+    SetMemoryBudget,
+    MemoryPressure,
+    SetLatencyMode,
+    LatencyMode,
+    LastTarget,
+    LastCpuElems,
+    LastGpuElems,
+    LastCpuNs,
+    LastGpuNs,
+    LastSyncNs,
+    LastTransferBytes,
+    StatsReset,
+    StatsCpuJobs,
+    StatsGpuJobs,
+    StatsHybridJobs,
+    StatsSkippedGpu,
+    StatsCopiesBytes,
+    StatsSyncs,
+    StatsSyncNs,
+    CpuBandwidthMbps,
+    GpuBandwidthMbps,
+    GpuLaunchNs,
+    AddF32,
+    ScaleF32,
+    ReduceI32,
+    StencilI32,
+    MatmulF32,
+    AddF32Async,
+    ScaleF32Async,
+    StencilI32Async,
+    MatmulF32Async,
+    Wait,
+    Done,
+    TaskTarget,
+    TaskGpuNs,
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +246,7 @@ pub enum CallKind {
     Builtin(Builtin),
     Method(BuiltinMethod),
     Gpu(GpuBuiltin),
+    Sched(SchedBuiltin),
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +282,7 @@ pub struct GpuLaunchInfo {
     pub buffer_args: Vec<usize>,
     pub scalar_args: Vec<usize>,
     pub explicit_config: bool,
+    pub async_launch: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -821,7 +876,7 @@ fn expr_max_id(e: &Expr, m: &mut NodeId) {
             expr_max_id(lhs, m);
             expr_max_id(rhs, m);
         }
-        ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::ArrayLit(args) => {
+        ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } | ExprKind::ArrayLit(args) => {
             for a in args { expr_max_id(a, m); }
         }
         ExprKind::MethodCall { receiver, args, .. } => {

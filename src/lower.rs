@@ -899,6 +899,7 @@ impl<'a> FnLower<'a> {
             ExprKind::Call { name, args, .. } => self.lower_call(e, name, args),
             ExprKind::MethodCall { receiver, args, .. } => self.lower_method(e, receiver, args),
             ExprKind::GpuCall { args, .. } => self.lower_gpu(e, args),
+            ExprKind::SchedCall { args, .. } => self.lower_sched(e, args),
             ExprKind::StructLit { fields, .. } => self.lower_struct_lit(e, fields),
             ExprKind::ArrayLit(elems) => self.lower_array_lit(elems, &ty),
             ExprKind::ArrayRepeat(value, _) => self.lower_array_repeat(value, &ty),
@@ -1558,7 +1559,7 @@ impl<'a> FnLower<'a> {
                 }
             }
             CallKind::Builtin(b) => self.lower_builtin(e, b, args, info.ret),
-            CallKind::Method(_) | CallKind::Gpu(_) => Err(CompileError::new(format!("internal error: unexpected call kind for '{name}'"), e.span)),
+            CallKind::Method(_) | CallKind::Gpu(_) | CallKind::Sched(_) => Err(CompileError::new(format!("internal error: unexpected call kind for '{name}'"), e.span)),
         }
     }
 
@@ -2003,8 +2004,8 @@ impl<'a> FnLower<'a> {
         let info = self.checked.call_info.get(&e.id).cloned().ok_or_else(|| CompileError::new("internal error: missing gpu call info", e.span))?;
         let CallKind::Gpu(g) = info.kind else { return Err(CompileError::new("internal error: not a gpu call", e.span)); };
         let args: &[Expr] = match g {
-            GpuBuiltin::Launch => &all_args[1..],
-            GpuBuiltin::LaunchThreads => &all_args[3..],
+            GpuBuiltin::Launch | GpuBuiltin::LaunchAsync => &all_args[1..],
+            GpuBuiltin::LaunchThreads | GpuBuiltin::LaunchAsyncThreads => &all_args[3..],
             _ => all_args,
         };
         match g {
@@ -2094,7 +2095,25 @@ impl<'a> FnLower<'a> {
                 let v = self.extern_call("__flux_gpu_last_gpu_ns", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
                 Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
             }
-            GpuBuiltin::Launch | GpuBuiltin::LaunchThreads => {
+            GpuBuiltin::Submit => {
+                let v = self.extern_call("__flux_gpu_submit", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            GpuBuiltin::Wait | GpuBuiltin::Done => {
+                let (fv, fty) = self.lower_scalar(&args[0])?;
+                let f64 = self.coerce_int(fv, fty, IrTy::I64);
+                let fname = if matches!(g, GpuBuiltin::Wait) { "__flux_gpu_future_wait" } else { "__flux_gpu_future_done" };
+                let v = self.extern_call(fname, vec![IrTy::I64], IrTy::I32, vec![f64], IrTy::I32).unwrap();
+                let b = self.cmp(CmpOp::Ne, Operand::Val(v), Operand::int(0), IrTy::I32);
+                Ok(Value::Scalar(b, IrTy::Bool))
+            }
+            GpuBuiltin::FutureGpuNs => {
+                let (fv, fty) = self.lower_scalar(&args[0])?;
+                let f64 = self.coerce_int(fv, fty, IrTy::I64);
+                let v = self.extern_call("__flux_gpu_future_gpu_ns", vec![IrTy::I64], IrTy::I64, vec![f64], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            GpuBuiltin::Launch | GpuBuiltin::LaunchThreads | GpuBuiltin::LaunchAsync | GpuBuiltin::LaunchAsyncThreads => {
                 let li = self.checked.gpu_launch_info[&e.id].clone();
                 let kernel = self.checked.kernels[li.kernel].clone();
                 let nbuf = kernel.params.iter().filter(|p| matches!(p.ty, Ty::Slice(_, _))).count();
@@ -2153,7 +2172,12 @@ impl<'a> FnLower<'a> {
                     ],
                     IrTy::Unit,
                 );
-                Ok(Value::Unit)
+                if matches!(g, GpuBuiltin::LaunchAsync | GpuBuiltin::LaunchAsyncThreads) {
+                    let tok = self.extern_call("__flux_gpu_submit", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                    Ok(Value::Scalar(Operand::Val(tok), IrTy::I64))
+                } else {
+                    Ok(Value::Unit)
+                }
             }
             GpuBuiltin::ThreadId | GpuBuiltin::LocalId | GpuBuiltin::GroupId | GpuBuiltin::GroupSize
             | GpuBuiltin::Barrier | GpuBuiltin::Threadgroup => {
@@ -2161,6 +2185,164 @@ impl<'a> FnLower<'a> {
             }
         }
     }
+
+    fn coerce_int(&mut self, op: Operand, from: IrTy, to: IrTy) -> Operand {
+        if from == to { return op; }
+        match (from, to) {
+            (IrTy::I32, IrTy::I64) => self.cast(CastOp::SExt, op, IrTy::I32, IrTy::I64),
+            (IrTy::I64, IrTy::I32) => self.cast(CastOp::Trunc, op, IrTy::I64, IrTy::I32),
+            (IrTy::Bool, IrTy::I32) => self.cast(CastOp::ZExt, op, IrTy::Bool, IrTy::I32),
+            (IrTy::Bool, IrTy::I64) => self.cast(CastOp::ZExt, op, IrTy::Bool, IrTy::I64),
+            _ => op,
+        }
+    }
+
+    fn lower_sched_handle(&mut self, arg: &Expr) -> Result<Operand, CompileError> {
+        let bp = Self::as_place(self.lower_value(arg)?)?;
+        Ok(Operand::Val(self.load(Operand::Val(bp.ptr), IrTy::I64)))
+    }
+
+    fn lower_sched(&mut self, e: &Expr, args: &[Expr]) -> Result<Value, CompileError> {
+        let info = self.checked.call_info.get(&e.id).cloned().ok_or_else(|| CompileError::new("internal error: missing sched call info", e.span))?;
+        let CallKind::Sched(sb) = info.kind else { return Err(CompileError::new("internal error: not a sched call", e.span)); };
+        let i32_from = |v: Val| Value::Scalar(Operand::Val(v), IrTy::I32);
+        let i64_from = |v: Val| Value::Scalar(Operand::Val(v), IrTy::I64);
+        let bool_from_i32 = |this: &mut Self, v: Val| {
+            let b = this.cmp(CmpOp::Ne, Operand::Val(v), Operand::int(0), IrTy::I32);
+            Value::Scalar(b, IrTy::Bool)
+        };
+        match sb {
+            SchedBuiltin::ModeAuto => Ok(Value::Scalar(Operand::int(0), IrTy::I32)),
+            SchedBuiltin::ModeCpu => Ok(Value::Scalar(Operand::int(1), IrTy::I32)),
+            SchedBuiltin::ModeGpu => Ok(Value::Scalar(Operand::int(2), IrTy::I32)),
+            SchedBuiltin::ModeHybrid => Ok(Value::Scalar(Operand::int(3), IrTy::I32)),
+            SchedBuiltin::SetMode => {
+                let (v, ty) = self.lower_scalar(&args[0])?;
+                let v32 = self.coerce_int(v, ty, IrTy::I32);
+                self.extern_call("__flux_sched_set_mode", vec![IrTy::I32], IrTy::Unit, vec![v32], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            SchedBuiltin::GetMode => {
+                let v = self.extern_call("__flux_sched_get_mode", vec![], IrTy::I32, vec![], IrTy::I32).unwrap();
+                Ok(i32_from(v))
+            }
+            SchedBuiltin::Available => {
+                let v = self.extern_call("__flux_sched_available", vec![], IrTy::I32, vec![], IrTy::I32).unwrap();
+                Ok(bool_from_i32(self, v))
+            }
+            SchedBuiltin::Calibrate => {
+                self.extern_call("__flux_sched_calibrate", vec![], IrTy::Unit, vec![], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            SchedBuiltin::SetMemoryBudget => {
+                let (v, ty) = self.lower_scalar(&args[0])?;
+                let v64 = self.coerce_int(v, ty, IrTy::I64);
+                self.extern_call("__flux_sched_set_memory_budget", vec![IrTy::I64], IrTy::Unit, vec![v64], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            SchedBuiltin::MemoryPressure => {
+                let v = self.extern_call("__flux_sched_memory_pressure", vec![], IrTy::I32, vec![], IrTy::I32).unwrap();
+                Ok(bool_from_i32(self, v))
+            }
+            SchedBuiltin::SetLatencyMode => {
+                let (v, ty) = self.lower_scalar(&args[0])?;
+                let v32 = self.coerce_int(v, ty, IrTy::I32);
+                self.extern_call("__flux_sched_set_latency_mode", vec![IrTy::I32], IrTy::Unit, vec![v32], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            SchedBuiltin::LatencyMode => {
+                let v = self.extern_call("__flux_sched_latency_mode", vec![], IrTy::I32, vec![], IrTy::I32).unwrap();
+                Ok(bool_from_i32(self, v))
+            }
+            SchedBuiltin::LastTarget => {
+                let v = self.extern_call("__flux_sched_last_target", vec![], IrTy::I32, vec![], IrTy::I32).unwrap();
+                Ok(i32_from(v))
+            }
+            SchedBuiltin::LastCpuElems => { let v = self.extern_call("__flux_sched_last_cpu_elems", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::LastGpuElems => { let v = self.extern_call("__flux_sched_last_gpu_elems", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::LastCpuNs => { let v = self.extern_call("__flux_sched_last_cpu_ns", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::LastGpuNs => { let v = self.extern_call("__flux_sched_last_gpu_ns", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::LastSyncNs => { let v = self.extern_call("__flux_sched_last_sync_ns", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::LastTransferBytes => { let v = self.extern_call("__flux_sched_last_transfer_bytes", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::StatsReset => { self.extern_call("__flux_sched_stats_reset", vec![], IrTy::Unit, vec![], IrTy::Unit); Ok(Value::Unit) }
+            SchedBuiltin::StatsCpuJobs => { let v = self.extern_call("__flux_sched_stats_cpu_jobs", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::StatsGpuJobs => { let v = self.extern_call("__flux_sched_stats_gpu_jobs", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::StatsHybridJobs => { let v = self.extern_call("__flux_sched_stats_hybrid_jobs", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::StatsSkippedGpu => { let v = self.extern_call("__flux_sched_stats_skipped_gpu", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::StatsCopiesBytes => { let v = self.extern_call("__flux_sched_stats_copies_bytes", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::StatsSyncs => { let v = self.extern_call("__flux_sched_stats_syncs", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::StatsSyncNs => { let v = self.extern_call("__flux_sched_stats_sync_ns", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::CpuBandwidthMbps => { let v = self.extern_call("__flux_sched_cpu_bw_mbps", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::GpuBandwidthMbps => { let v = self.extern_call("__flux_sched_gpu_bw_mbps", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::GpuLaunchNs => { let v = self.extern_call("__flux_sched_gpu_launch_ns", vec![], IrTy::I64, vec![], IrTy::I64).unwrap(); Ok(i64_from(v)) }
+            SchedBuiltin::AddF32 | SchedBuiltin::AddF32Async => {
+                let is_async = matches!(sb, SchedBuiltin::AddF32Async);
+                let h0 = self.lower_sched_handle(&args[0])?;
+                let h1 = self.lower_sched_handle(&args[1])?;
+                let h2 = self.lower_sched_handle(&args[2])?;
+                let name = if is_async { "__flux_sched_add_f32_async" } else { "__flux_sched_add_f32" };
+                let r = self.extern_call(name, vec![IrTy::I64, IrTy::I64, IrTy::I64], IrTy::I64, vec![h0, h1, h2], IrTy::I64);
+                Ok(if is_async { i64_from(r.unwrap()) } else { Value::Unit })
+            }
+            SchedBuiltin::ScaleF32 | SchedBuiltin::ScaleF32Async => {
+                let is_async = matches!(sb, SchedBuiltin::ScaleF32Async);
+                let h0 = self.lower_sched_handle(&args[0])?;
+                let h1 = self.lower_sched_handle(&args[1])?;
+                let (a, _) = self.lower_scalar(&args[2])?;
+                let name = if is_async { "__flux_sched_scale_f32_async" } else { "__flux_sched_scale_f32" };
+                let r = self.extern_call(name, vec![IrTy::I64, IrTy::I64, IrTy::F32], IrTy::I64, vec![h0, h1, a], IrTy::I64);
+                Ok(if is_async { i64_from(r.unwrap()) } else { Value::Unit })
+            }
+            SchedBuiltin::ReduceI32 => {
+                let h = self.lower_sched_handle(&args[0])?;
+                let v = self.extern_call("__flux_sched_reduce_i32", vec![IrTy::I64], IrTy::I64, vec![h], IrTy::I64).unwrap();
+                Ok(i64_from(v))
+            }
+            SchedBuiltin::StencilI32 | SchedBuiltin::StencilI32Async => {
+                let is_async = matches!(sb, SchedBuiltin::StencilI32Async);
+                let h0 = self.lower_sched_handle(&args[0])?;
+                let h1 = self.lower_sched_handle(&args[1])?;
+                let (w, wty) = self.lower_scalar(&args[2])?;
+                let w64 = self.to_index_i64(w, wty, &self.checked.expr_ty[&args[2].id].clone());
+                let (h, hty) = self.lower_scalar(&args[3])?;
+                let h64 = self.to_index_i64(h, hty, &self.checked.expr_ty[&args[3].id].clone());
+                let name = if is_async { "__flux_sched_stencil_i32_async" } else { "__flux_sched_stencil_i32" };
+                let r = self.extern_call(name, vec![IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64], IrTy::I64, vec![h0, h1, w64, h64], IrTy::I64);
+                Ok(if is_async { i64_from(r.unwrap()) } else { Value::Unit })
+            }
+            SchedBuiltin::MatmulF32 | SchedBuiltin::MatmulF32Async => {
+                let is_async = matches!(sb, SchedBuiltin::MatmulF32Async);
+                let h0 = self.lower_sched_handle(&args[0])?;
+                let h1 = self.lower_sched_handle(&args[1])?;
+                let h2 = self.lower_sched_handle(&args[2])?;
+                let (n, nty) = self.lower_scalar(&args[3])?;
+                let n64 = self.to_index_i64(n, nty, &self.checked.expr_ty[&args[3].id].clone());
+                let name = if is_async { "__flux_sched_matmul_f32_async" } else { "__flux_sched_matmul_f32" };
+                let r = self.extern_call(name, vec![IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64], IrTy::I64, vec![h0, h1, h2, n64], IrTy::I64);
+                Ok(if is_async { i64_from(r.unwrap()) } else { Value::Unit })
+            }
+            SchedBuiltin::Wait | SchedBuiltin::Done => {
+                let (v, ty) = self.lower_scalar(&args[0])?;
+                let v64 = self.coerce_int(v, ty, IrTy::I64);
+                let name = if matches!(sb, SchedBuiltin::Wait) { "__flux_sched_wait" } else { "__flux_sched_done" };
+                let r = self.extern_call(name, vec![IrTy::I64], IrTy::I32, vec![v64], IrTy::I32).unwrap();
+                Ok(bool_from_i32(self, r))
+            }
+            SchedBuiltin::TaskTarget => {
+                let (v, ty) = self.lower_scalar(&args[0])?;
+                let v64 = self.coerce_int(v, ty, IrTy::I64);
+                let r = self.extern_call("__flux_sched_task_target", vec![IrTy::I64], IrTy::I32, vec![v64], IrTy::I32).unwrap();
+                Ok(i32_from(r))
+            }
+            SchedBuiltin::TaskGpuNs => {
+                let (v, ty) = self.lower_scalar(&args[0])?;
+                let v64 = self.coerce_int(v, ty, IrTy::I64);
+                let r = self.extern_call("__flux_sched_task_gpu_ns", vec![IrTy::I64], IrTy::I64, vec![v64], IrTy::I64).unwrap();
+                Ok(i64_from(r))
+            }
+        }
+    }
+
 
     fn binding_array_data(&mut self, bid: BindingId) -> Result<(Val, Operand, Ty), CompileError> {
         let loc = self.binding_locs.get(&bid).cloned().ok_or_else(|| CompileError::new("internal error: missing array binding", Span::default()))?;

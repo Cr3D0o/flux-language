@@ -1467,3 +1467,72 @@ void __flux_completion_wait(void *event) {
 void __flux_completion_free(void *event) {
     free(event);
 }
+
+// ---------------------------------------------------------------------------
+// Generic range-parallel helper used by the CPU/GPU workload scheduler
+// ---------------------------------------------------------------------------
+
+typedef struct FluxRangeCtx {
+    void (*fn)(void *ctx, uint64_t lo, uint64_t hi);
+    void *ctx;
+    uint64_t count;
+    uint64_t chunk;
+    uint64_t nchunks;
+    _Atomic uint64_t next_chunk;
+} FluxRangeCtx;
+
+typedef struct FluxRangeArgs {
+    FluxRangeCtx *ctx;
+} FluxRangeArgs;
+
+static void range_task_entry(const void *args, void *result) {
+    (void)result;
+    FluxRangeCtx *ctx = ((const FluxRangeArgs *)args)->ctx;
+    for (;;) {
+        uint64_t c = atomic_fetch_add_explicit(&ctx->next_chunk, 1, memory_order_relaxed);
+        if (c >= ctx->nchunks) break;
+        uint64_t lo = c * ctx->chunk;
+        uint64_t hi = lo + ctx->chunk;
+        if (hi > ctx->count) hi = ctx->count;
+        ctx->fn(ctx->ctx, lo, hi);
+    }
+}
+
+// Splits [0, count) into chunks of at least min_chunk elements and runs the
+// callback on the work-stealing pool. The caller participates via join_job,
+// so this is safe from both host code and runtime worker tasks.
+void __flux_rt_parallel_for(uint64_t count, uint64_t min_chunk,
+                            void (*fn)(void *ctx, uint64_t lo, uint64_t hi), void *ctx) {
+    if (count == 0 || !fn) return;
+    if (min_chunk == 0) min_chunk = 65536u;
+    if (min_chunk > count) min_chunk = count;
+    pool_init();
+    int nworkers = atomic_load_explicit(&g_pool.worker_count, memory_order_acquire);
+    if (nworkers <= 1 || count < min_chunk * 2u) {
+        fn(ctx, 0, count);
+        return;
+    }
+    FluxRangeCtx rctx;
+    rctx.fn = fn;
+    rctx.ctx = ctx;
+    rctx.count = count;
+    rctx.chunk = min_chunk;
+    rctx.nchunks = (count + min_chunk - 1u) / min_chunk;
+    atomic_init(&rctx.next_chunk, 0);
+    int ntasks = nworkers;
+    if ((uint64_t)ntasks > rctx.nchunks) ntasks = (int)rctx.nchunks;
+    if (ntasks < 2) {
+        fn(ctx, 0, count);
+        return;
+    }
+    FluxJob *jobs[FLUX_MAX_WORKERS];
+    for (int i = 0; i < ntasks; i++) {
+        FluxRangeArgs a = { &rctx };
+        jobs[i] = job_create(range_task_entry, &a, sizeof(a), 0);
+    }
+    pthread_mutex_lock(&g_global_mu);
+    for (int i = 0; i < ntasks; i++) global_push_locked(jobs[i]);
+    pthread_mutex_unlock(&g_global_mu);
+    wake_idle(ntasks);
+    for (int i = 0; i < ntasks; i++) join_job(jobs[i], NULL);
+}

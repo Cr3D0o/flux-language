@@ -4,7 +4,9 @@ FLUX compiles `gpu fn` kernels to Metal Shading Language (MSL) and runs them on 
 
 Part 3 (December 2026) keeps the Part 2 handle/buffer-safety model and adds explicit grid/threadgroup launch, threadgroup shared memory, barriers, per-statement MSL guard optimisation, automatic threadgroup sizing aligned to the pipeline execution width, runtime-filled hidden lengths, command-encoder reuse across a batched command buffer, and `gpu.last_gpu_ns()`. The benchmark suite (`benchmarks/gpu/run.py`) compares FLUX with native Metal, C, C++ and Rust on the M3.
 
-Part 4 (concurrency) did not change the Metal backend. It adds CPU runtime task-state/completion primitives (lock-free job states, join wait-stripes and one-shot completion events `__flux_completion_new/signal/wait/free`) intended as the base for future non-blocking GPU task submission and CPU/GPU dependency waits. These are currently C-runtime ABI only (not FLUX syntax), and GPU launches/reads/writes/sync remain synchronous/blocking as described below; no async GPU scheduling is claimed yet.
+Part 4 (concurrency) did not change the Metal backend. It adds CPU runtime task-state/completion primitives (lock-free job states, join wait-stripes and one-shot completion events `__flux_completion_new/signal/wait/free`), which are C-runtime ABI only (not FLUX syntax).
+
+Part 6 (CPU/GPU execution and scheduling, December 2026) adds non-blocking GPU futures (`gpu.launch_async`, `gpu.launch_async_threads`, `gpu.submit`, `gpu.wait`, `gpu.done`, `gpu.future_gpu_ns`) and an adaptive `sched.*` API that runs `add_f32`, `scale_f32`, `stencil_i32`, `matmul_f32` and `reduce_i32` on the CPU, the GPU, or both (hybrid), with synchronous and `_async` forms. The scheduler works directly on shared-storage `GpuBuf` handles (zero host/device copies on Apple unified memory) and uses measured CPU/GPU rates, per-op hybrid contention, memory-pressure checks, buffer dependency waits and bounded async task slots. Earlier synchronous launches still work unchanged; `gpu.sync()` now also waits for any scheduler tasks that reference its buffers.
 
 ## Supported kernels
 
@@ -70,6 +72,56 @@ Currently `f64` is not a GPU element or kernel scalar type. If Metal adds double
 | `gpu.launch_threads(kernel, grid, group, args...)` | Same as `gpu.launch`, with explicit `usize` thread count (`grid`) and threads per threadgroup (`group`). `0` for either keeps automatic sizing for that dimension. Invalid grid/threadgroup values are fatal at runtime; a group larger than `maxTotalThreadsPerThreadgroup` fails with `GPU threadgroup size exceeds device limit`. |
 | `gpu.sync()` | Commits the pending command buffer (if any), waits for completion, and checks status. |
 | `gpu.last_gpu_ns() -> i64` | Returns the GPU execution time in nanoseconds of the most recently completed command buffer from `MTLCommandBuffer.GPUStartTime`/`GPUEndTime`; `0` if unavailable or no command buffer has completed. Call after `gpu.sync()` or another synchronizing read/write/free. It measures GPU active time for the whole pending batch (all launches in that command buffer), not host encode or transfer time. |
+
+### Async GPU futures (Part 6)
+
+| Call | Behavior |
+|---|---|
+| `gpu.launch_async(kernel, args...) -> i64` | Encodes the kernel, commits the pending command buffer and returns a future token immediately. Does not wait. |
+| `gpu.launch_async_threads(kernel, grid, group, args...) -> i64` | Same with explicit grid and threadgroup size. |
+| `gpu.submit() -> i64` | Commits the currently batched pending command buffer and returns a future token. The token is `<= 0` if there is no pending work or the GPU is unavailable/disabled. |
+| `gpu.wait(future) -> bool` | Waits for the command buffer that owns the future and returns `true`; invalid or stale tokens return `false` without terminating. |
+| `gpu.done(future) -> bool` | Non-blocking poll for completion; returns `false` for invalid, stale, or still-running tokens. |
+| `gpu.future_gpu_ns(future) -> i64` | GPU active time of the completed future's command buffer, or `0` if the token is invalid, not done, or timing is unavailable. |
+
+Futures use a bounded 256-slot table with generation-tagged tokens stored in the same 64-bit style as buffer handles. A slot is reused only after all 256 slots have been used, at which point the oldest finished slot is recycled and its old token becomes stale (`wait` returns `false`). Multiple command buffers can be in flight on one `MTLCommandQueue` and complete in submission order. Before host access to a buffer (`gpu.read`, `gpu.write`, `gpu.alloc` reuse, `gpu.alloc` fill, `gpu.free` or synchronous `gpu.launch` validation/sync), the runtime waits for in-flight futures that reference that buffer. If a buffer goes out of scope while a future is still running, the runtime still holds the Metal buffer until the future finishes. A failed command buffer reports the error through `wait` (fatal, exit 1); invalid futures are non-fatal `false`/`0`.
+
+### Adaptive CPU/GPU scheduler API (Part 6)
+
+The scheduler exposes fixed CPU and Metal kernels for five operations on `GpuBuf` handles:
+
+| Synchronous call | Async call (returns `i64` task token) | Result |
+|---|---|---|
+| `sched.add_f32(out, a, b)` | `sched.add_f32_async(out, a, b)` | `out[i] = a[i] + b[i]` (`f32`) |
+| `sched.scale_f32(out, a, alpha)` | `sched.scale_f32_async(out, a, alpha)` | `out[i] = a[i] * alpha` (`f32`) |
+| `sched.stencil_i32(out, input, w, h)` | `sched.stencil_i32_async(out, input, w, h)` | 5-point stencil on a `w * h` `i32` image (weights 4,1,1,1,1, wrapping 32-bit sum) |
+| `sched.matmul_f32(out, a, b, n)` | `sched.matmul_f32_async(out, a, b, n)` | `n x n` `f32` matrix multiply |
+| `sched.reduce_i32(a) -> i64` | (not async) | 32-bit wrapping sum over all elements, sign-extended to `i64` |
+
+All buffer arguments must be named `GpuBuf` variables with matching element types. `add_f32`, `stencil_i32` and `matmul_f32` reject an output that aliases an input; `scale_f32` supports in-place `out == a` because every element is independent and hybrid ranges are disjoint. Sizes are validated at runtime (for example `buffer length mismatch`); zero-length buffers are no-ops and `reduce_i32` returns `0`.
+
+Control, selection and telemetry calls:
+
+| Call | Behavior |
+|---|---|
+| `sched.mode_auto()`, `mode_cpu()`, `mode_gpu()`, `mode_hybrid()` | Mode constants `0, 1, 2, 3`. `auto` is the default; it picks the cheapest of CPU, GPU and hybrid from the calibrated cost model. `cpu`/`gpu` force that device; `hybrid` splits each operation between CPU and GPU. |
+| `sched.set_mode(mode)` / `sched.get_mode()` | Set or read the mode; an invalid mode is a runtime error. Forced CPU/GPU modes do not run calibration. |
+| `sched.available() -> bool` | True when a Metal device exists, `FLUX_DISABLE_GPU` is not set, and memory pressure has not disabled GPU use. |
+| `sched.calibrate()` | Measures sustained CPU/GPU bandwidth and matmul rates, dispatch/encode/roundtrip overheads, and per-op hybrid contention factors. Runs automatically on the first hybrid/auto plan. |
+| `sched.set_memory_budget(bytes)` / `sched.memory_pressure() -> bool` | `bytes <= 0` restores automatic memory-pressure probing; a positive budget forces pressure when the system is short of memory. Under pressure, auto falls back to CPU and counts skipped GPU jobs. |
+| `sched.set_latency_mode(on)` / `sched.latency_mode() -> bool` | Latency preference hook (currently stored and reported; the cost model uses the measured hybrid contention factor directly). |
+| `sched.last_target() -> i32` | Last operation target: `0` CPU, `1` GPU, `2` hybrid (synchronous ops only). |
+| `sched.last_cpu_elems()`, `sched.last_gpu_elems()` | Element split of the last operation (`i64`). |
+| `sched.last_cpu_ns()`, `sched.last_gpu_ns()`, `sched.last_sync_ns()`, `sched.last_transfer_bytes()` | Last operation timing/transfer counters; transfer bytes are zero on unified memory |
+| `sched.stats_reset()` | Zero job, skipped, copy, sync and sync-time counters. |
+| `sched.stats_cpu_jobs()`, `stats_gpu_jobs()`, `stats_hybrid_jobs()`, `stats_skipped_gpu()` | Cumulative job counts (`i64`). Skipped GPU counts auto jobs that ran on CPU while a GPU was present/enabled, including memory-pressure fallbacks. |
+| `sched.stats_copies_bytes()`, `stats_syncs()`, `stats_sync_ns()` | Cumulative host/device copy bytes (zero on unified memory), explicit sync count and sync time. |
+| `sched.cpu_bandwidth_mbps()`, `gpu_bandwidth_mbps()`, `gpu_launch_ns()` | Calibrated CPU/GPU bandwidth (MB/s) and measured GPU launch/roundtrip latency (ns). |
+| `sched.wait(task) -> bool`, `sched.done(task) -> bool` | Wait for or poll an async task token; invalid or stale tokens return `false` without terminating. |
+| `sched.task_target(task) -> i32` | Target chosen for the task (`0` CPU, `1` GPU, `2` hybrid), or `-1` for an invalid/stale token. |
+| `sched.task_gpu_ns(task) -> i64` | GPU time of a completed task, or `0` if invalid/not done/CPU-only. |
+
+Async tasks are real `NSThread` workers (not blocking wrappers around a queue). Each task runs its plan immediately: CPU work uses `__flux_rt_parallel_for`, GPU work encodes and commits its own command buffer, and hybrid work runs the CPU side concurrently with the GPU side. Task tokens use a separate bounded 256-slot generation table; after 256 slots, finished slots are recycled and old tokens become stale. When an async task is created, the runtime records the buffers it uses and waits only for earlier tasks that touch those buffers (per-buffer dependency waits, including CPU and hybrid dependencies). Buffers are pinned until all tasks that reference them finish, so a buffer may leave scope while its task is still in flight. `sched.wait` waits on the task; `gpu.sync()` and host access also wait for tasks touching their buffers, and `gpu.launch` waits for tasks touching its handles. Task workers never take the global runtime `@synchronized` lock; stats are collected by the caller under that lock.
 
 `GpuBuf` is move-only and freed at scope exit by `__flux_gpu_free`. Freeing waits for pending work first, then clears the slot (invalidating its current generation) and returns the slot to a free list for reuse. The released `MTLBuffer` is kept in a bounded exact-byte-size cache (64 MB total, at most 4 buffers per size and 64 distinct sizes) so a later `gpu.alloc` of the same size reuses it; if a cache bound is reached the buffer is released immediately. The handle-slot arrays are therefore bounded by the maximum number of concurrently live buffers instead of growing forever under allocation churn. `gpu.available()` does not initialize the shader library; the program's `main` calls `__flux_gpu_init(msl_source, kernel_count)` at startup whenever at least one `gpu fn` is declared. Initialization compiles the single MSL source string for all kernels and builds one `MTLComputePipelineState` per `flux_kernel_<id>`; pipelines stay cached for the process lifetime.
 
@@ -210,4 +262,15 @@ Invalid or stale handles (including a double free and stale handles used in `lau
 - MSL is compiled when the program starts, not at `fluxc` build time, because the Metal CLI toolchain is absent here. This adds startup cost for GPU programs.
 - GPU kernels receive no per-kernel error reporting on the host beyond fatal runtime errors; there is no async error callback.
 - The freed-buffer cache uses fixed bounds (64 MB total, 4 per size, 64 distinct sizes) and retains cached buffers until reuse or process exit; it is not tuned per workload or TTL-evicted. Allocation of an uncached size (or a size beyond the key cap) misses the cache and allocates through Metal. `gpu.alloc` always fills every element on the CPU, which costs setup time and peak RSS on large workloads (`large_scale` setup 82.8 ms / peak 551.0 MB for 2×256 MB buffers vs native 41.4 ms / 282.9 MB because native fills only the input and lets the GPU write the output).
-- Remaining measured gaps: image stencil (FLUX 22.2 ms wall vs native Metal 4.5 ms) is limited by per-element slice bounds guards and 64-bit index math in MSL; matmul (4.8 vs 2.5 ms wall) is limited by guard/codegen quality and native hand-tuned kernel shape. Next work is broader GPU fact/range analysis, vector `float4` loads, and better tile/register scheduling, not removing safety checks.
+- Remaining measured gaps: image stencil (FLUX 22.2 ms wall vs native Metal 4.5 ms in the Part 3 suite) is limited by per-element slice bounds guards and 64-bit index math in MSL; matmul (4.8 vs 2.5 ms wall in Part 3) is limited by guard/codegen quality and native hand-tuned kernel shape. Next work is broader GPU fact/range analysis, vector `float4` loads, and better tile/register scheduling, not removing safety checks.
+
+### Part 6 scheduler results and limits
+
+Three-trial medians from `python3 benchmarks/sched/run.py --trials 3 --out benchmarks/results/part6.json` (full tables, resources and caveats in [BENCHMARKS.md](BENCHMARKS.md)):
+
+- 512³ matmul: CPU 13.090 ms, GPU 5.330 ms (2.46× faster), hybrid 6.224 ms, auto 7.436 ms (GPU selected), native Metal 4.974 ms. Auto's matmul was slower than forced GPU in this run because the auto process ran add on CPU before matmul and the GPU was cold; earlier trials were 4.8–6.4 ms.
+- 2048² stencil: CPU 11.403 ms, GPU 22.088 ms (GPU is nearly 2× slower), hybrid 9.851 ms, auto CPU 11.032 ms, native Metal equivalent 34.180 ms. 16M reduction: CPU 7.745 ms, GPU 12.781 ms, auto CPU 7.765 ms, native 8.913 ms. Auto keeps both off pure GPU and counts skipped GPU jobs.
+- 16M add: CPU 27.424 ms, GPU 26.936 ms, hybrid 27.223 ms, auto CPU 26.870 ms, native 25.561 ms (memory-bound near tie). Mixed async stencil+matmul: hybrid 12.662 ms, auto 14.763 ms, CPU 18.625 ms, GPU 17.340 ms, native 21.041 ms. Multi 20 async 4M adds: forced CPU 14.324 ms, GPU 14.752 ms, auto mixed 16.467 ms, native 15.709 ms (auto mixing was slower).
+- Unified-memory scheduler staging copies/transfers are 0 in every mode; peak RSS for auto/hybrid is 582 MB vs 268–306 MB forced because calibration temporarily allocates 16M CPU buffers plus Metal calibration buffers (released before timed work). Process CPU cores averaged 2.44 (auto), 4.28 (CPU), 3.41 (hybrid), 0.26–0.28 (GPU/native) over whole processes including calibration/startup. Energy was not measured (`powermetrics` needs administrator rights here).
+
+Part 6 limitations: only the five listed scheduler operations and `f32`/`i32` elements are supported; static reduction is not async and auto does not split reductions; calibration adds startup time and peak RSS; auto selection thresholds (25% predicted hybrid gain, 12% for stencil) leave near-ties to CPU and can vary with load/GPU clock; each async task uses its own `NSThread` rather than a worker pool; dependency tracking is per-buffer waits, not a general DAG; all futures share one Metal queue and complete in order; command-buffer failures remain fatal; no energy telemetry. Tests: `tests/runtime/gpu_async_futures.flux`, `sched_ops.flux`, `sched_async.flux`, `sched_cpu_only.flux` (`FLUX_DISABLE_GPU=1`), runtime-fail `sched_bad_mode.flux`/`sched_bad_len.flux`, and `gpu_runtime_safety.m` modes `sched_async_free` and `future_safety` (compiled with `runtime/flux_rt.c` and `-pthread`).

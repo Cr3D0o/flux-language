@@ -454,6 +454,8 @@ impl Parser {
                     let args = self.call_args_after_lparen()?;
                     if matches!(&expr.kind, ExprKind::Var(s) if s == "gpu") {
                         expr = Expr::new(self.fresh_id(), ExprKind::GpuCall { name, type_args, args }, span);
+                    } else if matches!(&expr.kind, ExprKind::Var(s) if s == "sched") {
+                        expr = Expr::new(self.fresh_id(), ExprKind::SchedCall { name, type_args, args }, span);
                     } else {
                         expr = Expr::new(
                             self.fresh_id(),
@@ -465,6 +467,8 @@ impl Parser {
                     return self.err("expected '(' after method type arguments");
                 } else if matches!(&expr.kind, ExprKind::Var(s) if s == "gpu") {
                     return self.err(format!("gpu.{name} must be called"));
+                } else if matches!(&expr.kind, ExprKind::Var(s) if s == "sched") {
+                    return self.err(format!("sched.{name} must be called"));
                 } else {
                     expr = Expr::new(self.fresh_id(), ExprKind::Field { base: Box::new(expr), name }, span);
                 }

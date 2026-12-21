@@ -143,6 +143,7 @@ pub enum ExprKind {
     Call { name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },
     MethodCall { receiver: Box<Expr>, name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },
     GpuCall { name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },
+    SchedCall { name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },
     Field { base: Box<Expr>, name: String },
     Index { base: Box<Expr>, index: Box<Expr> },
     StructLit { name: String, type_args: Vec<TypeExpr>, fields: Vec<(String, Expr)> },

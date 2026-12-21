@@ -57,7 +57,7 @@ fn expr_contains_index(e: &Expr) -> bool {
         ExprKind::MethodCall { receiver, args, .. } => {
             expr_contains_index(receiver) || args.iter().any(expr_contains_index)
         }
-        ExprKind::GpuCall { args, .. } => args.iter().any(expr_contains_index),
+        ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } => args.iter().any(expr_contains_index),
         _ => false,
     }
 }
@@ -79,7 +79,7 @@ fn expr_has_nested_index(e: &Expr) -> bool {
         ExprKind::MethodCall { receiver, args, .. } => {
             expr_has_nested_index(receiver) || args.iter().any(expr_has_nested_index)
         }
-        ExprKind::GpuCall { args, .. } => args.iter().any(expr_has_nested_index),
+        ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } => args.iter().any(expr_has_nested_index),
         ExprKind::Assign { lhs, rhs, .. } => {
             expr_has_nested_index(lhs) || expr_has_nested_index(rhs)
         }
@@ -527,7 +527,7 @@ impl<'a> Msl<'a> {
                     Err(CompileError::new("gpu: unsupported gpu call in kernel", e.span))
                 }
             }
-            ExprKind::Call { .. } => Err(CompileError::new("function calls are not supported inside gpu functions yet", e.span)),
+            ExprKind::Call { .. } | ExprKind::SchedCall { .. } => Err(CompileError::new("function calls are not supported inside gpu functions yet", e.span)),
             ExprKind::If { .. } => Err(CompileError::new("if used as a value is not supported in gpu functions; use it as a statement", e.span)),
             _ => Err(CompileError::new("expression is not supported inside a gpu function yet", e.span)),
         }

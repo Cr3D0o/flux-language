@@ -13,6 +13,15 @@ void __flux_gpu_init(const char *source, int count);
 void __flux_gpu_launch(int kernel_id, const long *handles, int nbufs, const uint64_t *slots, int nslots, long grid, long group);
 void __flux_gpu_sync(void);
 int64_t __flux_gpu_last_gpu_ns(void);
+int64_t __flux_gpu_submit(void);
+int32_t __flux_gpu_future_wait(int64_t token);
+int32_t __flux_gpu_future_done(int64_t token);
+int64_t __flux_gpu_future_gpu_ns(int64_t token);
+int64_t __flux_sched_add_f32_async(long out_h, long a_h, long b_h);
+int32_t __flux_sched_wait(int64_t token);
+int32_t __flux_sched_done(int64_t token);
+int32_t __flux_sched_task_target(int64_t token);
+void __flux_sched_set_mode(int32_t mode);
 
 static const char *kLaunchMsl =
     "#include <metal_stdlib>\n"
@@ -96,6 +105,50 @@ int main(int argc, char **argv) {
             if (!check(__flux_gpu_read_i32(h, 0) == 42, "repeated launch result")) return 1;
             if (!check(__flux_gpu_last_gpu_ns() > 0, "last GPU time is reported")) return 1;
             printf("gpu-launch-safety-ok\n");
+            return 0;
+        }
+        if (strcmp(mode, "sched_async_free") == 0) {
+            const uint64_t n = 1u << 20;
+            long a = __flux_gpu_alloc(n, 4);
+            long b = __flux_gpu_alloc(n, 4);
+            long out = __flux_gpu_alloc(n, 4);
+            if (a <= 0 || b <= 0 || out <= 0) return 2;
+            __flux_gpu_fill_f32(a, n, 2.0f);
+            __flux_gpu_fill_f32(b, n, 3.0f);
+            __flux_gpu_fill_f32(out, n, 0.0f);
+            __flux_sched_set_mode(1); // CPU target through async task
+            int64_t tok = __flux_sched_add_f32_async(out, a, b);
+            if (!check(tok > 0, "async task token")) return 1;
+            // Freeing while the task is in flight must wait for the task.
+            __flux_gpu_free(out);
+            __flux_gpu_free(a);
+            __flux_gpu_free(b);
+            if (!check(__flux_sched_wait(tok) == 1, "async task completes after free")) return 1;
+            if (!check(__flux_sched_wait(999999) == 0, "invalid task token rejected")) return 1;
+            if (!check(__flux_sched_done(999999) == 0, "invalid task done rejected")) return 1;
+            if (!check(__flux_sched_task_target(999999) == -1, "invalid task target rejected")) return 1;
+            printf("sched-async-free-ok\n");
+            return 0;
+        }
+        if (strcmp(mode, "future_safety") == 0) {
+            __flux_gpu_init(kLaunchMsl, 1);
+            long h = __flux_gpu_alloc(16, 4);
+            uint64_t slots[1] = {0};
+            __flux_gpu_launch(0, &h, 1, slots, 1, 4, 4);
+            int64_t tok = __flux_gpu_submit();
+            if (!check(tok > 0, "gpu.submit returns future token")) return 1;
+            __flux_gpu_free(h); // waits only pending/futures touching h
+            if (!check(__flux_gpu_future_wait(tok) == 1, "future wait after buffer free")) return 1;
+            if (!check(__flux_gpu_future_done(tok) == 1, "future done after completion")) return 1;
+            if (!check(__flux_gpu_future_gpu_ns(tok) > 0, "future GPU time reported")) return 1;
+            long h2 = __flux_gpu_alloc(16, 4);
+            __flux_gpu_launch(0, &h2, 1, slots, 1, 4, 4);
+            int64_t tok2 = __flux_gpu_submit();
+            if (!check(__flux_gpu_future_wait(tok2) == 1, "second future wait")) return 1;
+            if (!check(__flux_gpu_future_wait(tok) == 0, "stale future token rejected")) return 1;
+            if (!check(__flux_gpu_future_wait(999999) == 0, "invalid future rejected")) return 1;
+            __flux_gpu_free(h2);
+            printf("gpu-future-safety-ok\n");
             return 0;
         }
         if (strcmp(mode, "churn") == 0) {

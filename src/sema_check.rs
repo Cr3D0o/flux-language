@@ -285,7 +285,7 @@ impl Checker {
                 self.renumber_expr(lhs);
                 self.renumber_expr(rhs);
             }
-            ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::ArrayLit(args) => {
+            ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } | ExprKind::ArrayLit(args) => {
                 for a in args { self.renumber_expr(a); }
             }
             ExprKind::MethodCall { receiver, args, .. } => {
@@ -494,6 +494,9 @@ impl Checker {
                 if name == "gpu" {
                     return Err(CompileError::new("'gpu' is a namespace; use gpu.alloc, gpu.launch, or gpu.sync", span));
                 }
+                if name == "sched" {
+                    return Err(CompileError::new("'sched' is a namespace; use sched.add_f32, sched.set_mode, or sched.available", span));
+                }
                 if let Some(bid) = ctx.lookup(name) {
                     self.out.var_res.insert(e.id, VarRes::Local(bid));
                     self.out.bindings[bid as usize].ty.clone()
@@ -579,6 +582,7 @@ impl Checker {
                 self.check_method_call(e, receiver, name, type_args, args, ctx)?
             }
             ExprKind::GpuCall { name, type_args, args } => self.check_gpu_call(e, name, type_args, args, expected, ctx)?,
+            ExprKind::SchedCall { name, type_args, args } => self.check_sched_call(e, name, type_args, args, ctx)?,
             ExprKind::Field { base, name } => {
                 let base_ty = self.check_expr(base, None, false, ctx)?;
                 let mut peeled = base_ty.clone();
@@ -1666,11 +1670,34 @@ impl Checker {
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::LastGpuNs), ret: Ty::I64 });
                 Ok(Ty::I64)
             }
-            "launch" | "launch_threads" => {
-                let explicit = name == "launch_threads";
+            "submit" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("gpu.submit() takes no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Submit), ret: Ty::I64 });
+                Ok(Ty::I64)
+            }
+            "wait" | "done" | "future_gpu_ns" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new(format!("gpu.{name}(future) expects one i64 future token"), span));
+                }
+                self.expect_arg(args, 0, &Ty::I64, ctx)?;
+                let (builtin, ret) = match name {
+                    "wait" => (GpuBuiltin::Wait, Ty::Bool),
+                    "done" => (GpuBuiltin::Done, Ty::Bool),
+                    _ => (GpuBuiltin::FutureGpuNs, Ty::I64),
+                };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(builtin), ret: ret.clone() });
+                Ok(ret)
+            }
+            "launch" | "launch_threads" | "launch_async" | "launch_async_threads" => {
+                let explicit = name == "launch_threads" || name == "launch_async_threads";
+                let async_launch = name == "launch_async" || name == "launch_async_threads";
                 let offset = if explicit { 3 } else { 1 };
                 let opname = if explicit {
-                    "gpu.launch_threads(kernel, grid, group, args...)"
+                    if async_launch { "gpu.launch_async_threads(kernel, grid, group, args...)" } else { "gpu.launch_threads(kernel, grid, group, args...)" }
+                } else if async_launch {
+                    "gpu.launch_async(kernel, args...)"
                 } else {
                     "gpu.launch(kernel, args...)"
                 };
@@ -1731,13 +1758,151 @@ impl Checker {
                         }
                     }
                 }
-                self.out.gpu_launch_info.insert(e.id, GpuLaunchInfo { kernel: kid, buffer_args, scalar_args, explicit_config: explicit });
-                let variant = if explicit { GpuBuiltin::LaunchThreads } else { GpuBuiltin::Launch };
-                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(variant), ret: Ty::Unit });
-                Ok(Ty::Unit)
+                self.out.gpu_launch_info.insert(e.id, GpuLaunchInfo { kernel: kid, buffer_args, scalar_args, explicit_config: explicit, async_launch });
+                let variant = if async_launch {
+                    if explicit { GpuBuiltin::LaunchAsyncThreads } else { GpuBuiltin::LaunchAsync }
+                } else if explicit {
+                    GpuBuiltin::LaunchThreads
+                } else {
+                    GpuBuiltin::Launch
+                };
+                let ret = if async_launch { Ty::I64 } else { Ty::Unit };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(variant), ret: ret.clone() });
+                Ok(ret)
             }
             _ => Err(CompileError::new(format!("unknown gpu operation 'gpu.{name}'"), span)),
         }
+    }
+
+    fn check_sched_buf(&mut self, arg: &Expr, elem: Ty, ctx: &mut FnCtx, what: &str) -> Result<(), CompileError> {
+        let expected = Ty::GpuBuf(Box::new(elem));
+        let at = self.check_expr(arg, Some(&expected), false, ctx)?;
+        if at != expected {
+            return Err(CompileError::new(format!("{what} expects {}, found {}", display_ty(&expected), display_ty(&at)), arg.span));
+        }
+        if !matches!(arg.kind, ExprKind::Var(_)) {
+            return Err(CompileError::new(format!("{what} buffer arguments must be named GpuBuf variables"), arg.span));
+        }
+        Ok(())
+    }
+
+    fn check_sched_call(&mut self, e: &Expr, name: &str, type_args: &[TypeExpr], args: &[Expr], ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        let span = e.span;
+        if ctx.in_kernel {
+            return Err(CompileError::new("sched calls are only available in host functions", span));
+        }
+        if !type_args.is_empty() {
+            return Err(CompileError::new(format!("sched.{name} takes no type arguments"), span));
+        }
+        let mut simple = |builtin: SchedBuiltin, ret: Ty| -> Result<Ty, CompileError> {
+            if !args.is_empty() {
+                return Err(CompileError::new(format!("sched.{name}() takes no arguments"), span));
+            }
+            self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Sched(builtin), ret: ret.clone() });
+            Ok(ret)
+        };
+        match name {
+            "mode_auto" => return simple(SchedBuiltin::ModeAuto, Ty::I32),
+            "mode_cpu" => return simple(SchedBuiltin::ModeCpu, Ty::I32),
+            "mode_gpu" => return simple(SchedBuiltin::ModeGpu, Ty::I32),
+            "mode_hybrid" => return simple(SchedBuiltin::ModeHybrid, Ty::I32),
+            "get_mode" => return simple(SchedBuiltin::GetMode, Ty::I32),
+            "available" => return simple(SchedBuiltin::Available, Ty::Bool),
+            "calibrate" => return simple(SchedBuiltin::Calibrate, Ty::Unit),
+            "memory_pressure" => return simple(SchedBuiltin::MemoryPressure, Ty::Bool),
+            "latency_mode" => return simple(SchedBuiltin::LatencyMode, Ty::Bool),
+            "last_target" => return simple(SchedBuiltin::LastTarget, Ty::I32),
+            "last_cpu_elems" => return simple(SchedBuiltin::LastCpuElems, Ty::I64),
+            "last_gpu_elems" => return simple(SchedBuiltin::LastGpuElems, Ty::I64),
+            "last_cpu_ns" => return simple(SchedBuiltin::LastCpuNs, Ty::I64),
+            "last_gpu_ns" => return simple(SchedBuiltin::LastGpuNs, Ty::I64),
+            "last_sync_ns" => return simple(SchedBuiltin::LastSyncNs, Ty::I64),
+            "last_transfer_bytes" => return simple(SchedBuiltin::LastTransferBytes, Ty::I64),
+            "stats_reset" => return simple(SchedBuiltin::StatsReset, Ty::Unit),
+            "stats_cpu_jobs" => return simple(SchedBuiltin::StatsCpuJobs, Ty::I64),
+            "stats_gpu_jobs" => return simple(SchedBuiltin::StatsGpuJobs, Ty::I64),
+            "stats_hybrid_jobs" => return simple(SchedBuiltin::StatsHybridJobs, Ty::I64),
+            "stats_skipped_gpu" => return simple(SchedBuiltin::StatsSkippedGpu, Ty::I64),
+            "stats_copies_bytes" => return simple(SchedBuiltin::StatsCopiesBytes, Ty::I64),
+            "stats_syncs" => return simple(SchedBuiltin::StatsSyncs, Ty::I64),
+            "stats_sync_ns" => return simple(SchedBuiltin::StatsSyncNs, Ty::I64),
+            "cpu_bandwidth_mbps" => return simple(SchedBuiltin::CpuBandwidthMbps, Ty::I64),
+            "gpu_bandwidth_mbps" => return simple(SchedBuiltin::GpuBandwidthMbps, Ty::I64),
+            "gpu_launch_ns" => return simple(SchedBuiltin::GpuLaunchNs, Ty::I64),
+            _ => {}
+        }
+        if name == "set_mode" {
+            if args.len() != 1 { return Err(CompileError::new("sched.set_mode(mode) expects one i32 mode", span)); }
+            self.expect_arg(args, 0, &Ty::I32, ctx)?;
+            self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Sched(SchedBuiltin::SetMode), ret: Ty::Unit });
+            return Ok(Ty::Unit);
+        }
+        if name == "set_memory_budget" {
+            if args.len() != 1 { return Err(CompileError::new("sched.set_memory_budget(bytes) expects one i64 byte budget (<= 0 restores automatic detection)", span)); }
+            self.expect_arg(args, 0, &Ty::I64, ctx)?;
+            self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Sched(SchedBuiltin::SetMemoryBudget), ret: Ty::Unit });
+            return Ok(Ty::Unit);
+        }
+        if name == "set_latency_mode" {
+            if args.len() != 1 { return Err(CompileError::new("sched.set_latency_mode(on) expects one bool", span)); }
+            self.expect_arg(args, 0, &Ty::Bool, ctx)?;
+            self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Sched(SchedBuiltin::SetLatencyMode), ret: Ty::Unit });
+            return Ok(Ty::Unit);
+        }
+        if matches!(name, "wait" | "done" | "task_target" | "task_gpu_ns") {
+            if args.len() != 1 { return Err(CompileError::new(format!("sched.{name}(task) expects one i64 task token"), span)); }
+            self.expect_arg(args, 0, &Ty::I64, ctx)?;
+            let (builtin, ret) = match name {
+                "wait" => (SchedBuiltin::Wait, Ty::Bool),
+                "done" => (SchedBuiltin::Done, Ty::Bool),
+                "task_target" => (SchedBuiltin::TaskTarget, Ty::I32),
+                _ => (SchedBuiltin::TaskGpuNs, Ty::I64),
+            };
+            self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Sched(builtin), ret: ret.clone() });
+            return Ok(ret);
+        }
+        let async_op = name.ends_with("_async");
+        let base = if async_op { &name[..name.len() - 6] } else { name };
+        let result = match base {
+            "add_f32" => {
+                if args.len() != 3 { return Err(CompileError::new("sched.add_f32(out, a, b) expects three GpuBuf<f32> arguments", span)); }
+                for (i, what) in ["sched.add_f32 output", "sched.add_f32 input a", "sched.add_f32 input b"].iter().enumerate() {
+                    self.check_sched_buf(&args[i], Ty::F32, ctx, what)?;
+                }
+                if async_op { (SchedBuiltin::AddF32Async, Ty::I64) } else { (SchedBuiltin::AddF32, Ty::Unit) }
+            }
+            "scale_f32" => {
+                if args.len() != 3 { return Err(CompileError::new("sched.scale_f32(out, a, alpha) expects two GpuBuf<f32> arguments and an f32 alpha", span)); }
+                self.check_sched_buf(&args[0], Ty::F32, ctx, "sched.scale_f32 output")?;
+                self.check_sched_buf(&args[1], Ty::F32, ctx, "sched.scale_f32 input")?;
+                self.expect_arg(args, 2, &Ty::F32, ctx)?;
+                if async_op { (SchedBuiltin::ScaleF32Async, Ty::I64) } else { (SchedBuiltin::ScaleF32, Ty::Unit) }
+            }
+            "reduce_i32" => {
+                if args.len() != 1 { return Err(CompileError::new("sched.reduce_i32(a) expects one GpuBuf<i32> argument", span)); }
+                self.check_sched_buf(&args[0], Ty::I32, ctx, "sched.reduce_i32 input")?;
+                (SchedBuiltin::ReduceI32, Ty::I64)
+            }
+            "stencil_i32" => {
+                if args.len() != 4 { return Err(CompileError::new("sched.stencil_i32(out, input, width, height) expects two GpuBuf<i32> arguments and two usize dimensions", span)); }
+                self.check_sched_buf(&args[0], Ty::I32, ctx, "sched.stencil_i32 output")?;
+                self.check_sched_buf(&args[1], Ty::I32, ctx, "sched.stencil_i32 input")?;
+                self.expect_arg(args, 2, &Ty::Usize, ctx)?;
+                self.expect_arg(args, 3, &Ty::Usize, ctx)?;
+                if async_op { (SchedBuiltin::StencilI32Async, Ty::I64) } else { (SchedBuiltin::StencilI32, Ty::Unit) }
+            }
+            "matmul_f32" => {
+                if args.len() != 4 { return Err(CompileError::new("sched.matmul_f32(out, a, b, n) expects three GpuBuf<f32> arguments and a usize n", span)); }
+                self.check_sched_buf(&args[0], Ty::F32, ctx, "sched.matmul_f32 output")?;
+                self.check_sched_buf(&args[1], Ty::F32, ctx, "sched.matmul_f32 input a")?;
+                self.check_sched_buf(&args[2], Ty::F32, ctx, "sched.matmul_f32 input b")?;
+                self.expect_arg(args, 3, &Ty::Usize, ctx)?;
+                if async_op { (SchedBuiltin::MatmulF32Async, Ty::I64) } else { (SchedBuiltin::MatmulF32, Ty::Unit) }
+            }
+            _ => return Err(CompileError::new(format!("unknown sched operation 'sched.{name}'"), span)),
+        };
+        self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Sched(result.0), ret: result.1.clone() });
+        Ok(result.1)
     }
 
     fn check_par_collection(&mut self, arg: &Expr, want_mut: bool, ctx: &mut FnCtx, what: &str) -> Result<Ty, CompileError> {
