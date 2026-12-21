@@ -22,13 +22,18 @@ and not production-ready.
 - CLI, diagnostics, installation smoke tests and game-benchmark sources.
 - Stabilized the synthetic profiler pthread timing harness so `function_ns`
   cannot round to zero below timer granularity on a busy machine.
+- `--out` option on the CPU, standard-library, profiling and game benchmark
+  runners so release reruns write Part 10 snapshots without overwriting
+  historical Part 1–9 raw result files; `make bench` runs the full chain and
+  `make profile-bench` reruns only profiling/PGO.
 
 ### Changed
 
 - `fluxc --help`, `fluxc -h` and `fluxc help` now print usage to stdout and exit
   0. Unknown commands still print usage to stderr and exit 2. `fluxc check` now
   prints input read errors (for example a missing file) instead of silently
-  exiting with status 1.
+  exiting with status 1. `fluxc doctor` requires executable `clang`/`ar` and a
+  successful `clang --version` before reporting ready.
 - Stable sort merges now copy the remaining tail of an exhausted run with
   `memcpy` instead of a scalar loop (median 43.08 → 42.02 ms for 1,000,000 i64
   values in an ad-hoc 7-run probe on Apple M3; full-suite numbers in
@@ -38,6 +43,9 @@ and not production-ready.
   warning-free.
 - Corrected profiler comments to match the weak no-op hook design; no
   profiler code is linked into normal builds.
+- `benchmarks/release_report.py` preserves full profiling workload data
+  (runtime, overhead, PGO, memory, reporting, accuracy) and derives release
+  version/machine metadata from the inputs instead of hardcoding it.
 - Version bumped to 0.2.0 with complete release, install, platform-status,
   benchmark and known-limitation documentation.
 

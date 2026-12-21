@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build, verify and measure the Part 8 standard library benchmarks.
 
-Usage: python3 benchmarks/stdlib/run.py
+Usage: python3 benchmarks/stdlib/run.py [--out results.json]
 
 Each benchmark has equivalent FLUX, Rust, C and C++ programs in
 benchmarks/stdlib/{flux,rust,c,cpp}. The token @N@ in each source is replaced
@@ -11,6 +11,7 @@ Time, peak RSS, allocation counts/bytes, throughput/bandwidth, compile time,
 compiler peak RSS and codegen statistics are written to
 benchmarks/results/part8.json.
 """
+import argparse
 import importlib.util
 import json
 import os
@@ -117,6 +118,9 @@ def compile_variant(lang, bench, size_label, n, fluxc, memtrack_unused=None):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=str(RESULTS / "part8.json"))
+    args = ap.parse_args()
     fluxc = common.build_fluxc()
     common.BUILD.mkdir(parents=True, exist_ok=True)
     BUILD.mkdir(parents=True, exist_ok=True)
@@ -222,7 +226,8 @@ def main():
                     f"rss {e['peak_rss_bytes']} B  compile {e['compile_s']:.3f} s "
                     f"compiler_rss {e['compiler_peak_rss_bytes']} B{extra}{mem_s}"
                 )
-    out = RESULTS / "part8.json"
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(results, indent=2) + "\n")
     print(f"\nwrote {out}")
 

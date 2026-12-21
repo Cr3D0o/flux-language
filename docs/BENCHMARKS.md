@@ -3,15 +3,15 @@
 All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the original CPU/memory suite is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json), with snapshots at [part1.json](../benchmarks/results/part1.json), the pre-optimisation baseline [part2_baseline.json](../benchmarks/results/part2_baseline.json), the Part 5 baseline [part5_baseline.json](../benchmarks/results/part5_baseline.json), the final Part 5 run [part5.json](../benchmarks/results/part5.json), the interleaved old-vs-new codegen comparison [part5_ab.json](../benchmarks/results/part5_ab.json), the Part 6 scheduler suite [part6.json](../benchmarks/results/part6.json), its pre-change GPU baseline [part6_baseline_gpu.json](../benchmarks/results/part6_baseline_gpu.json), and the Part 8 standard-library suite [part8.json](../benchmarks/results/part8.json). Part 4 concurrency measurements are in [concurrency_part4.json](../benchmarks/results/concurrency_part4.json), the pre-change baseline in [part4_baseline.json](../benchmarks/results/part4_baseline.json), and the same-source old-vs-new runtime scheduler comparison in [concurrency_part4_scheduler_baseline.json](../benchmarks/results/concurrency_part4_scheduler_baseline.json). GPU measurements are in [gpu_memory.json](../benchmarks/results/gpu_memory.json), the Part 3 cross-language GPU suite in [gpu_part3.json](../benchmarks/results/gpu_part3.json), and the Part 2 vs Part 3 probe comparison in [gpu_part3_baseline_probes.json](../benchmarks/results/gpu_part3_baseline_probes.json). Re-run with:
 
 ```sh
-cargo build --release
-python3 benchmarks/run.py
+cargo build --release --locked
+python3 benchmarks/run.py --out benchmarks/results/cpu_part10.json
 python3 benchmarks/ab_part5.py
-python3 benchmarks/concurrency/run.py --rebuild --out benchmarks/results/concurrency_part4.json
-python3 benchmarks/gpu/run.py --trials 3
+python3 benchmarks/concurrency/run.py --rebuild --out benchmarks/results/concurrency_part10.json
+python3 benchmarks/gpu/run.py --trials 3 --out benchmarks/results/gpu_part10.json
 python3 benchmarks/sched/run.py --trials 3 --out benchmarks/results/part6.json
-python3 -u benchmarks/stdlib/run.py
-python3 -u benchmarks/profile/run.py
-python3 -u benchmarks/game/run.py
+python3 -u benchmarks/stdlib/run.py --out benchmarks/results/stdlib_part10.json
+python3 -u benchmarks/profile/run.py --out benchmarks/results/profile_part10.json
+python3 -u benchmarks/game/run.py --out benchmarks/results/part10_game.json
 ./target/release/fluxc run benchmarks/gpu_bandwidth.flux
 ./target/release/fluxc run benchmarks/gpu_alloc.flux
 ```
@@ -687,10 +687,10 @@ Key outcomes from that run:
   (4.04 ms vs 126–144 ms for C/C++/Rust) and `steal` (3.21 ms); FLUX loses
   `array` (12.35 vs Rust 9.34), `reduce` (21.15 vs C++ 17.66), `memory` (12.00
   vs C 8.49) and `producer_consumer` (15.62 vs C 12.40).
-- Game CPU: `particles` FLUX 45.77 vs C 38.78/C++ 40.46/Rust 46.06 ms;
-  `sprites` FLUX 85.32 vs Rust 81.93/C 83.55/C++ 83.69 ms (near parity).
-- Game GPU sprites: FLUX Metal 43.93 ms GPU / 44.31 ms wall vs native Metal
-  29.62/29.94 ms (1.48× slower FLUX, checksum 2007).
+- Game CPU: `particles` FLUX 46.57 vs C 39.77/C++ 39.71/Rust 46.96 ms;
+  `sprites` FLUX 84.56 vs Rust 81.53/C 83.01/C++ 83.24 ms (near parity).
+- Game GPU sprites: FLUX Metal 44.41 ms GPU / 44.75 ms wall vs native Metal
+  29.85/30.50 ms (1.49× slower FLUX, checksum 2007).
 - GPU (median of 3 trials): FLUX is at parity with native Metal on
   `vec_add`/`bandwidth`/`reduce`/`large_scale`/`fused`, 2.42× slower on
   `matmul` GPU time and 5.91× slower on `image` GPU time; `multi` is 1.18×

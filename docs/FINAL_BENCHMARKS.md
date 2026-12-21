@@ -12,25 +12,31 @@ Raw aggregated data: [benchmarks/results/part10.json](../benchmarks/results/part
 Individual Part 10 snapshots: `cpu_part10.json`, `stdlib_part10.json`,
 `concurrency_part10.json`, `gpu_part10.json`, `profile_part10.json`,
 `part10_game.json` (all in `benchmarks/results/`). Historical Part 1–9 raw
-files are left unchanged.
+files (`latest.json`, `part8.json`, `concurrency_part4.json`, `gpu_part3.json`,
+`part9.json`) are left unchanged. `profile_part10.json` records the parent
+commit `2447134` as provenance because it was produced from the uncommitted
+release tree; Part 10 did not change optimizer or runtime timing paths, and the
+same tree passed all tests before release. The game suite was rerun after the
+release audit made the FLUX GPU build cold and explicit; its final values are
+those below.
 
 ## Reproducing
 
+Every runner now accepts `--out`, so the commands below write directly to the
+Part 10 snapshot names without changing historical result files:
+
 ```sh
 cargo build --release --locked
-python3 -u benchmarks/run.py                      # writes latest.json
-cp benchmarks/results/latest.json benchmarks/results/cpu_part10.json
-python3 -u benchmarks/stdlib/run.py               # writes part8.json
-cp benchmarks/results/part8.json benchmarks/results/stdlib_part10.json
-python3 -u benchmarks/concurrency/run.py --rebuild  # writes concurrency_part4.json
-cp benchmarks/results/concurrency_part4.json benchmarks/results/concurrency_part10.json
-python3 -u benchmarks/gpu/run.py --trials 3       # writes gpu_part3.json
-cp benchmarks/results/gpu_part3.json benchmarks/results/gpu_part10.json
-python3 -u benchmarks/profile/run.py              # writes part9.json
-cp benchmarks/results/part9.json benchmarks/results/profile_part10.json
-python3 -u benchmarks/game/run.py                 # writes part10_game.json
-python3 benchmarks/release_report.py              # writes part10.json
+python3 -u benchmarks/run.py --out benchmarks/results/cpu_part10.json
+python3 -u benchmarks/stdlib/run.py --out benchmarks/results/stdlib_part10.json
+python3 -u benchmarks/concurrency/run.py --rebuild --out benchmarks/results/concurrency_part10.json
+python3 -u benchmarks/gpu/run.py --trials 3 --out benchmarks/results/gpu_part10.json
+python3 -u benchmarks/profile/run.py --out benchmarks/results/profile_part10.json
+python3 -u benchmarks/game/run.py --out benchmarks/results/part10_game.json
+python3 benchmarks/release_report.py              # writes benchmarks/results/part10.json
 ```
+
+`make bench` runs the same seven commands.
 
 Energy was not measured: no battery/energy counter was available and
 `powermetrics` requires administrator rights on this machine. Hardware
@@ -118,11 +124,11 @@ C/C++/Rust is mostly their extra thread-creation overhead on that small tree.
 
 | Workload | FLUX | Rust | C | C++ | FLUX vs best other |
 |---|---:|---:|---:|---:|---|
-| `particles` (1.2M particles × 60 steps) | 45.77 | 46.06 | **38.78** | 40.46 | 1.18× slower than C; ~tie with Rust |
-| `sprites` (1.2M sprites × 50 frames) | 85.32 | **81.93** | 83.55 | 83.69 | 1.04× slower than Rust (near parity) |
+| `particles` (1.2M particles × 60 steps) | 46.57 | 46.96 | 39.77 | **39.71** | 1.17× slower than C++; ~tie with Rust |
+| `sprites` (1.2M sprites × 50 frames) | 84.56 | **81.53** | 83.01 | 83.24 | 1.04× slower than Rust (near parity) |
 
-FLUX `particles`: peak RSS 20.9 MB, compile 60 ms, binary 35.1 KB. FLUX
-`sprites`: peak RSS 1.7 MB, compile 46 ms, binary 33.7 KB. Rust binaries were
+FLUX `particles`: peak RSS 20.9 MB, compile 64 ms, binary 35.1 KB. FLUX
+`sprites`: peak RSS 1.7 MB, compile 45 ms, binary 33.7 KB. Rust binaries were
 437–454 KB; C/C++ binaries 33.4–33.7 KB.
 
 ### GPU soft-sprite render: FLUX Metal vs hand-written native Metal
@@ -132,11 +138,12 @@ Same algorithm and checksum (2007): 64 soft sprites rasterized into a
 
 | Implementation | GPU ms | Wall ms | Setup ms | Encode ms | Build s | Checksum |
 |---|---:|---:|---:|---:|---:|---:|
-| FLUX Metal | 43.93 | 44.31 | 9.00 | 0.028 | 0.006 (cached; 0.091 cold in an earlier run) | 2007 |
-| Native Metal | **29.62** | **29.94** | 6.06 | 0.045 | 0.252 | 2007 |
+| FLUX Metal | 44.41 | 44.75 | 9.39 | 0.033 | 0.080 | 2007 |
+| Native Metal | **29.85** | **30.50** | 6.37 | 0.043 | 0.319 | 2007 |
 
-**FLUX loses this GPU game workload:** FLUX is 1.48× slower than native Metal
-on GPU time (0.67× speed) with matching output. Both use the same Metal shader
+Both builds are cold (the FLUX GPU build cache is cleared before the measured
+build). **FLUX loses this GPU game workload:** FLUX is 1.49× slower than native
+Metal on GPU time (0.67× speed) with matching output. Both use the same Metal shader
 compiler; the gap is consistent with FLUX's emitted bounds/index guards in the
 sprite loop, as in earlier `image` and `matmul` GPU gaps. No safety check was
 removed to hide this gap.
@@ -166,7 +173,7 @@ unfused, `multi` batched speedup 1.64× wall. FLUX peak RSS on `large_scale`
 was 550.6 MB (unified memory includes both 256 MB buffers).
 
 **Where FLUX loses:** native Metal beats FLUX on `image` (5.91× GPU time),
-`matmul` (2.42× GPU time) and the new game GPU sprite render (1.48× GPU time).
+`matmul` (2.42× GPU time) and the new game GPU sprite render (1.49× GPU time).
 `multi` has near-identical GPU time to native Metal, but the C/C++/Rust CPU
 implementations are 1.18× faster in wall time than FLUX's GPU path. On the
 other workloads FLUX and native Metal are within 1–7% (near parity); do not
@@ -197,11 +204,11 @@ deltas are −1.7%/+0.0%. No PGO runtime speedup is claimed. Memory overhead was
 
 - **FLUX loses clearly on:** standard-library `sort_i64` vs Rust (~2.15×),
   `hashmap_i64`/`deque_i64` vs C (~1.8×), `par_sum_f64` vs C (1.39×); CPU
-  `str_build` vs C (1.41×), `alloc_churn` vs C (1.20×), game `particles` vs C
-  (1.18×); concurrency `memory` vs C (1.41×), `array` vs Rust (1.32×),
+  `str_build` vs C (1.41×), `alloc_churn` vs C (1.20×), game `particles` vs
+  C/C++ (1.17×); concurrency `memory` vs C (1.41×), `array` vs Rust (1.32×),
   `producer_consumer` vs C (1.26×), `reduce` vs C++ (1.20×); GPU `image`
   (5.91× slower than native Metal), `matmul` (2.42×) and game GPU sprites
-  (1.48×); `multi` GPU path vs CPU implementations (1.18×).
+  (1.49×); `multi` GPU path vs CPU implementations (1.18×).
 - **FLUX wins or is at parity on:** core CPU microbenchmarks (`fib`, `matmul`,
   `poly`, `par_sum`, `mem_stream` vs Rust/C++, `vec_grow`), stdlib
   `matmul_f32`, concurrency `matrix`/`nested`/`steal`, game `sprites` parity,

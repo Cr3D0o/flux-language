@@ -26,11 +26,29 @@ fn help() -> ! {
     std::process::exit(0);
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn find_on_path(tool: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&paths) {
         let cand = dir.join(tool);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return Some(cand);
         }
     }
@@ -43,13 +61,19 @@ fn doctor() -> ExitCode {
     let mut ok = true;
     match find_on_path("clang") {
         Some(path) => {
-            let version = std::process::Command::new(&path)
-                .arg("--version")
-                .output()
+            let output = std::process::Command::new(&path).arg("--version").output();
+            let version = output
+                .as_ref()
                 .ok()
+                .filter(|o| o.status.success())
                 .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|s| s.to_string()))
-                .unwrap_or_else(|| "version unavailable".into());
-            println!("  clang: {} ({version})", path.display());
+                .unwrap_or_default();
+            if version.is_empty() {
+                eprintln!("  clang: {} (failed to run --version)", path.display());
+                ok = false;
+            } else {
+                println!("  clang: {} ({version})", path.display());
+            }
         }
         None => {
             eprintln!("  clang: MISSING (install clang/Xcode command line tools)");
@@ -57,7 +81,13 @@ fn doctor() -> ExitCode {
         }
     }
     match find_on_path("ar") {
-        Some(path) => println!("  ar: {}", path.display()),
+        Some(path) => match std::process::Command::new(&path).output() {
+            Ok(_) => println!("  ar: {}", path.display()),
+            Err(e) => {
+                eprintln!("  ar: {} (failed to run: {e})", path.display());
+                ok = false;
+            }
+        },
         None => {
             eprintln!("  ar: MISSING (required to build the FLUX runtime archive)");
             ok = false;

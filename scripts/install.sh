@@ -29,7 +29,7 @@ command -v ar >/dev/null 2>&1 || {
 }
 
 echo "building fluxc (release)..."
-cargo build --release --manifest-path "$ROOT/Cargo.toml"
+cargo build --release --locked --manifest-path "$ROOT/Cargo.toml"
 
 mkdir -p "$PREFIX/bin"
 install -m 0755 "$ROOT/target/release/fluxc" "$PREFIX/bin/fluxc"

@@ -185,11 +185,42 @@ Release and tooling:
 - `cargo build --release --locked`: success, zero warnings, version 0.2.0.
 - `cargo test --release --locked`: 5 passed, 0 failed (optimizer, profiler
   and analysis unit tests; 0 doc tests).
-- `python3 -u tests/run.py`: **307 PASS, 0 FAIL, 0 SKIP** on macOS arm64. This
+- `python3 -u tests/run.py`: **308 PASS, 0 FAIL, 0 SKIP** on macOS arm64. This
   includes all examples and `--opt 0/1/2/3` differentials, optimizer and
   memory-safety regressions, runtime-fail and compile-fail tests, concurrency,
   GPU Metal, Metal profiler/PGO, portable backend compile/validation checks,
   and the new Part 10 CLI/doctor/install tests.
+
+## Independent audit follow-up
+
+An independent audit of commit `a861144` reproduced the warning-free build,
+Rust unit tests, 307-test suite at that commit, CLI behaviour, install script
+and Metal sprite checksum, then found these issues, all fixed before release:
+
+- `fluxc doctor` accepted non-executable files named `clang`/`ar` and did not
+  fail when `clang --version` failed. It now requires executable files and a
+  successful `clang --version`; a new regression test checks missing,
+  non-executable and failing tools with a restricted `PATH`.
+- `benchmarks/release_report.py` filtered profile records with the wrong keys
+  and dropped runtime/PGO/memory/reporting data from `part10.json`; it also
+  hardcoded machine/version metadata and fell back silently to historical
+  `part9.json`. It now preserves the complete profiling workload records,
+  fails clearly when an input is missing, and derives version/machine metadata
+  from `Cargo.toml` and the raw results.
+- `docs/INSTALL.md` said the install script used `--locked` while the script did
+  not. Both `scripts/install.sh` and `Makefile` now use `--locked` build/test
+  commands, matching the documentation.
+- CPU, stdlib, profile and game runners now accept `--out`, and the reproduction
+  steps write Part 10 snapshot names directly instead of overwriting historical
+  Part 1–9 raw files. `make bench` runs the full Part 10 chain.
+- The game GPU build clears the FLUX build cache so both builds are cold; the
+  suite was rerun and its final numbers replace the cached-build figure.
+- Stale version/overclaim text was corrected in `README.md`,
+  `docs/ARCHITECTURE.md`, `docs/LANGUAGE.md` and `docs/ROADMAP.md`; historical
+  milestone counts are labelled as such.
+
+After these fixes the full suite reports **308 PASS, 0 FAIL, 0 SKIP**; see
+`docs/FINAL_BENCHMARKS.md` for the rerun game values.
 - Install smoke test: `scripts/install.sh` into a temporary prefix; installed
   `fluxc version`, compiled `examples/hello.flux` and ran it (`Hello, FLUX!`).
 - Benchmark suites: all completed with matching checksums; results and losses

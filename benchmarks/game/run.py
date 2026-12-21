@@ -5,6 +5,7 @@ Equivalent FLUX, Rust, C and C++ programs live in this folder. Every variant
 must print the same checksum before measurements are recorded. Results go to
 benchmarks/results/part10_game.json.
 """
+import argparse
 import importlib.util
 import json
 import os
@@ -93,7 +94,10 @@ def run_gpu_sprite(results):
     flux_exe = gpu_dir / "sprite_flux"
     native_exe = gpu_dir / "sprite_native"
     env = dict(os.environ)
-    env["FLUXC_CACHE_DIR"] = str(gpu_dir / "flux-cache")
+    cache_dir = gpu_dir / "flux-cache"
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    env["FLUXC_CACHE_DIR"] = str(cache_dir)
     t0 = time.perf_counter()
     r = run([str(FLUXC), "build", str(HERE / "sprite_gpu.flux"), "-o", str(flux_exe)], env=env)
     flux_build_s = time.perf_counter() - t0
@@ -139,7 +143,7 @@ def run_gpu_sprite(results):
             "wall_ms": round(med["wall_ns"] / 1e6, 4),
             "gpu_ms": round(med["gpu_ns"] / 1e6, 4),
             "gpu_utilization": round(med["gpu_ns"] / med["wall_ns"], 4) if med["wall_ns"] else None,
-            "trials": [{k: (v if k.endswith("_ns") else v) for k, v in r.items()} for r in rows],
+            "trials": [dict(r) for r in rows],
         }
 
     flux_sum = summarize(flux_rows, flux_build_s, flux_exe)
@@ -167,6 +171,9 @@ def run_gpu_sprite(results):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=str(RESULTS / "part10_game.json"))
+    args = ap.parse_args()
     if not FLUXC.exists():
         raise SystemExit(f"fluxc not found at {FLUXC}; run cargo build --release first")
     RESULTS.mkdir(parents=True, exist_ok=True)
@@ -238,7 +245,8 @@ def main():
                 f"compile {e['compile_s']:.3f} s  bin {e['binary_bytes']} B"
             )
     run_gpu_sprite(results)
-    out = RESULTS / "part10_game.json"
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(results, indent=2) + "\n")
     print(f"\nwrote {out}")
 

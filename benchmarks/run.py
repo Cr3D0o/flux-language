@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Build and run the FLUX cross-language benchmarks.
 
-Usage: python3 benchmarks/run.py
+Usage: python3 benchmarks/run.py [--out results.json]
 Requires: FLUX release compiler (built automatically if missing), clang, clang++, rustc.
 On macOS, a small interposer dylib records process-wide allocation and copy
 statistics for each benchmark language variant.
 """
+import argparse
 import json
 import os
 import re
@@ -220,6 +221,9 @@ def measure_time(exe, iters, warmup):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=str(RESULTS / "latest.json"))
+    args = ap.parse_args()
     fluxc = build_fluxc()
     BUILD.mkdir(exist_ok=True)
     RESULTS.mkdir(exist_ok=True)
@@ -315,7 +319,8 @@ def main():
         "rustc": run(["rustc", "--version"]).stdout.strip(),
         "clang": run(["clang", "--version"]).stdout.splitlines()[0].strip(),
     }
-    out = RESULTS / "latest.json"
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(results, indent=2) + "\n")
     print(f"\nwrote {out}")
 

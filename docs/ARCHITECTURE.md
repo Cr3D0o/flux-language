@@ -1,6 +1,6 @@
 # FLUX Compiler Architecture
 
-FLUX 0.1.0 is a single-pass-per-stage compiler written in Rust (standard library only) plus a small C/Objective-C runtime. This document describes the actual pipeline in `src/`, `runtime/`, and `build.rs`.
+FLUX 0.2.0 is a single-pass-per-stage compiler written in Rust (standard library only) plus a small C/Objective-C runtime. This document describes the actual pipeline in `src/`, `runtime/`, and `build.rs`.
 
 ## Pipeline
 

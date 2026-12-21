@@ -115,7 +115,7 @@ All fields must be initialized exactly once in a struct literal; field order doe
 - Move-only types: `String`, `Vec<T>`, `Task<T>`, `GpuBuf<T>`, `&mut T`, slices, arrays/structs containing any move-only type.
 - Assigning a move-only value to a new binding, passing it by value, returning it, or storing it in an aggregate moves it. Using a moved binding afterwards is a compile error. Reinitializing a moved mutable binding is allowed when the borrow checker can track it locally.
 - `Vec`, `String`, `Bytes`, `HashMap`, `HashSet`, `Deque`, `Queue`, `PriorityQueue`, `LinkedList`, and `GpuBuf` free their resources at end of scope, on early `return`, and along drop-flag-aware branches. Element destructors for `Vec<T>`, arrays, and structs run on drop. `join` consumes a `Task<T>` and retrieves its result. Standard collections are move-only: passing or returning one transfers ownership, and using it after a move is a compile error.
-- Arrays of owned values are built with array literals (`[a, b]`) and drop each element. The repeat form `[value; N]` requires a `Copy` element type in v0.1; repeating a non-`Copy` value such as `String` or `Vec` is a compile error because it would share one owned buffer between elements.
+- Arrays of owned values are built with array literals (`[a, b]`) and drop each element. The repeat form `[value; N]` requires a `Copy` element type in v0.2; repeating a non-`Copy` value such as `String` or `Vec` is a compile error because it would share one owned buffer between elements.
 - Raw pointers are not tracked by the borrow checker after creation; dereferencing them is `unsafe` and the programmer is responsible for validity.
 
 ## Borrow checker

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible Part 9 profiling benchmarks.
 
-Usage: python3 benchmarks/profile/run.py
+Usage: python3 benchmarks/profile/run.py [--out results.json]
 
 For small, medium and large versions of benchmarks/profile/workload.flux the
 runner builds a normal binary, an instrumented (--profile) binary and a PGO
@@ -10,6 +10,7 @@ measures runtime, memory, profiler overhead, accuracy indicators, report
 generation time and PGO effectiveness. Results are written to
 benchmarks/results/part9.json.
 """
+import argparse
 import json
 import os
 import platform
@@ -271,6 +272,9 @@ def bench_one(td, label, params, raw_dir):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=str(RESULTS / "part9.json"))
+    args = ap.parse_args()
     if not FLUXC.exists():
         print(f"fluxc not found at {FLUXC}; run cargo build --release first", file=sys.stderr)
         return 2
@@ -328,7 +332,8 @@ def main():
         "workloads": workloads,
         "summary": summary,
     }
-    out = RESULTS / "part9.json"
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(result, indent=2) + "\n")
     print(f"wrote {out}")
     print(json.dumps(summary, indent=2))

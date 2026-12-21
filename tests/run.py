@@ -1340,7 +1340,31 @@ def main():
         rr.returncode == 0 and f"fluxc {cargo_version} doctor" in rr.stdout and "host target:" in rr.stdout
         and "clang:" in rr.stdout and "ar:" in rr.stdout and "default GPU backend:" in rr.stdout and "status: ready" in rr.stdout,
         (rr.stdout, rr.stderr))
-    install_dir = td / "installed-prefix"
+    part10_td = Path(tempfile.mkdtemp(prefix="flux_part10_"))
+    fake_bin = part10_td / "fake_bin"
+    fake_bin.mkdir()
+    for tool in ("clang", "ar"):
+        p = fake_bin / tool
+        p.write_text("#!/bin/sh\nexit 1\n")
+        os.chmod(p, 0o644)
+    env_fake = dict(os.environ)
+    env_fake["PATH"] = str(fake_bin)
+    rr_nonx = run([str(FLUXC), "doctor"], env=env_fake)
+    failing_bin = part10_td / "failing_bin"
+    failing_bin.mkdir()
+    for tool in ("clang", "ar"):
+        p = failing_bin / tool
+        p.write_text("#!/bin/sh\nexit 1\n")
+        os.chmod(p, 0o755)
+    env_fail = dict(os.environ)
+    env_fail["PATH"] = str(failing_bin)
+    rr_fail = run([str(FLUXC), "doctor"], env=env_fail)
+    p10("doctor rejects missing, non-executable and failing tools",
+        rr_nonx.returncode == 1 and "MISSING" in rr_nonx.stderr and "status: missing required build tools" in rr_nonx.stderr
+        and rr_fail.returncode == 1 and "failed to run --version" in rr_fail.stderr
+        and "status: missing required build tools" in rr_fail.stderr,
+        (rr_nonx.stderr, rr_fail.stderr))
+    install_dir = part10_td / "installed-prefix"
     env_install = dict(os.environ)
     env_install["PREFIX"] = str(install_dir)
     rr_install = run(["/bin/sh", str(ROOT / "scripts" / "install.sh")], env=env_install)
@@ -1348,13 +1372,14 @@ def main():
     ok_install = rr_install.returncode == 0 and installed.exists() and os.access(installed, os.X_OK)
     if ok_install:
         rr_v = run([str(installed), "version"])
-        hello_exe = td / "installed_hello"
+        hello_exe = part10_td / "installed_hello"
         rr_b = run([str(installed), "build", str(ROOT / "examples" / "hello.flux"), "-o", str(hello_exe)])
         rr_r = run([str(hello_exe)]) if hello_exe.exists() else None
         ok_install = (rr_v.returncode == 0 and rr_v.stdout.strip() == f"fluxc {cargo_version}"
                       and rr_b.returncode == 0 and rr_r is not None and rr_r.returncode == 0
                       and rr_r.stdout.strip() == "Hello, FLUX!")
     p10("install script installs a working fluxc into a prefix", ok_install, (rr_install.stdout, rr_install.stderr))
+    shutil.rmtree(part10_td, ignore_errors=True)
     for path in sorted((ROOT / "tests" / "compile_fail").glob("*.flux")):
         r = run([str(FLUXC), "check", str(path)])
         ok = r.returncode != 0 and "error:" in r.stderr
