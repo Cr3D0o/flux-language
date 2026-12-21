@@ -12,4 +12,5 @@ pub mod lower;
 pub mod metal;
 pub mod opt;
 pub mod parser;
+pub mod profile;
 pub mod sema;

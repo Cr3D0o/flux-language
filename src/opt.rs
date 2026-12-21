@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ir::*;
+use crate::profile::PgoData;
 
 // ---------------------------------------------------------------------------
 // CFG utilities (block ids are always equal to their index in `blocks`)
@@ -1194,6 +1195,17 @@ fn inline_candidate(callee: &IrFunction, caller: &str) -> bool {
 }
 
 fn inline_into(func: &mut IrFunction, callees: &HashMap<String, IrFunction>, budget: &mut usize) -> u64 {
+    let mut hot_inlined = 0u64;
+    inline_into_pgo(func, callees, budget, None, &mut hot_inlined)
+}
+
+fn inline_into_pgo(
+    func: &mut IrFunction,
+    callees: &HashMap<String, IrFunction>,
+    budget: &mut usize,
+    hot: Option<&HashSet<String>>,
+    hot_inlined: &mut u64,
+) -> u64 {
     let mut inlined = 0u64;
     let mut next_val = 0u32;
     for b in &func.blocks {
@@ -1320,6 +1332,11 @@ fn inline_into(func: &mut IrFunction, callees: &HashMap<String, IrFunction>, bud
                 replace_uses(func, d, &op, None);
             }
             inlined += 1;
+            if let Some(h) = hot {
+                if h.contains(&func.name) || h.contains(&callee_name) {
+                    *hot_inlined += 1;
+                }
+            }
             *budget -= 1;
             order.push(cont as usize);
             // Continue scanning at `ii` in `bi`: the call was replaced by the
@@ -1347,6 +1364,34 @@ pub fn inline_module(module: &mut IrModule, max_total: usize) -> u64 {
         }
     }
     total
+}
+
+/// Profile-guided inlining: hot callers are visited first and hot call sites
+/// get a larger budget and a dedicated statistic. Semantics are identical to
+/// normal inlining; the profile only changes which safe single-block helpers
+/// receive the budget first.
+pub fn inline_module_pgo(module: &mut IrModule, max_total: usize, pgo: &PgoData) -> (u64, u64) {
+    let snapshot: HashMap<String, IrFunction> = module.functions.iter().map(|f| (f.name.clone(), f.clone())).collect();
+    let hot = pgo.hot_functions.clone();
+    let mut order: Vec<usize> = (0..module.functions.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ha = hot.contains(&module.functions[a].name);
+        let hb = hot.contains(&module.functions[b].name);
+        hb.cmp(&ha).then(a.cmp(&b))
+    });
+    let mut budget = max_total;
+    let mut total = 0u64;
+    let mut hot_inlined = 0u64;
+    for _round in 0..2 {
+        for &idx in &order {
+            if budget == 0 {
+                break;
+            }
+            let f = &mut module.functions[idx];
+            total += inline_into_pgo(f, &snapshot, &mut budget, Some(&hot), &mut hot_inlined);
+        }
+    }
+    (total, hot_inlined)
 }
 
 // ---------------------------------------------------------------------------
@@ -2787,7 +2832,24 @@ fn spec_key_arg(op: &Operand) -> Option<SpecVal> {
 }
 
 pub fn specialize_module(module: &mut IrModule, budget: usize) -> (u64, u64) {
-    let originals: Vec<IrFunction> = module.functions.clone();
+    specialize_module_impl(module, budget, 4, None)
+}
+
+/// PGO-guided workload specialisation: processes hot functions first and
+/// allows a larger clone budget for hot call sites. Each clone still replaces
+/// only proven-constant arguments, so behaviour is unchanged.
+pub fn specialize_module_pgo(module: &mut IrModule, budget: usize, pgo: &PgoData) -> (u64, u64) {
+    let hot = pgo.hot_functions.clone();
+    specialize_module_impl(module, budget, 8, Some(&hot))
+}
+
+fn specialize_module_impl(module: &mut IrModule, budget: usize, per_callee_limit: usize, hot: Option<&HashSet<String>>) -> (u64, u64) {
+    let mut originals: Vec<IrFunction> = module.functions.clone();
+    if let Some(h) = hot {
+        // Visit hot callers first so their constant-argument patterns consume
+        // the specialisation budget before cold call sites.
+        originals.sort_by(|a, b| h.contains(&b.name).cmp(&h.contains(&a.name)));
+    }
     let names: HashSet<String> = originals.iter().map(|f| f.name.clone()).collect();
     let callable: HashMap<String, IrFunction> = originals
         .iter()
@@ -2841,7 +2903,7 @@ pub fn specialize_module(module: &mut IrModule, budget: usize) -> (u64, u64) {
                     if patterns.contains_key(&key) {
                         continue;
                     }
-                    if clones.len() >= budget || *per_callee.get(callee).unwrap_or(&0) >= 4 {
+                    if clones.len() >= budget || *per_callee.get(callee).unwrap_or(&0) >= per_callee_limit {
                         continue;
                     }
                     let drop_idx: Vec<usize> = consts
@@ -3198,11 +3260,23 @@ fn bump(stats: &mut Vec<(String, u64)>, name: &str, n: u64) {
 }
 
 pub fn optimize_module(module: &mut IrModule, level: u32) {
+    optimize_module_with_pgo(module, level, None);
+}
+
+pub fn optimize_module_with_pgo(module: &mut IrModule, level: u32, pgo: Option<&PgoData>) {
     if level == 0 {
         module.opt_stats.push(("optimization".into(), 0));
+        if let Some(p) = pgo {
+            bump(&mut module.opt_stats, "PGO profile loaded (function records)", p.funcs.len() as u64);
+        }
         return;
     }
     let mut stats: Vec<(String, u64)> = Vec::new();
+    if let Some(p) = pgo {
+        bump(&mut stats, "PGO profile loaded (function records)", p.funcs.len() as u64);
+        bump(&mut stats, "PGO hot functions", p.hot_functions.len() as u64);
+        bump(&mut stats, "PGO branch sites with weights", p.branch_hint_count());
+    }
     if level >= 2 {
         bump(&mut stats, "unused functions removed", remove_unused_functions(module));
     }
@@ -3232,10 +3306,23 @@ pub fn optimize_module(module: &mut IrModule, level: u32) {
         prune_unreachable(f);
     }
     if level >= 2 {
-        let (specs, calls) = specialize_module(module, 32);
+        let (specs, calls) = if let Some(p) = pgo {
+            specialize_module_pgo(module, 64, p)
+        } else {
+            specialize_module(module, 32)
+        };
         bump(&mut stats, "functions specialised", specs);
         bump(&mut stats, "specialised call sites", calls);
-        bump(&mut stats, "inlined calls", inline_module(module, 512));
+        if pgo.is_some() && specs > 0 {
+            bump(&mut stats, "PGO workload specialisation clones", specs);
+        }
+        if let Some(p) = pgo {
+            let (inlined, hot_inlined) = inline_module_pgo(module, 512, p);
+            bump(&mut stats, "inlined calls", inlined);
+            bump(&mut stats, "PGO hot inlined calls", hot_inlined);
+        } else {
+            bump(&mut stats, "inlined calls", inline_module(module, 512));
+        }
     }
     for f in &mut module.functions {
         prune_unreachable(f);
@@ -3263,6 +3350,34 @@ pub fn optimize_module(module: &mut IrModule, level: u32) {
         bump(&mut stats, "constant folding", simplify(f));
         bump(&mut stats, "dead code elimination", dce(f));
         prune_unreachable(f);
+    }
+    if let Some(p) = pgo {
+        // PGO hot-loop pass: rerun loop optimisation on measured hot functions,
+        // including at opt level 1 where LICM is normally disabled. Every pass
+        // below is semantics-preserving and follows the same IR verifier.
+        let mut hot_funcs = 0u64;
+        let mut hot_passes = 0u64;
+        for f in &mut module.functions {
+            if !p.is_hot(&f.name) {
+                continue;
+            }
+            hot_funcs += 1;
+            let before = hot_passes;
+            hot_passes += licm(f);
+            hot_passes += bce_loops(f);
+            hot_passes += strength_reduce(f);
+            if hot_passes != before {
+                simplify(f);
+                simplify_cfg(f);
+                dce(f);
+            }
+        }
+        bump(&mut stats, "PGO hot-loop functions", hot_funcs);
+        bump(&mut stats, "PGO hot-loop passes", hot_funcs * 3);
+        bump(&mut stats, "PGO hot-loop optimizations", hot_passes);
+        if p.prefer_cpu_sched {
+            bump(&mut stats, "PGO CPU scheduler hint", 1);
+        }
     }
     if level >= 2 {
         bump(&mut stats, "unused functions removed", remove_unused_functions(module));

@@ -152,6 +152,14 @@ Async scheduler tasks are real detached `NSThread` workers with a separate bound
 
 The MSL emitter (`src/metal.rs`) keeps bounds safety while reducing kernel instruction overhead: per-statement index temporaries are CSE'd and all guards are combined into one early-return branch; nested-index statements fall back to sequential guards to preserve order; immutable lexical facts from `if i < slice.len()` and `for k in 0..slice.len()` omit proven-redundant guards within the guarded scope; threadgroup arrays are declared at the top of the kernel and share the same guarded indexing model. The Part 3 benchmark suite is in `benchmarks/gpu/` and results are in `benchmarks/results/gpu_part3.json` and `gpu_part3_baseline_probes.json`.
 
+## Profiling and PGO (`src/profile.rs`, `runtime/flux_prof.c`, `runtime/flux_prof.h`)
+
+Profiling is opt-in: `compile_source_with_options(..., instrument, pgo)` emits extra LLVM IR only when `--profile` is requested. Instrumentation calls `__flux_prof_init` in `main`, registers branch counter globals, wraps every function with enter/exit timing, counts conditional branches with inline `atomicrmw` updates gated by `@__flux_prof_active`, and calls `__flux_prof_memcpy` around compiler-generated copies. The runtime archive contains `flux_prof.o`, but normal links do not pull it: runtime call sites use weak no-op defaults in `flux_rt.c`, and only strong references from instrumented IR pull the profiler object, whose strong hook definitions override the defaults. No constructor is used, so normal binaries have no profiler state, locks, timers or output.
+
+The C profiler keeps thread-local call stacks, atomic function/site counters, a mutex-protected live allocation table with lifetime/leak/fragmentation snapshots, thread/task counters, GPU counters written by `gpu_dispatch.c`/`flux_metal.m` hooks, and Linux `perf_event_open` hardware counter probes; unsupported metrics carry explicit availability/reason fields. At exit (via `atexit` registered in `__flux_prof_init`) it writes `flux-profile-v1` JSON to `FLUX_PROF_OUT`.
+
+`src/profile.rs` implements a dependency-free JSON parser, raw-profile parser, analysis/recommendation engine with evidence maps, before/after comparison, text/JSON renderers, and `PgoData`. `src/opt.rs` consumes `PgoData` for hot/cold-aware specialisation, hot-first inlining and extra hot-loop passes; `src/llvm.rs` emits hot/cold attributes, hot-first function order, LLVM `branch_weights` metadata, a scheduler preference call, and profiler instrumentation. The IR verifier checks every optimized module; `--profile-use` rejects malformed, missing, unsupported or empty profiles before compilation and tests check normal/PGO output equality.
+
 ## What is deliberately simple in v0.1
 
 - LLVM IR strings are constructed with `format!`/`writeln!` rather than LLVM C API.

@@ -5,11 +5,13 @@
 // FluxGpuBackendOps. Backends without hardware report graceful unavailable
 // results for queries and a clear diagnostic for operations that need a GPU.
 #include "gpu_backend.h"
+#include "flux_prof.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -51,6 +53,30 @@ static const FluxGpuBackendOps *g_ops =
 #else
     &flux_gpu_backend_vulkan_ops;
 #endif
+
+static int g_prof_info_kind = -1;
+static int32_t g_sched_profile_hint = 0;
+
+static uint64_t prof_wall_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void prof_gpu_info(void) {
+    if (!__flux_prof_gpu_info) return;
+    if (g_prof_info_kind == g_backend_kind) return;
+    g_prof_info_kind = g_backend_kind;
+    FluxGpuCaps caps;
+    memset(&caps, 0, sizeof(caps));
+    int avail = 0;
+    const char *name = "";
+    if (g_ops && g_ops->caps && g_ops->caps(&caps)) {
+        avail = caps.available;
+        name = caps.device_name;
+    }
+    __flux_prof_gpu_info(g_backend_kind, avail, name);
+}
 
 static const char *backend_name(int kind) {
     switch (kind) {
@@ -151,6 +177,11 @@ void __flux_gpu_set_backend(int kind) {
     }
     g_backend_kind = kind;
     g_ops = ops_for_kind(kind);
+    g_prof_info_kind = -1;
+    if (g_sched_profile_hint && g_ops && g_ops->sched_ops) {
+        const FluxSchedOps *s = g_ops->sched_ops;
+        if (s->get_mode && s->set_mode && s->get_mode() == 0) s->set_mode(g_sched_profile_hint);
+    }
 }
 
 int __flux_gpu_backend_id(void) {
@@ -239,12 +270,22 @@ void __flux_gpu_cleanup(void) {
 long __flux_gpu_alloc(uint64_t count, uint64_t elem_size) {
     const FluxGpuBackendOps *ops = require_ops("buffer allocation");
     if (!ops->alloc) dispatch_fail("%s backend does not support buffer allocation", ops->name);
-    return ops->alloc(count, elem_size);
+    prof_gpu_info();
+    long h = ops->alloc(count, elem_size);
+    if (__flux_prof_gpu_alloc) {
+        uint64_t es = elem_size ? elem_size : 1;
+        uint64_t bytes = count > UINT64_MAX / es ? UINT64_MAX : count * es;
+        __flux_prof_gpu_alloc(bytes);
+    }
+    return h;
 }
 
 void __flux_gpu_free(long handle) {
     const FluxGpuBackendOps *ops = require_ops("buffer free");
+    uint64_t bytes = 0;
+    if (__flux_prof_gpu_free && ops->bytes) bytes = ops->bytes(handle);
     if (ops->free) ops->free(handle);
+    if (__flux_prof_gpu_free) __flux_prof_gpu_free(bytes);
 }
 
 #define FORWARD_FILL(name, ty) \
@@ -281,13 +322,27 @@ FORWARD_WRITE(write_u32, uint32_t)
 void __flux_gpu_upload(long handle, const void *src, uint64_t count, uint64_t elem_size) {
     const FluxGpuBackendOps *ops = require_ops("buffer upload");
     if (!ops->upload) dispatch_fail("%s backend does not support buffer upload", ops->name);
+    prof_gpu_info();
+    uint64_t t0 = __flux_prof_gpu_transfer ? prof_wall_ns() : 0;
     ops->upload(handle, src, count, elem_size);
+    if (t0) {
+        uint64_t es = elem_size ? elem_size : 1;
+        uint64_t bytes = count > UINT64_MAX / es ? UINT64_MAX : count * es;
+        __flux_prof_gpu_transfer(0, bytes, prof_wall_ns() - t0);
+    }
 }
 
 void __flux_gpu_download(long handle, void *dst, uint64_t count, uint64_t elem_size) {
     const FluxGpuBackendOps *ops = require_ops("buffer download");
     if (!ops->download) dispatch_fail("%s backend does not support buffer download", ops->name);
+    prof_gpu_info();
+    uint64_t t0 = __flux_prof_gpu_transfer ? prof_wall_ns() : 0;
     ops->download(handle, dst, count, elem_size);
+    if (t0) {
+        uint64_t es = elem_size ? elem_size : 1;
+        uint64_t bytes = count > UINT64_MAX / es ? UINT64_MAX : count * es;
+        __flux_prof_gpu_transfer(1, bytes, prof_wall_ns() - t0);
+    }
 }
 
 void __flux_gpu_launch(int kernel_id, const long *handles, int nbufs,
@@ -295,23 +350,56 @@ void __flux_gpu_launch(int kernel_id, const long *handles, int nbufs,
     const FluxGpuBackendOps *ops = require_ops("kernel launch");
     if (!ops->launch) dispatch_fail("%s backend does not support kernel launch", ops->name);
     ensure_kernels_ready();
+    prof_gpu_info();
+    uint64_t t0 = __flux_prof_gpu_launch ? prof_wall_ns() : 0;
+    uint64_t working = 0;
+    if (t0 && ops->bytes && handles) {
+        for (int i = 0; i < nbufs && i < 64; i++) {
+            int dup = 0;
+            for (int j = 0; j < i; j++) if (handles[j] == handles[i]) { dup = 1; break; }
+            if (!dup) working += ops->bytes(handles[i]);
+        }
+    }
     ops->launch(kernel_id, handles, nbufs, slots, nslots, grid, group);
+    if (t0) __flux_prof_gpu_launch(prof_wall_ns() - t0, working, nbufs > 0 ? (uint64_t)nbufs : 0);
 }
 
 void __flux_gpu_sync(void) {
     const FluxGpuBackendOps *ops = require_ops("synchronisation");
+    prof_gpu_info();
+    uint64_t t0 = __flux_prof_gpu_sync ? prof_wall_ns() : 0;
     if (ops->sync) ops->sync();
+    if (t0) {
+        uint64_t gpu = ops->last_gpu_ns ? (uint64_t)ops->last_gpu_ns() : 0;
+        __flux_prof_gpu_sync(prof_wall_ns() - t0, gpu);
+    }
 }
 
 int64_t __flux_gpu_submit(void) {
     const FluxGpuBackendOps *ops = require_ops("asynchronous submit");
     if (!ops->submit) return 0;
-    return ops->submit();
+    prof_gpu_info();
+    uint64_t t0 = __flux_prof_gpu_submit ? prof_wall_ns() : 0;
+    int64_t token = ops->submit();
+    if (t0) __flux_prof_gpu_submit(prof_wall_ns() - t0);
+    return token;
 }
 
 int32_t __flux_gpu_future_wait(int64_t token) {
+    if (!__flux_prof_gpu_future_wait) {
+        if (!g_ops || !g_ops->future_wait) return token == 0 ? 1 : 0;
+        return g_ops->future_wait(token);
+    }
     if (!g_ops || !g_ops->future_wait) return token == 0 ? 1 : 0;
-    return g_ops->future_wait(token);
+    prof_gpu_info();
+    uint64_t t0 = prof_wall_ns();
+    int32_t ok = g_ops->future_wait(token);
+    uint64_t gpu = (token > 0 && g_ops->future_gpu_ns) ? (uint64_t)g_ops->future_gpu_ns(token) : 0;
+    __flux_prof_gpu_future_wait(prof_wall_ns() - t0, gpu);
+    if (gpu > 0 && g_backend_kind != FLUX_GPU_BACKEND_METAL && __flux_prof_gpu_kernel) {
+        __flux_prof_gpu_kernel(gpu);
+    }
+    return ok;
 }
 
 int32_t __flux_gpu_future_done(int64_t token) {
@@ -414,6 +502,14 @@ void __flux_sched_set_mode(int32_t mode) {
         _exit(1);
     }
     g_fallback_mode = mode;
+}
+
+void __flux_sched_apply_profile_hint(int32_t mode) {
+    g_sched_profile_hint = (mode == 1) ? 1 : 0;
+    const FluxSchedOps *s = sched_ops();
+    if (g_sched_profile_hint && s && s->get_mode && s->set_mode && s->get_mode() == 0) {
+        s->set_mode(g_sched_profile_hint);
+    }
 }
 int32_t __flux_sched_get_mode(void) {
     const FluxSchedOps *s = sched_ops();

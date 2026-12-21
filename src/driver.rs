@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::diag::CompileError;
 use crate::gpu::{self, GpuBackend};
+use crate::profile::{self, PgoData};
 use crate::{llvm, lower, opt, parser, sema};
 
 static RUNTIME_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libfluxrt.a"));
@@ -105,6 +106,16 @@ pub fn compile_source(src: &str, opt_level: u32) -> Result<CompileOutput, Compil
 }
 
 pub fn compile_source_with_backend(src: &str, opt_level: u32, backend: GpuBackend) -> Result<CompileOutput, CompileError> {
+    compile_source_with_options(src, opt_level, backend, false, None)
+}
+
+pub fn compile_source_with_options(
+    src: &str,
+    opt_level: u32,
+    backend: GpuBackend,
+    instrument: bool,
+    pgo: Option<&PgoData>,
+) -> Result<CompileOutput, CompileError> {
     let program = parser::parse_program(src)?;
     let checked = sema::check_program(&program)?;
     let gpu_program = gpu::compile(&checked, backend)?;
@@ -124,10 +135,29 @@ pub fn compile_source_with_backend(src: &str, opt_level: u32, backend: GpuBacken
     });
     let gpu_kernel_count = checked.kernels.len();
     let mut module = lower::lower_program(&checked, gpu_program)?;
-    opt::optimize_module(&mut module, opt_level);
+    opt::optimize_module_with_pgo(&mut module, opt_level, pgo);
     opt::check_module(&module).map_err(|m| CompileError::new(format!("internal verifier error: {m}"), crate::diag::Span::default()))?;
-    let llvm = llvm::emit_llvm(&module, host_triple());
+    if let Some(p) = pgo {
+        // PGO hints are validated against the optimised IR: branch metadata is
+        // emitted only for existing conditional branches in profiled functions.
+        let weights = module
+            .functions
+            .iter()
+            .map(|f| f.blocks.iter().filter(|b| matches!(b.term, crate::ir::Term::CondBr { .. }) && p.branch_weights(&f.name, b.id).is_some()).count() as u64)
+            .sum::<u64>();
+        let layout = module.functions.iter().filter(|f| p.is_hot(&f.name) || p.is_cold(&f.name)).count() as u64;
+        if weights > 0 {
+            module.opt_stats.push(("PGO branch weights emitted".into(), weights));
+        }
+        if layout > 0 {
+            module.opt_stats.push(("PGO code layout hints".into(), layout));
+        }
+    }
+    let llvm = llvm::emit_llvm_with_profile(&module, host_triple(), instrument, pgo);
     let mut stats = module.opt_stats.clone();
+    if instrument {
+        stats.push(("profile instrumentation".into(), 1));
+    }
     if !checked.par_loops.is_empty() {
         stats.push(("auto-parallel loops".into(), checked.par_loops.len() as u64));
     }
@@ -254,6 +284,8 @@ pub struct BuildFlags {
     pub gpu_backend: Option<String>,
     pub stats: bool,
     pub quiet: bool,
+    pub profile: bool,
+    pub profile_use: Option<PathBuf>,
 }
 
 // Incremental native-build cache. The key covers the exact optimised LLVM IR,
@@ -370,7 +402,7 @@ fn clang_identity() -> Vec<u8> {
 
 fn build_cache_key(llvm: &str, opt_level: u32, uses_gpu: bool) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
-    fnv_field(&mut h, "flux-link-v2", b"");
+    fnv_field(&mut h, "flux-link-v3", b"");
     fnv_field(&mut h, "llvm", llvm.as_bytes());
     fnv_field(&mut h, "runtime", RUNTIME_ARCHIVE);
     fnv_field(&mut h, "triple", host_triple().as_bytes());
@@ -425,7 +457,11 @@ fn store_cache(key: u64, out: &Path) {
 pub fn build_file(path: &Path, out: &Path, flags: &BuildFlags) -> Result<(), String> {
     let backend = resolve_backend(flags.gpu_backend.as_deref())?;
     let src = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let output = match compile_source_with_backend(&src, flags.opt_level, backend) {
+    let pgo = match &flags.profile_use {
+        Some(p) => Some(PgoData::from_file(p)?),
+        None => None,
+    };
+    let output = match compile_source_with_options(&src, flags.opt_level, backend, flags.profile, pgo.as_ref()) {
         Ok(o) => o,
         Err(e) => {
             report_compile_error(path, &e);
@@ -520,9 +556,26 @@ pub fn run_file_with_backend(
     stats: bool,
     backend_arg: Option<&str>,
 ) -> Result<i32, String> {
+    run_file_with_options(path, program_args, opt_level, stats, backend_arg, false, None, None)
+}
+
+pub fn run_file_with_options(
+    path: &Path,
+    program_args: &[String],
+    opt_level: u32,
+    stats: bool,
+    backend_arg: Option<&str>,
+    profile_on: bool,
+    profile_use: Option<&Path>,
+    profile_out: Option<&Path>,
+) -> Result<i32, String> {
     let backend = resolve_backend(backend_arg)?;
     let src = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let output = match compile_source_with_backend(&src, opt_level, backend) {
+    let pgo = match profile_use {
+        Some(p) => Some(PgoData::from_file(p)?),
+        None => None,
+    };
+    let output = match compile_source_with_options(&src, opt_level, backend, profile_on, pgo.as_ref()) {
         Ok(o) => o,
         Err(e) => {
             report_compile_error(path, &e);
@@ -544,11 +597,148 @@ pub fn run_file_with_backend(
         || output.llvm.contains("__flux_gpu_")
         || output.llvm.contains("__flux_sched_");
     link_llvm_to_binary(&output.llvm, &exe, opt_level, uses_gpu)?;
-    let status = Command::new(&exe).args(program_args).status().map_err(|e| {
+    let raw_profile_path = if profile_on {
+        let p = match profile_out {
+            Some(p) => p.to_path_buf(),
+            None => dir.join("profile.json"),
+        };
+        let _ = fs::remove_file(&p);
+        Some(p)
+    } else {
+        None
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.args(program_args);
+    if let Some(p) = &raw_profile_path {
+        cmd.env("FLUX_PROF_OUT", p);
+    }
+    let status = cmd.status().map_err(|e| {
         let _ = fs::remove_dir_all(&dir);
         format!("failed to run program: {e}")
     })?;
+    if let Some(p) = &raw_profile_path {
+        match profile::load_profile(p) {
+            Ok(raw) => {
+                let analysis = profile::analyze(&raw);
+                eprint!("{}", profile::format_text_report(&raw, &analysis, None));
+            }
+            Err(e) => eprintln!("warning: {e}"),
+        }
+    }
     let _ = fs::remove_file(&exe);
     let _ = fs::remove_dir_all(&dir);
     Ok(status.code().unwrap_or(1))
+}
+
+pub struct ProfileCliOptions<'a> {
+    pub path: &'a Path,
+    pub program_args: &'a [String],
+    pub opt_level: u32,
+    pub backend_arg: Option<&'a str>,
+    pub raw_out: Option<&'a Path>,
+    pub format: &'a str,
+    pub compare: Option<&'a Path>,
+    pub report_out: Option<&'a Path>,
+    pub profile_use: Option<&'a Path>,
+}
+
+/// Compile with instrumentation, run the program, then write a raw profile and
+/// print the analysed text/JSON report. The child's stdout is captured so JSON
+/// reports remain valid machine-readable output.
+pub fn profile_file(opts: &ProfileCliOptions) -> Result<i32, String> {
+    if opts.format != "text" && opts.format != "json" {
+        return Err(format!("unknown report format '{}' (expected text or json)", opts.format));
+    }
+    let backend = resolve_backend(opts.backend_arg)?;
+    let src = fs::read_to_string(opts.path).map_err(|e| format!("cannot read {}: {e}", opts.path.display()))?;
+    let pgo = match opts.profile_use {
+        Some(p) => Some(PgoData::from_file(p)?),
+        None => None,
+    };
+    let baseline = match opts.compare {
+        Some(p) => Some(profile::load_profile(p)?),
+        None => None,
+    };
+    let output = match compile_source_with_options(&src, opts.opt_level, backend, true, pgo.as_ref()) {
+        Ok(o) => o,
+        Err(e) => {
+            report_compile_error(opts.path, &e);
+            return Err("compilation failed".into());
+        }
+    };
+    let dir = temp_dir()?;
+    let exe = dir.join("program");
+    let uses_gpu = output.gpu_kernel_count > 0
+        || output.gpu_text.is_some()
+        || output.gpu_spirv.is_some()
+        || output.llvm.contains("__flux_gpu_")
+        || output.llvm.contains("__flux_sched_");
+    link_llvm_to_binary(&output.llvm, &exe, opts.opt_level, uses_gpu)?;
+    let raw_path = match opts.raw_out {
+        Some(p) => p.to_path_buf(),
+        None => dir.join("profile.json"),
+    };
+    let _ = fs::remove_file(&raw_path);
+    let child = Command::new(&exe)
+        .args(opts.program_args)
+        .env("FLUX_PROF_OUT", &raw_path)
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&dir);
+            format!("failed to run program: {e}")
+        })?;
+    let code = child.status.code().unwrap_or(1);
+    if code != 0 {
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+    }
+    let raw = match profile::load_profile(&raw_path) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&exe);
+            let _ = fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+    };
+    let analysis = profile::analyze(&raw);
+    let cmp = baseline.as_ref().map(|b| profile::compare_profiles(b, &raw));
+    let rendered = if opts.format == "json" {
+        profile::analysis_json(&raw, &analysis, cmp.as_ref())
+    } else {
+        profile::format_text_report(&raw, &analysis, cmp.as_ref())
+    };
+    if let Some(out) = opts.report_out {
+        fs::write(out, &rendered).map_err(|e| format!("cannot write report {}: {e}", out.display()))?;
+    } else {
+        print!("{rendered}");
+    }
+    let _ = fs::remove_file(&exe);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(code)
+}
+
+pub fn report_file(path: &Path, format: &str, compare: Option<&Path>, out: Option<&Path>) -> Result<(), String> {
+    if format != "text" && format != "json" {
+        return Err(format!("unknown report format '{format}' (expected text or json)"));
+    }
+    let raw = profile::load_profile(path)?;
+    let analysis = profile::analyze(&raw);
+    let baseline = match compare {
+        Some(p) => Some(profile::load_profile(p)?),
+        None => None,
+    };
+    let cmp = baseline.as_ref().map(|b| profile::compare_profiles(b, &raw));
+    let rendered = if format == "json" {
+        profile::analysis_json(&raw, &analysis, cmp.as_ref())
+    } else {
+        profile::format_text_report(&raw, &analysis, cmp.as_ref())
+    };
+    if let Some(out) = out {
+        fs::write(out, &rendered).map_err(|e| format!("cannot write report {}: {e}", out.display()))?;
+    } else {
+        print!("{rendered}");
+    }
+    Ok(())
 }

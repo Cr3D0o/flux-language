@@ -10,6 +10,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "gpu_backend.h"
+#include "flux_prof.h"
 #include <math.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -923,6 +924,7 @@ static int gpu_future_refresh_locked(FluxGpuFuture *f) {
         f.gpuNs = cb_gpu_ns(f.cb);
         f.finished = 1;
         f.failed = 0;
+        if (f.gpuNs > 0 && __flux_prof_gpu_kernel) __flux_prof_gpu_kernel(f.gpuNs);
         // Drop retained command-buffer and handle references once finished;
         // wait/done/gpu_ns only need the scalar result now.
         f.cb = nil;
@@ -1066,6 +1068,7 @@ static void gpu_sync_locked(void) {
 // futures for independent buffers.
 static void gpu_wait_futures_for_handle_locked(long handle) {
     if (!g_future_slots) return;
+    uint64_t prof_t0 = __flux_prof_gpu_dep_wait ? sched_wall_ns() : 0;
     NSNumber *key = [NSNumber numberWithLong:handle];
     for (NSUInteger i = 0; i < g_future_slots.count; i++) {
         id obj = g_future_slots[i];
@@ -1076,6 +1079,7 @@ static void gpu_wait_futures_for_handle_locked(long handle) {
             gpu_future_wait_locked(f, 1);
         }
     }
+    if (prof_t0) __flux_prof_gpu_dep_wait(sched_wall_ns() - prof_t0, 1);
 }
 
 // Ensures all GPU work that may touch this handle has completed before host /
@@ -1085,8 +1089,10 @@ static void gpu_prepare_handle_for_host_locked(long handle) {
     sched_wait_tasks_for_handle_locked(handle);
     NSNumber *key = [NSNumber numberWithLong:handle];
     if (g_command && g_pending_handles && [g_pending_handles containsObject:key]) {
+        uint64_t prof_t0 = __flux_prof_gpu_dep_wait ? sched_wall_ns() : 0;
         FluxGpuFuture *pending = gpu_commit_pending_future_locked();
         if (pending) gpu_future_wait_locked(pending, 1);
+        if (prof_t0) __flux_prof_gpu_dep_wait(sched_wall_ns() - prof_t0, 1);
     }
     gpu_wait_futures_for_handle_locked(handle);
 }
@@ -2424,6 +2430,10 @@ static void sched_commit_stats_locked(int target, uint64_t cpu_elems, uint64_t g
     else if (target == SCHED_TARGET_GPU) g_stats_gpu_jobs++;
     else g_stats_hybrid_jobs++;
     if (auto_skipped_gpu) g_stats_skipped_gpu++;
+    if (__flux_prof_sched_task) {
+        int64_t cns = g_sched_last_cpu_ns > 0 ? g_sched_last_cpu_ns : 0;
+        __flux_prof_sched_task(target, auto_skipped_gpu, (uint64_t)cns, 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2459,6 +2469,9 @@ static void sched_collect_tasks_locked(void) {
         else if (t.target == SCHED_TARGET_GPU) g_stats_gpu_jobs++;
         else g_stats_hybrid_jobs++;
         if (t.skipped) g_stats_skipped_gpu++;
+        if (__flux_prof_sched_task && !failed) {
+            __flux_prof_sched_task(t.target, t.skipped, cns > 0 ? (uint64_t)cns : 0, gns > 0 ? (uint64_t)gns : 0);
+        }
         if (!failed) {
             if (t.target == SCHED_TARGET_CPU && cns > 0) {
                 sched_update_profile_cpu_locked(t.op, t.work, (double)cns);
@@ -2477,6 +2490,7 @@ static void sched_collect_tasks_locked(void) {
 
 static void sched_wait_tasks_for_handle_locked(long handle) {
     if (!g_sched_task_slots) return;
+    uint64_t prof_t0 = __flux_prof_gpu_dep_wait ? sched_wall_ns() : 0;
     NSNumber *key = [NSNumber numberWithLong:handle];
     for (NSUInteger i = 0; i < g_sched_task_slots.count; i++) {
         id obj = g_sched_task_slots[i];
@@ -2487,6 +2501,7 @@ static void sched_wait_tasks_for_handle_locked(long handle) {
             sched_wait_task_finished(t);
         }
     }
+    if (prof_t0) __flux_prof_gpu_dep_wait(sched_wall_ns() - prof_t0, 1);
     sched_collect_tasks_locked();
 }
 

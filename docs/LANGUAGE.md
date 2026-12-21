@@ -236,6 +236,16 @@ let r = join(t);
 - **Channels** carry only `i64` values through `usize` handles. The runtime has a fixed 64-slot table with generation tags; send/receive validate the handle with an atomic slot reference and block on bounded capacity or empty state. Closing wakes blocked waiters (which panic) and immediately invalidates the handle, so later sends and receives panic and buffered values cannot be received through the closed handle. Channel slots are reclaimed and reused after close, tested across multi-live-channel and 200/100 create/close cycles. Channels do not own or transfer `Vec`/`String`/struct values.
 - **Not yet available:** atomics, mutex/rwlock/barrier builtins, `async`/`await`, typed channels or ownership transfer through channels, task error propagation, and `Drop` for `Task`. Shared mutable data remains possible only through raw pointers in `unsafe`, where data races are the programmer's responsibility.
 
+## Profiling and profile-guided optimisation
+
+Profiling is opt-in and is not part of normal FLUX syntax or normal release builds. Use the compiler CLI:
+
+- `fluxc profile <file> [--out raw.json] [--format text|json] [--report-out report.json] [--compare baseline.json] [--opt N] [--gpu-backend name]` runs an instrumented program and writes a `flux-profile-v1` raw profile plus an analysis report. `fluxc report <raw.json>` re-renders or compares an existing profile.
+- `fluxc build|run ... --profile [--profile-out raw.json]` keeps profiling enabled; `FLUX_PROF_OUT=<path>` selects the raw output path and `FLUX_PROF_DISABLE=1` disables an instrumented binary.
+- `fluxc build|run ... --profile-use <raw.json>` applies profile-guided optimisation: hot/cold function attributes and layout order, hot-first inlining and constant-argument specialisation, LLVM `branch_weights` metadata from recorded branch outcomes, extra hot-loop LICM/BCE/strength-reduction passes, and a CPU-preferred scheduler hint when measured GPU overhead exceeds real kernel time. Malformed, missing, unsupported or empty profiles are compile errors. PGO preserves semantics and all safety checks.
+
+Raw profiles contain process CPU/wall/RSS, function timing/call counts, branch outcomes, allocation/reallocation/free/lifetime/leak/fragmentation and copy statistics, thread/task scheduling, and GPU kernel/transfer/submit/sync/dependency/memory metrics. Hardware performance counters are reported only when the platform exposes them; otherwise values are `null` with a reason. Analysis recommendations are evidence-backed and rendered in text or JSON (see [PROFILING.md](PROFILING.md)). Profiling FLUX programs adds no new language builtins.
+
 ## GPU subset
 
 See [GPU.md](GPU.md) for the full description. In short:

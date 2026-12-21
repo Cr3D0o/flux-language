@@ -40,6 +40,7 @@ FLUX is **not** a wrapper around Rust, a Rust transpiler, or a modified Rust com
 | Compiler optimisation (Part 5) | Sparse conditional constant propagation, dominator-scoped GVN/CSE, DSE, CFG simplification/branch threading, LICM, strength reduction, redundant cast elimination, constant-argument specialisation, dead-function removal, dead stripping, native target tuning (`-mcpu=native`/`-march=native` at `--opt >= 2`, with fallback), and incremental build cache; see below |
 | Incremental native builds | Whole-program build cache enabled by default in the system temp `fluxc-cache` directory; set `FLUXC_CACHE_DIR` to change it or to an empty string to disable it. The key includes exact LLVM IR, runtime archive, host triple, host CPU model, clang identity, opt level and GPU mode. Frontend and optimizer still run; repeated native builds skip clang codegen and linking |
 | Standard library (Part 8) | Collections (`HashMap`, `HashSet`, `Deque`, `Queue`, `PriorityQueue`, `LinkedList`, `Bytes`, `Vec`/`String` capacity helpers), stable/unstable sort, binary search, dedup, hashing, RLE, CRC32, floating reductions/statistics, deterministic parallel f32/f64 reductions, `matmul_f64`/`matmul_f32`, explicit `gpu.upload`/`gpu.download`; 271 PASS, 0 failures; see [docs/LANGUAGE.md](docs/LANGUAGE.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
+| Automated profiling and performance intelligence (Part 9) | Opt-in CPU/GPU/memory/thread profiler (`fluxc profile`, `fluxc report`), evidence-backed recommendations, PGO (`--profile-use`), text/JSON reports and before/after comparisons; normal release builds contain no profiler object or instrumentation; 301 PASS, 0 failures; see [docs/PROFILING.md](docs/PROFILING.md) |
 | Benchmarks against Rust, C, C++ and native Metal | Implemented; measured results below |
 | Enums, `match`, traits/interfaces, closures, user-defined methods/`impl`, modules/imports, standard library file/network I/O and process arguments, debug info | **Not implemented** |
 | Non-lexical lifetimes (NLL), returning references, references in fields/arrays/`Vec` | **Not implemented** (rejected with diagnostics) |
@@ -63,8 +64,10 @@ CLI:
 
 ```text
 fluxc check <file.flux> [--opt 0|1|2|3]
-fluxc build <file.flux> [-o <output>] [--opt 0|1|2|3] [--emit-llvm] [--emit-msl] [--stats]
-fluxc run <file.flux> [--opt 0|1|2|3] [--stats] [-- <program args...>]
+fluxc build <file.flux> [-o <output>] [--opt 0|1|2|3] [--emit-llvm] [--emit-msl] [--stats] [--profile] [--profile-use <profile.json>]
+fluxc run <file.flux> [--opt 0|1|2|3] [--stats] [--profile] [--profile-out <raw.json>] [--profile-use <profile.json>] [-- <program args...>]
+fluxc profile <file.flux> [--out <raw.json>] [--format text|json] [--report-out <report.json>] [--compare <baseline.json>] [--profile-use <profile.json>] [--opt 0|1|2|3] [--gpu-backend <name>] [-- <program args...>]
+fluxc report <profile.json> [--format text|json] [--compare <baseline.json>] [--out <file>]
 fluxc version
 ```
 
@@ -78,6 +81,7 @@ python3 tests/run.py        # examples, opt0/1/2/3 differentials, optimizer regr
 python3 benchmarks/run.py   # builds and times FLUX, Rust, C, C++ CPU versions
 python3 benchmarks/concurrency/run.py --rebuild  # Part 4 concurrency suite: FLUX, C, C++, Rust
 python3 benchmarks/gpu/run.py --trials 3   # GPU suite: FLUX, native Metal, C, C++, Rust
+python3 benchmarks/profile/run.py          # Part 9 profiling/PGO benchmarks (small/medium/large)
 ./target/release/fluxc run benchmarks/gpu_bandwidth.flux
 ./target/release/fluxc run benchmarks/gpu_alloc.flux
 ```
@@ -233,14 +237,20 @@ The standard library now has owned `HashMap`/`HashSet` (entry-interleaved open a
 
 Part 8 benchmarks (`python3 -u benchmarks/stdlib/run.py`, raw data `benchmarks/results/part8.json`; 72 output-verified variants, medians of 5 runs): large `hashmap_i64` FLUX 71.17 ms vs Rust 66.65/C 39.71/C++ 60.14 ms (57 allocations vs C++ 632,747; FLUX RSS 52.0 MB vs Rust 37.6 MB due to its ≤75% power-of-two table); stable `sort_i64` FLUX 43.69 ms vs Rust 19.93/C++ 22.02/C `qsort` 54.20 ms (copy volume 1.12 MB vs Rust 64.2/C 170.3 MB); `deque_i64` FLUX 30.86 ms vs Rust 20.23/C 17.83/C++ 24.68 ms with RSS matching Rust (35.9 vs 36.1 MB); `bytes_rle` FLUX 22.32 ms vs Rust 20.66/C 18.18/C++ 19.21 ms; `par_sum_f64` FLUX 7.34 ms / 13.1 GB/s vs Rust 7.27/C 6.09/C++ 9.52 ms; `matmul_f32` n=384 FLUX 3.48 ms / 32.5 GFLOPS vs Rust 7.14/C 6.66/C++ 6.53 ms (FLUX uses the CPU worker pool; the other baselines are single-threaded). FLUX compiles these benchmarks in 42–70 ms (median 46 ms) at ~40 MB compiler RSS with 34–54 KB binaries vs Rust 95–451 ms/104–114 MB/437–484 KB. Large hash map, stable sort and deque show FLUX behind Rust/C or varying within run noise; every run's process-variance caveat and full per-size tables are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+### Part 9 profiling and performance intelligence pass (December 21, 2026)
+
+FLUX now has an opt-in profiler integrated into the compiler and runtime. `fluxc profile` instruments LLVM IR (function enter/exit timing, inline `atomicrmw` branch counters, memcpy hooks), runs the program and writes a `flux-profile-v1` JSON profile; `fluxc report` renders text or `flux-analysis-v1` JSON with CPU, GPU, memory, allocation, thread and copy sections plus evidence-backed recommendations and optional before/after comparisons. Normal builds link no profiler object, emit no profiler IR, and pay no locks, timers or memory tracking; `FLUX_PROF_DISABLE=1` disables an instrumented binary. CPU profiling measures function calls/self/total/max time, process/CPU utilisation, per-thread worker utilisation, exact branch counts, task joins/idle/steals and allocation/memcpy patterns; hardware cache/branch/cycle counters are read on Linux via `perf_event_open` and reported as `null` with a reason when unavailable (macOS). Memory profiling tracks allocation/reallocation/free calls and bytes, size histogram, peak live/RSS, lifetime, leak samples and internal fragmentation. Metal GPU profiling uses real command-buffer timestamps, transfers, encode/submit/sync/dependency waits, GPU memory and scheduler job counters; unavailable hardware utilisation/bandwidth counters are never fabricated. `--profile-use` applies PGO: hot/cold attributes, hot-first inlining/specialisation, branch weights metadata, code layout, extra hot-loop passes and a CPU scheduler hint when measured GPU overhead exceeds kernel time, all validated before emission and checked for output equivalence.
+
+Part 9 benchmarks (`python3 benchmarks/profile/run.py`, raw data `benchmarks/results/part9.json`; medians of 7 normal/PGO runs and 3 profiled runs) on the Apple M3: small 8.03 ms normal vs 8.30 ms profiled (+3.4%), medium 23.79 vs 24.41 ms (+2.6%), large 72.34 vs 74.01 ms (+2.3%); instrumentation-only/no-output overhead is 5.7%/2.3%/1.5%, peak RSS overhead 1.8–3.7%, JSON/text report generation 2.8–3.0 ms, and accuracy checks passed (top-function share 99%, main-time/wall 0.999+, repeatable branch counts, self-reported RSS within 1.8% of `/usr/bin/time -l`). PGO outputs match normal outputs and emit 2 hot functions, 10 branch weights, 4 specialisation clones, 9 hot-loop passes and 2 layout hints; measured PGO runtime deltas are within noise (-0.7% to +0.9%), so no speedup is claimed. Metal GPU tests on real hardware verify kernel timestamps, sync delay, upload/download bytes and memory tracking while reporting unavailable hardware utilisation/bandwidth honestly. Full limits and schemas are in [docs/PROFILING.md](docs/PROFILING.md).
+
 ## Repository layout
 
 ```text
 src/            fluxc compiler (lexer, parser, sema, borrow, IR, opt, LLVM emitter, Metal emitter, gpu/ backend emitters, driver)
-runtime/        C runtime (flux_rt.c, flux_std.c), GPU dispatcher/backend ABI (gpu_backend.h, gpu_dispatch.c), Metal bridge (flux_metal.m), dynamic CUDA/Vulkan/ROCm runtimes (flux_cuda.c, flux_vulkan.c, flux_rocm.c)
+runtime/        C runtime (flux_rt.c, flux_std.c, profiler flux_prof.c/.h with weak defaults), GPU dispatcher/backend ABI (gpu_backend.h, gpu_dispatch.c), Metal bridge (flux_metal.m), dynamic CUDA/Vulkan/ROCm runtimes (flux_cuda.c, flux_vulkan.c, flux_rocm.c)
 examples/       working FLUX programs
 tests/          example runner, opt0-vs-opt3 differentials, optimizer/SIMD/cache regressions, runtime-fail/GPU tests, Part 7 backend compiler/runtime/safety tests, compile-fail safety tests
-benchmarks/     FLUX/Rust/C/C++ CPU benchmark sources/results; benchmarks/stdlib/ has the Part 8 standard-library suite (6 workloads × 4 languages × 3 sizes); benchmarks/concurrency/ has the Part 4 concurrency suite; benchmarks/gpu/ has the GPU suite (Part 3 FLUX/native Metal/C/C++/Rust runner plus Part 7 run_backends.py cross-backend runner); benchmarks/sched/ has the Part 6 CPU/GPU/hybrid/auto scheduler suite
+benchmarks/     FLUX/Rust/C/C++ CPU benchmark sources/results; benchmarks/stdlib/ has the Part 8 standard-library suite (6 workloads × 4 languages × 3 sizes); benchmarks/profile/ has the Part 9 profiler/PGO suite; benchmarks/concurrency/ has the Part 4 concurrency suite; benchmarks/gpu/ has the GPU suite (Part 3 FLUX/native Metal/C/C++/Rust runner plus Part 7 run_backends.py cross-backend runner); benchmarks/sched/ has the Part 6 CPU/GPU/hybrid/auto scheduler suite
 docs/           language, architecture, GPU, benchmarks, and roadmap documentation
 ```
 
@@ -249,6 +259,7 @@ docs/           language, architecture, GPU, benchmarks, and roadmap documentati
 - [docs/LANGUAGE.md](docs/LANGUAGE.md) — syntax, types, ownership, builtins, GPU restrictions
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — compiler pipeline, IR, optimizer, runtime ABI
 - [docs/GPU.md](docs/GPU.md) — Metal execution model, Part 7 portable GPU backend architecture, APIs, directives, validation status and limits
+- [docs/PROFILING.md](docs/PROFILING.md) — Part 9 profiler architecture, CLI, schemas, recommendations, PGO and benchmarks
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — methodology, full results, analysis
 - [docs/ROADMAP.md](docs/ROADMAP.md) — what is needed to beat Rust safely
 

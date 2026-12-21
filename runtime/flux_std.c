@@ -5,6 +5,7 @@
 // Unsigned/signed ordering and floating-point behaviour are shared with the
 // compiler's type checks; see docs/LANGUAGE.md for the public contracts.
 #define _GNU_SOURCE
+#include "flux_prof.h"
 #include <inttypes.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -44,7 +45,10 @@ static int std_should_fail(void) { return 0; }
 
 static void *std_alloc_raw(size_t n) {
     if (std_should_fail()) __flux_panic("out of memory");
-    return malloc(n ? n : 1);
+    size_t req = n ? n : 1;
+    void *p = malloc(req);
+    if (p && __flux_prof_alloc_hook) __flux_prof_alloc_hook(p, req, 0);
+    return p;
 }
 
 static void *std_alloc(size_t n) {
@@ -55,12 +59,17 @@ static void *std_alloc(size_t n) {
 
 static void *std_realloc(void *old, size_t n) {
     if (std_should_fail()) __flux_panic("out of memory");
-    void *p = realloc(old, n ? n : 1);
+    size_t req = n ? n : 1;
+    void *p = realloc(old, req);
     if (!p) __flux_panic("out of memory");
+    if (__flux_prof_realloc_hook) __flux_prof_realloc_hook(old, p, 0, req, 0);
     return p;
 }
 
-static void std_free(void *p) { free(p); }
+static void std_free(void *p) {
+    if (p && __flux_prof_free_hook) __flux_prof_free_hook(p);
+    free(p);
+}
 
 // ---------------------------------------------------------------------------
 // Shared value kinds and comparators

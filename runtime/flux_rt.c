@@ -1,5 +1,6 @@
 // FLUX runtime: allocator, strings, vectors, I/O, tasks and work-stealing scheduler.
 #define _GNU_SOURCE
+#include "flux_prof.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -13,6 +14,36 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+// Weak no-op profiler hooks for normal builds. These keep the runtime
+// self-contained without a profiler object; strong definitions in flux_prof.o
+// override them in --profile binaries.
+#if defined(__GNUC__) || defined(__clang__)
+#define FLUX_PROF_DEFAULT __attribute__((weak))
+#else
+#define FLUX_PROF_DEFAULT
+#endif
+FLUX_PROF_DEFAULT void __flux_prof_alloc_hook(void *p, uint64_t r, uint64_t u) { (void)p; (void)r; (void)u; }
+FLUX_PROF_DEFAULT void __flux_prof_realloc_hook(void *a, void *b, uint64_t c, uint64_t d, uint64_t e) { (void)a; (void)b; (void)c; (void)d; (void)e; }
+FLUX_PROF_DEFAULT void __flux_prof_free_hook(void *p) { (void)p; }
+FLUX_PROF_DEFAULT void __flux_prof_thread_role(const char *r, int i) { (void)r; (void)i; }
+FLUX_PROF_DEFAULT void __flux_prof_task_spawn(uint64_t n) { (void)n; }
+FLUX_PROF_DEFAULT void __flux_prof_task_exec(uint64_t n) { (void)n; }
+FLUX_PROF_DEFAULT void __flux_prof_task_join(uint64_t w, uint64_t n, uint64_t s) { (void)w; (void)n; (void)s; }
+FLUX_PROF_DEFAULT void __flux_prof_task_idle(uint64_t n) { (void)n; }
+FLUX_PROF_DEFAULT void __flux_prof_task_steal(uint64_t n) { (void)n; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_info(int b, int a, const char *d) { (void)b; (void)a; (void)d; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_alloc(uint64_t n) { (void)n; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_free(uint64_t n) { (void)n; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_launch(uint64_t e, uint64_t w, uint64_t n) { (void)e; (void)w; (void)n; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_kernel(uint64_t n) { (void)n; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_submit(uint64_t n) { (void)n; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_sync(uint64_t w, uint64_t g) { (void)w; (void)g; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_future_wait(uint64_t w, uint64_t g) { (void)w; (void)g; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_transfer(int d, uint64_t b, uint64_t w) { (void)d; (void)b; (void)w; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_dep_wait(uint64_t n, uint64_t h) { (void)n; (void)h; }
+FLUX_PROF_DEFAULT void __flux_prof_sched_task(int t, int s, uint64_t c, uint64_t g) { (void)t; (void)s; (void)c; (void)g; }
+FLUX_PROF_DEFAULT void __flux_prof_gpu_cleanup(uint64_t n) { (void)n; }
 
 // ---------------------------------------------------------------------------
 // Panic and allocation
@@ -41,9 +72,7 @@ _Noreturn void __flux_exit(int32_t code) {
 // at most 8). This lets realloc extend buffers in place instead of always
 // allocating a new block and copying. Larger alignments keep the portable
 // posix_memalign + copy fallback.
-void *__flux_alloc(uint64_t size, uint64_t align) {
-    if (size == 0) size = 1;
-    if (align < sizeof(void *)) align = sizeof(void *);
+static void *raw_alloc(uint64_t size, uint64_t align) {
     if (align <= (uint64_t)_Alignof(max_align_t)) {
         void *p = malloc((size_t)size);
         if (!p) __flux_panic("out of memory");
@@ -53,6 +82,20 @@ void *__flux_alloc(uint64_t size, uint64_t align) {
     if (posix_memalign(&p, (size_t)align, (size_t)size) != 0 || !p) {
         __flux_panic("out of memory");
     }
+    return p;
+}
+
+static void raw_free(void *ptr) {
+    if (!ptr) return;
+    if (__flux_prof_free_hook) __flux_prof_free_hook(ptr);
+    free(ptr);
+}
+
+void *__flux_alloc(uint64_t size, uint64_t align) {
+    if (size == 0) size = 1;
+    if (align < sizeof(void *)) align = sizeof(void *);
+    void *p = raw_alloc(size, align);
+    if (__flux_prof_alloc_hook) __flux_prof_alloc_hook(p, size, 0);
     return p;
 }
 
@@ -66,16 +109,18 @@ void *__flux_realloc(void *ptr, uint64_t old_size, uint64_t new_size, uint64_t a
         // moves it, it copies the old bytes itself.
         void *p = realloc(ptr, (size_t)new_size);
         if (!p) __flux_panic("out of memory");
+        if (__flux_prof_realloc_hook) __flux_prof_realloc_hook(ptr, p, old_size, new_size, 0);
         return p;
     }
-    void *p = __flux_alloc(new_size, align);
+    void *p = raw_alloc(new_size, align);
     if (ptr && old_size) memcpy(p, ptr, (size_t)(old_size < new_size ? old_size : new_size));
     free(ptr);
+    if (__flux_prof_realloc_hook) __flux_prof_realloc_hook(ptr, p, old_size, new_size, 0);
     return p;
 }
 
 void __flux_free(void *ptr) {
-    free(ptr);
+    raw_free(ptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -135,7 +180,7 @@ void __flux_string_push_str(void *obj, const char *src, uint64_t len) {
 
 void __flux_string_free(void *obj) {
     FluxString *s = (FluxString *)obj;
-    free(s->ptr);
+    raw_free(s->ptr);
     s->ptr = NULL;
     s->len = 0;
     s->cap = 0;
@@ -231,7 +276,7 @@ void __flux_vec_clear(void *obj) {
 
 void __flux_vec_free(void *obj) {
     FluxVec *v = (FluxVec *)obj;
-    free(v->ptr);
+    raw_free(v->ptr);
     v->ptr = NULL;
     v->len = 0;
     v->cap = 0;
@@ -246,7 +291,7 @@ void __flux_vec_drop_slow(void *obj, uint64_t elem_size, void *drop_fn_ptr) {
     for (uint64_t i = 0; i < v->len; i++) {
         drop_fn((char *)v->ptr + i * elem_size);
     }
-    free(v->ptr);
+    raw_free(v->ptr);
     v->ptr = NULL;
     v->len = 0;
     v->cap = 0;
@@ -630,7 +675,10 @@ static FluxJob *find_job(FluxWorker *self) {
             FluxWorker *v = &g_pool.workers[idx];
             if (v == self) continue;
             FluxJob *job = deque_steal(v);
-            if (job) return job;
+            if (job) {
+                if (__flux_prof_task_steal) __flux_prof_task_steal(1);
+                return job;
+            }
         }
     }
     return global_pop();
@@ -663,13 +711,23 @@ static void execute_job(FluxJob *job) {
         job_complete(job);
         return;
     }
+    int64_t prof_t0 = 0;
+    if (__flux_prof_task_exec) prof_t0 = __flux_time_ns();
     job->entry(job->args, job->result);
+    if (prof_t0) {
+        int64_t dt = __flux_time_ns() - prof_t0;
+        __flux_prof_task_exec(dt > 0 ? (uint64_t)dt : 0);
+    }
     job_complete(job);
 }
 
 static void join_job(FluxJob *job, void *result_out) {
     FluxWorker *self = tls_worker;
     if (!job) return;
+    int64_t prof_t0 = 0;
+    uint64_t prof_worked = 0;
+    uint64_t prof_slept = 0;
+    if (__flux_prof_task_join) prof_t0 = __flux_time_ns();
     for (;;) {
         if (atomic_load_explicit(&job->state, memory_order_acquire) == 2) break;
         // Pool workers always help. A non-worker host thread helps only when
@@ -678,7 +736,12 @@ static void join_job(FluxJob *job, void *result_out) {
         if (self || atomic_load_explicit(&g_global_queued, memory_order_acquire) <= 1) {
             FluxJob *other = find_job(self);
             if (other) {
+                int64_t wt0 = __flux_prof_task_join ? __flux_time_ns() : 0;
                 execute_job(other);
+                if (wt0) {
+                    int64_t wdt = __flux_time_ns() - wt0;
+                    if (wdt > 0) prof_worked += (uint64_t)wdt;
+                }
                 continue;
             }
         }
@@ -693,11 +756,18 @@ static void join_job(FluxJob *job, void *result_out) {
         }
         pthread_mutex_lock(&stripe->mu);
         if (atomic_load_explicit(&job->state, memory_order_acquire) != 2) {
+            prof_slept = 1;
             pthread_cond_timedwait(&stripe->cv, &stripe->mu, &ts);
         }
         pthread_mutex_unlock(&stripe->mu);
     }
     if (result_out && job->result_size) memcpy(result_out, job->result, job->result_size);
+    if (prof_t0) {
+        int64_t total = __flux_time_ns() - prof_t0;
+        uint64_t wall = total > 0 ? (uint64_t)total : 0;
+        uint64_t wait = wall > prof_worked ? wall - prof_worked : 0;
+        __flux_prof_task_join(wall, wait, prof_slept);
+    }
     job_release(job);
 }
 
@@ -708,6 +778,7 @@ static void maybe_pin_worker(int index);
 static void *worker_main(void *arg) {
     FluxWorker *self = (FluxWorker *)arg;
     tls_worker = self;
+    if (__flux_prof_thread_role) __flux_prof_thread_role("worker", self->index);
 #ifdef __linux__
     maybe_pin_worker(self->index);
 #endif
@@ -744,7 +815,12 @@ static void *worker_main(void *arg) {
             pthread_mutex_unlock(&g_idle_mu);
             continue;
         }
+        int64_t idle_t0 = __flux_prof_task_idle ? __flux_time_ns() : 0;
         pthread_cond_wait(&g_idle_cv, &g_idle_mu);
+        if (idle_t0) {
+            int64_t idt = __flux_time_ns() - idle_t0;
+            if (idt > 0) __flux_prof_task_idle((uint64_t)idt);
+        }
         atomic_fetch_sub_explicit(&g_idle_count, 1, memory_order_seq_cst);
         pthread_mutex_unlock(&g_idle_mu);
     }
@@ -822,6 +898,7 @@ static void pool_init(void) {
 }
 
 void *__flux_task_spawn(void *entry_ptr, const void *args, uint64_t args_size, uint64_t result_size) {
+    if (__flux_prof_task_spawn) __flux_prof_task_spawn(1);
     pool_init();
     FluxJob *job = job_create((FluxTaskEntry)entry_ptr, args, (size_t)args_size, (size_t)result_size);
     if (atomic_load_explicit(&g_pool.worker_count, memory_order_acquire) == 0) {
@@ -1140,6 +1217,7 @@ static uint64_t par_run(FluxParCtx *ctx) {
         FluxParTaskArgs targs = { ctx };
         jobs[i] = job_create(par_task_entry, &targs, sizeof(targs), sizeof(uint64_t));
     }
+    if (__flux_prof_task_spawn) __flux_prof_task_spawn((uint64_t)ntasks);
     pthread_mutex_lock(&g_global_mu);
     for (int i = 0; i < ntasks; i++) global_push_locked(jobs[i]);
     pthread_mutex_unlock(&g_global_mu);
@@ -1530,6 +1608,7 @@ void __flux_rt_parallel_for(uint64_t count, uint64_t min_chunk,
         FluxRangeArgs a = { &rctx };
         jobs[i] = job_create(range_task_entry, &a, sizeof(a), 0);
     }
+    if (__flux_prof_task_spawn) __flux_prof_task_spawn((uint64_t)ntasks);
     pthread_mutex_lock(&g_global_mu);
     for (int i = 0; i < ntasks; i++) global_push_locked(jobs[i]);
     pthread_mutex_unlock(&g_global_mu);

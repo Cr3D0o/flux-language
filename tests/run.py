@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run FLUX example programs and compile-fail safety tests."""
+import json
 import os
 import platform
 import re
@@ -1055,6 +1056,261 @@ def main():
                 if not ok:
                     failures += 1
                     print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:500])
+    # Part 9: automated profiling, PGO, analysis, reporting and overhead gates.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+
+        def p9(name, ok, detail=""):
+            nonlocal failures
+            print(f"{'PASS' if ok else 'FAIL'} profile {name}")
+            if not ok:
+                failures += 1
+                if detail:
+                    print("  ", str(detail)[:900])
+
+        # Normal release builds must stay free of profiler instrumentation, and
+        # an instrumented binary must honour the runtime disable switch.
+        rb = run([str(FLUXC), "build", str(ROOT / "examples" / "hello.flux"), "--emit-llvm", "-o", str(td / "hello_norm")])
+        p9("normal build IR has no profiler hooks", rb.returncode == 0 and "__flux_prof" not in rb.stdout, rb.stderr)
+        norm_prof = td / "normal_profile.json"
+        env_norm = dict(os.environ)
+        env_norm["FLUX_PROF_OUT"] = str(norm_prof)
+        env_norm.pop("FLUX_PROF_DISABLE", None)
+        rr = run([str(td / "hello_norm")], env=env_norm)
+        nm = shutil.which("nm")
+        nm_r = run([nm, str(td / "hello_norm")]) if nm else None
+        clean_syms = nm_r is None or nm_r.returncode != 0 or not any(
+            s in nm_r.stdout for s in ("__flux_prof_init", "__flux_prof_enter", "__flux_prof_branch", "__flux_prof_alloc_hook"))
+        p9("normal build runs unchanged without profiler object or output",
+           rr.returncode == 0 and rr.stdout.strip() == "Hello, FLUX!" and not norm_prof.exists() and clean_syms,
+           (rr.stderr, norm_prof.exists(), nm_r.stdout[:300] if nm_r else ""))
+        rb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "profile_cpu.flux"), "--profile", "-o", str(td / "prof_dis")])
+        dis = td / "disabled.json"
+        env_dis = dict(os.environ)
+        env_dis["FLUX_PROF_DISABLE"] = "1"
+        env_dis["FLUX_PROF_OUT"] = str(dis)
+        rr = run([str(td / "prof_dis")], env=env_dis)
+        p9("FLUX_PROF_DISABLE=1 disables the profiler", rb.returncode == 0 and rr.returncode == 0 and not dis.exists() and rr.stdout.strip() == "3297085578", (rb.stderr, rr.stderr))
+
+        # CPU + memory + analysis + reports on a deterministic workload.
+        cpu_prof = td / "cpu.json"
+        cpu_report = td / "cpu_report.json"
+        rr = run([str(FLUXC), "profile", str(ROOT / "tests" / "runtime" / "profile_cpu.flux"), "--out", str(cpu_prof), "--format", "json", "--report-out", str(cpu_report)])
+        ok = rr.returncode == 0 and cpu_prof.exists() and cpu_report.exists()
+        raw = json.loads(cpu_prof.read_text()) if ok else {}
+        rep = json.loads(cpu_report.read_text()) if ok else {}
+        p9("cpu profile captures functions, branches, allocations and copies",
+           ok and raw.get("schema") == "flux-profile-v1" and rep.get("schema") == "flux-analysis-v1"
+           and len(raw["functions"]) >= 4 and sum(f["calls"] for f in raw["functions"]) >= 4
+           and len(raw["branches"]) >= 4 and raw["memory"]["alloc_calls"] >= 80
+           and raw["memory"]["realloc_calls"] >= 100 and raw["memory"]["peak_live_bytes"] > 0
+           and raw["memory"]["leaks"]["blocks"] == 0 and raw["memory"]["lifetime"]["freed_blocks"] >= 80
+           and raw["memory"]["fragmentation"]["measurable"] is True
+           and raw["copies"]["memcpy_calls"] >= 500 and raw["process"]["peak_rss_bytes"] > 0,
+           rr.stderr)
+        cats = {r["category"] for r in rep.get("recommendations", [])}
+        p9("cpu recommendations cover cpu/loops/allocation/copies with evidence",
+           {"cpu", "loops", "allocation", "copies"} <= cats
+           and all(r.get("id") and r.get("evidence") and all(v not in ("", None) for v in r["evidence"].values())
+                   for r in rep.get("recommendations", [])), cats)
+        hw = raw.get("hardware_counters", {})
+        hw_ok = (
+            hw.get("available") is False and bool(hw.get("reason"))
+            and all(hw.get(k) is None for k in ("cycles", "instructions", "branches", "branch_misses", "cache_references", "cache_misses"))
+        ) or (hw.get("available") is True and hw.get("cycles") is not None)
+        p9("unavailable hardware counters are explicit and never fabricated", hw_ok, hw)
+        g = raw.get("gpu", {})
+        p9("cpu-only profile reports GPU unused without fake metrics",
+           g.get("used") is False and g.get("kernel_gpu_ns") == 0 and g.get("kernel_utilization") is None, g)
+        rr = run([str(FLUXC), "report", str(cpu_prof), "--format", "text"])
+        text = rr.stdout
+        p9("text report includes function, branch, hardware, thread, memory, GPU and recommendation sections",
+           rr.returncode == 0 and all(s in text for s in (
+               "CPU function report", "Branch behaviour", "Hardware counters", "Threads and scheduling",
+               "Memory and allocation report", "GPU profiling report", "Optimization recommendations")), text[:300])
+
+        # C runtime harness: allocation/lifetime/leak/fragmentation, branch
+        # counters, pthread worker, tasks and GPU hook counters.
+        harness = td / "profile_runtime"
+        rb = run(["clang", "-O2", "-std=c11", "-I", str(ROOT / "runtime"),
+                  str(ROOT / "runtime" / "flux_prof.c"), str(ROOT / "tests" / "runtime" / "profile_runtime.c"),
+                  "-pthread", "-o", str(harness)])
+        ph_json = td / "harness.json"
+        env_h = dict(os.environ)
+        env_h.pop("FLUX_PROF_DISABLE", None)
+        env_h["FLUX_PROF_OUT"] = str(ph_json)
+        rr = run([str(harness)], env=env_h)
+        ph = json.loads(ph_json.read_text()) if ph_json.exists() else {}
+        p9("runtime harness builds and records hooks",
+           rb.returncode == 0 and rr.returncode == 0 and rr.stdout.strip() == "profile harness ok 1", (rb.stderr, rr.stderr))
+        funcs = {f["name"]: f for f in ph.get("functions", [])}
+        p9("CPU hooks record call counts and timing",
+           funcs.get("harness_main", {}).get("calls") == 200 and funcs.get("worker_fn", {}).get("calls") == 50
+           and funcs.get("harness_main", {}).get("total_ns", 0) >= funcs.get("harness_main", {}).get("self_ns", 0) >= 0, funcs)
+        branches = {b["function"]: b for b in ph.get("branches", [])}
+        p9("branch hooks record taken/not-taken outcomes per thread",
+           branches.get("harness_main", {}).get("taken") == 80 and branches.get("harness_main", {}).get("not_taken") == 20
+           and branches.get("worker_fn", {}).get("taken") == 25 and branches.get("worker_fn", {}).get("not_taken") == 25, branches)
+        mem = ph.get("memory", {})
+        frag = mem.get("fragmentation", {})
+        p9("memory tracking records allocations, realloc moves, lifetime, peak, leak and fragmentation",
+           mem.get("alloc_calls") == 5 and mem.get("alloc_bytes") == 901 and mem.get("realloc_calls") == 2
+           and mem.get("realloc_moved") == 2 and mem.get("free_calls") == 4 and mem.get("live_bytes") == 77
+           and mem.get("peak_live_bytes") == 300 and mem.get("live_blocks") == 1
+           and mem.get("leaks", {}).get("blocks") == 1 and mem.get("leaks", {}).get("bytes") == 77
+           and mem.get("lifetime", {}).get("freed_blocks") == 6 and mem.get("lifetime", {}).get("mean_ns", 0) > 0
+           and frag.get("measurable") is (sys.platform in ("darwin", "linux"))
+           and sum(b.get("count", 0) for b in mem.get("size_histogram", [])) == 7
+           and len(mem.get("size_histogram", [])) >= 2 and mem.get("alloc_rate_per_sec", 0) > 0, mem)
+        cp = ph.get("copies", {})
+        p9("copy tracking records memcpy and GPU upload/download bytes",
+           cp.get("memcpy_calls") == 2 and cp.get("memcpy_bytes") == 4352
+           and cp.get("upload_calls") == 1 and cp.get("upload_bytes") == 4096
+           and cp.get("download_calls") == 1 and cp.get("download_bytes") == 2048
+           and cp.get("total_calls") == 4 and cp.get("total_bytes") == 10496, cp)
+        th = ph.get("threads", {})
+        tlist = {t["name"]: t for t in th.get("list", [])}
+        p9("pthread worker thread registration and utilisation are recorded",
+           th.get("worker_threads") == 1 and th.get("count") == 2
+           and tlist.get("worker-0", {}).get("role") == "worker" and tlist.get("worker-0", {}).get("top_calls") == 50
+           and tlist.get("worker-0", {}).get("function_ns", 0) > 0 and tlist.get("worker-0", {}).get("busy_ns") == 1000
+           and tlist.get("worker-0", {}).get("utilization", 0) > 0 and tlist.get("main", {}).get("utilization", 0) > 0, th)
+        tk = ph.get("tasks", {})
+        p9("task spawn/execute/join/idle/steal hooks are recorded",
+           tk.get("spawned") == 4 and tk.get("executed") == 1 and tk.get("exec_ns") == 1000
+           and tk.get("join_calls") == 1 and tk.get("join_wall_ns") == 2000 and tk.get("join_wait_ns") == 500
+           and tk.get("join_sleeps") == 1 and tk.get("idle_ns") == 300 and tk.get("steals") == 2, tk)
+        hg = ph.get("gpu", {})
+        p9("GPU hook counters record launch, submit, kernel, sync, transfer, memory and dependency waits",
+           hg.get("kernel_launches") == 2 and hg.get("kernel_gpu_ns") == 8000 and hg.get("submit_calls") == 1
+           and hg.get("sync_calls") == 1 and hg.get("sync_wall_ns") == 4000 and hg.get("sync_delay_ns") == 2000
+           and hg.get("future_waits") == 1 and hg.get("dependency_waits") == 1 and hg.get("alloc_bytes") == 4096
+           and hg.get("free_calls") == 1 and hg.get("peak_live_bytes") == 4096 and hg.get("kernel_utilization", 0) > 0, hg)
+        p9("hook GPU hardware utilisation/bandwidth stay unavailable with reasons",
+           hg.get("hardware_utilization", {}).get("available") is False and bool(hg.get("hardware_utilization", {}).get("reason"))
+           and hg.get("memory_bandwidth", {}).get("available") is False and bool(hg.get("memory_bandwidth", {}).get("reason")), hg)
+        rr = run([str(FLUXC), "report", str(ph_json), "--format", "json"])
+        hrep = json.loads(rr.stdout) if rr.returncode == 0 else {}
+        p9("memory leak analysis recommends fixing the leaked allocation with evidence",
+           rr.returncode == 0 and any(r["id"] == "memory-leak" and r.get("evidence", {}).get("leak_bytes") == "77"
+                                      for r in hrep.get("recommendations", [])), rr.stderr)
+        dis2 = td / "harness_disabled.json"
+        env_hd = dict(os.environ)
+        env_hd["FLUX_PROF_DISABLE"] = "1"
+        env_hd["FLUX_PROF_OUT"] = str(dis2)
+        rr = run([str(harness)], env=env_hd)
+        p9("runtime profiler disable switch suppresses output", rr.returncode == 0 and not dis2.exists(), rr.stderr)
+
+        # Multithreaded FLUX workload.
+        thr_json = td / "threads.json"
+        rr = run([str(FLUXC), "profile", str(ROOT / "examples" / "threads.flux"), "--out", str(thr_json), "--format", "json"])
+        thp = json.loads(thr_json.read_text()) if thr_json.exists() else {}
+        workers = [t for t in thp.get("threads", {}).get("list", []) if t.get("role") == "worker"]
+        p9("multithreaded FLUX profile records worker threads and executed tasks",
+           rr.returncode == 0 and thp.get("tasks", {}).get("spawned", 0) >= 3 and thp.get("tasks", {}).get("executed", 0) >= 3
+           and thp.get("threads", {}).get("worker_threads", 0) >= 1 and len(workers) >= 1
+           and thp.get("threads", {}).get("count", 0) >= 2, rr.stderr)
+
+        # Real Metal GPU profiling on macOS hardware.
+        if sys.platform == "darwin":
+            gpu_json = td / "gpu.json"
+            gpu_rep = td / "gpu_report.json"
+            clean = clean_gpu_env()
+            rr = run([str(FLUXC), "profile", str(ROOT / "tests" / "runtime" / "profile_gpu.flux"),
+                      "--gpu-backend", "metal", "--out", str(gpu_json), "--format", "json",
+                      "--report-out", str(gpu_rep)], env=clean)
+            gp = json.loads(gpu_json.read_text()) if gpu_json.exists() else {}
+            grew = json.loads(gpu_rep.read_text()) if gpu_rep.exists() else {}
+            gg = gp.get("gpu", {})
+            p9("Metal GPU profile captures real kernel timestamps, memory, transfers and sync delays",
+               rr.returncode == 0 and gg.get("backend") == "metal" and gg.get("available") is True
+               and gg.get("used") is True and bool(gg.get("device")) and gg.get("kernel_launches", 0) >= 3
+               and gg.get("kernel_gpu_ns", 0) > 0 and gg.get("peak_live_bytes", 0) >= 65536
+               and gg.get("upload_bytes", 0) >= 131072 and gg.get("download_bytes", 0) >= 131072
+               and gg.get("sync_calls", 0) >= 3 and gg.get("sync_delay_ns", 0) > 0
+               and gg.get("alloc_calls", 0) >= 1 and gg.get("free_calls", 0) >= 1, (rr.stderr, gg))
+            p9("Metal profile reports unavailable hardware utilisation/bandwidth honestly",
+               gg.get("hardware_utilization", {}).get("available") is False and bool(gg.get("hardware_utilization", {}).get("reason"))
+               and gg.get("memory_bandwidth", {}).get("available") is False and bool(gg.get("memory_bandwidth", {}).get("reason"))
+               and isinstance(gg.get("kernel_utilization"), (int, float)) and gg.get("kernel_utilization", 0) > 0, gg)
+            ids = {r["id"] for r in grew.get("recommendations", [])}
+            p9("GPU analysis recommends fewer synchronisations and GPU round trips with evidence",
+               {"gpu-sync-overhead", "copy-gpu-roundtrip"} <= ids
+               and all(r.get("evidence") for r in grew.get("recommendations", [])), ids)
+        else:
+            print("SKIP profile Metal GPU hardware tests (not macOS)")
+
+        # Profile-guided optimisation: output equivalence, metadata, layout,
+        # workload specialisation and scheduler hint.
+        pgo_exe = td / "pgo_cpu"
+        rr = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "profile_cpu.flux"),
+                  "-o", str(pgo_exe), "--profile-use", str(cpu_prof), "--stats", "--emit-llvm"])
+        normal = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "profile_cpu.flux")])
+        pgo_run = run([str(pgo_exe)]) if pgo_exe.exists() else None
+        p9("PGO preserves program output and reports hot/branch/layout/specialisation work",
+           rr.returncode == 0 and pgo_run is not None and pgo_run.returncode == 0 and normal.returncode == 0
+           and pgo_run.stdout == normal.stdout and "PGO profile loaded" in rr.stderr
+           and "PGO branch weights emitted" in rr.stderr and "PGO code layout hints" in rr.stderr
+           and "PGO hot-loop passes" in rr.stderr and "PGO workload specialisation clones" in rr.stderr,
+           (rr.stderr, pgo_run.stderr if pgo_run else ""))
+        p9("PGO IR contains hot function attributes and branch_weights metadata",
+           rr.returncode == 0 and "define internal i64 @__flux_spec_0_flux_hot_work() nounwind hot" in rr.stdout
+           and "!\"branch_weights\"" in rr.stdout, "missing PGO IR metadata")
+        bad = td / "bad.json"
+        bad.write_text("{not json")
+        empty = td / "empty.json"
+        empty.write_text('{"schema":"flux-profile-v1","functions":[]}')
+        rb1 = run([str(FLUXC), "run", str(ROOT / "examples" / "hello.flux"), "--profile-use", str(bad)])
+        rb2 = run([str(FLUXC), "run", str(ROOT / "examples" / "hello.flux"), "--profile-use", str(empty)])
+        rb3 = run([str(FLUXC), "run", str(ROOT / "examples" / "hello.flux"), "--profile-use", str(td / "missing.json")])
+        p9("malformed, empty and missing PGO profiles are rejected",
+           rb1.returncode != 0 and "profile" in rb1.stderr.lower() and rb2.returncode != 0
+           and "no function records" in rb2.stderr and rb3.returncode != 0, (rb1.stderr, rb2.stderr, rb3.stderr))
+        if sys.platform == "darwin":
+            small = td / "sched_small.flux"
+            small.write_text("""fn main() -> i32 {
+    if !gpu.available() { println("nogpu"); return 0; }
+    let n: usize = 4096;
+    let mut a = gpu.alloc::<f32>(n, 1.0);
+    let mut b = gpu.alloc::<f32>(n, 2.0);
+    let mut out = gpu.alloc::<f32>(n, 0.0);
+    sched.set_mode(sched.mode_gpu());
+    sched.add_f32(out, a, b);
+    gpu.sync();
+    sched.add_f32(out, a, b);
+    gpu.sync();
+    println(gpu.read(out, 0));
+    return 0;
+}
+""")
+            sp = td / "sched_small.json"
+            clean = clean_gpu_env()
+            r1 = run([str(FLUXC), "profile", str(small), "--gpu-backend", "metal", "--out", str(sp), "--format", "json"], env=clean)
+            sched_bin = td / "pgo_sched"
+            r2 = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "sched_ops.flux"),
+                      "-o", str(sched_bin), "--profile-use", str(sp), "--gpu-backend", "metal", "--emit-llvm"], env=clean)
+            r3 = run([str(sched_bin)], env=clean) if sched_bin.exists() else None
+            r4 = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "sched_ops.flux"), "--gpu-backend", "metal"], env=clean)
+            sp_data = json.loads(sp.read_text()) if sp.exists() else {}
+            p9("PGO emits CPU scheduler hint for overhead-heavy GPU scheduling profile",
+               r1.returncode == 0 and sp_data.get("gpu", {}).get("scheduler", {}).get("gpu_jobs", 0) > 0
+               and r2.returncode == 0 and "call void @__flux_sched_apply_profile_hint(i32 1)" in r2.stdout,
+               (r1.stderr, r2.stderr))
+            p9("PGO scheduler hint preserves scheduler program output",
+               r3 is not None and r3.returncode == 0 and r4.returncode == 0 and r3.stdout == r4.stdout,
+               (r3.stderr if r3 else "", r4.stderr))
+
+        # Report comparison, machine-readable output and report file output.
+        cmp_out = td / "compare.json"
+        rr = run([str(FLUXC), "report", str(thr_json), "--format", "json", "--compare", str(cpu_prof), "--out", str(cmp_out)])
+        rep2 = json.loads(cmp_out.read_text()) if cmp_out.exists() else {}
+        comp = rep2.get("comparison", {})
+        names = {m["name"] for m in comp.get("metrics", [])}
+        p9("machine-readable before/after comparison includes metric deltas",
+           rr.returncode == 0 and {"wall_ns", "alloc_calls", "copy_bytes", "task_join_wait_ns", "gpu_kernel_gpu_ns"} <= names
+           and all("delta" in m and "delta_pct" in m and "lower_is_better" in m for m in comp["metrics"]), rr.stderr)
+        rr = run([str(FLUXC), "report", str(cpu_prof), "--format", "text", "--compare", str(thr_json)])
+        p9("text before/after comparison section is rendered", rr.returncode == 0 and "Before/after comparison:" in rr.stdout, rr.stderr)
     for path in sorted((ROOT / "tests" / "compile_fail").glob("*.flux")):
         r = run([str(FLUXC), "check", str(path)])
         ok = r.returncode != 0 and "error:" in r.stderr
