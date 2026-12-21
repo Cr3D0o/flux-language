@@ -26,6 +26,7 @@ pub enum Ty {
     Slice(Box<Ty>, bool),
     Struct(u32),
     GpuBuf(Box<Ty>),
+    GpuShared(Box<Ty>),
     Task(Box<Ty>),
 }
 
@@ -63,7 +64,7 @@ pub fn is_copy_ty(ty: &Ty, structs: &[StructInstance]) -> bool {
         Ty::Ref(_, mutable) => !*mutable,
         Ty::Array(inner, _) => is_copy_ty(inner, structs),
         Ty::Struct(id) => structs[*id as usize].fields.iter().all(|(_, t)| is_copy_ty(t, structs)),
-        Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::Task(_) | Ty::Slice(_, _) => false,
+        Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::GpuShared(_) | Ty::Task(_) | Ty::Slice(_, _) => false,
     }
 }
 
@@ -87,6 +88,7 @@ pub fn mangle_ty(ty: &Ty) -> String {
         Ty::Slice(t, m) => format!("{}_{}", if *m { "slicemut" } else { "slice" }, mangle_ty(t)),
         Ty::Struct(id) => format!("struct_{id}"),
         Ty::GpuBuf(t) => format!("gpubuf_{}", mangle_ty(t)),
+        Ty::GpuShared(t) => format!("gpushared_{}", mangle_ty(t)),
         Ty::Task(t) => format!("task_{}", mangle_ty(t)),
     }
 }
@@ -111,6 +113,7 @@ pub fn display_ty(ty: &Ty) -> String {
         Ty::Slice(t, m) => format!("&{}{}", if *m { "mut " } else { "" }, display_ty(t)),
         Ty::Struct(id) => format!("struct#{id}"),
         Ty::GpuBuf(t) => format!("GpuBuf<{}>", display_ty(t)),
+        Ty::GpuShared(t) => format!("Threadgroup<{}>", display_ty(t)),
         Ty::Task(t) => format!("Task<{}>", display_ty(t)),
     }
 }
@@ -160,8 +163,15 @@ pub enum GpuBuiltin {
     Read,
     Write,
     Launch,
+    LaunchThreads,
     Sync,
     ThreadId,
+    LocalId,
+    GroupId,
+    GroupSize,
+    Barrier,
+    Threadgroup,
+    LastGpuNs,
     Available,
 }
 
@@ -193,6 +203,7 @@ pub struct GpuLaunchInfo {
     pub kernel: usize,
     pub buffer_args: Vec<usize>,
     pub scalar_args: Vec<usize>,
+    pub explicit_config: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +267,8 @@ pub struct CheckedProgram {
     pub for_binding: HashMap<NodeId, BindingId>,
     pub spawn_info: HashMap<NodeId, SpawnInfo>,
     pub gpu_launch_info: HashMap<NodeId, GpuLaunchInfo>,
+    pub gpu_shared_lens: HashMap<NodeId, usize>,
+    pub shared_binding_lens: HashMap<BindingId, usize>,
 }
 
 struct FnTemplate {
@@ -340,6 +353,8 @@ impl Checker {
                 for_binding: HashMap::new(),
                 spawn_info: HashMap::new(),
                 gpu_launch_info: HashMap::new(),
+                gpu_shared_lens: HashMap::new(),
+                shared_binding_lens: HashMap::new(),
             },
             struct_templates: Vec::new(),
             struct_by_name: HashMap::new(),
@@ -696,7 +711,7 @@ fn is_task_scalar(ty: &Ty) -> bool {
 fn type_contains_ref(ty: &Ty) -> bool {
     match ty {
         Ty::Ref(_, _) => true,
-        Ty::Vec(t) | Ty::Array(t, _) | Ty::GpuBuf(t) | Ty::Task(t) | Ty::Slice(t, _) => type_contains_ref(t),
+        Ty::Vec(t) | Ty::Array(t, _) | Ty::GpuBuf(t) | Ty::GpuShared(t) | Ty::Task(t) | Ty::Slice(t, _) => type_contains_ref(t),
         Ty::Ptr(_, _) => false,
         _ => false,
     }

@@ -27,7 +27,14 @@ The December 2026 memory pass (Part 2) kept the CPU work above and removed measu
 - **Done:** macOS interposer (`benchmarks/mem_track.c`) integrated into `benchmarks/run.py`; three cross-language workloads (`vec_grow`, `str_build`, `alloc_churn`) measure peak RSS, allocation counts/bytes and copy volume; GPU allocation churn (`gpu_alloc`) measured separately.
 - **Result:** `vec_grow` peak RSS 67.49 → 35.90 MB, copy volume 33.56 → 2.17 MB, time 9.86 → 7.30 ms (matches C at 7.55 ms, RSS within 0.2 MB of Rust/C; baseline matched C++'s allocate-copy-free RSS); `str_build` RSS 5.57 → 3.39 MB, growth copies ~2.1 MB → 65 KB (time 5.55 → 5.67 ms, within noise; Rust/C append inlining still faster); `alloc_churn` `posix_memalign` calls 500,003 → 3 with the same 500,055 allocations and time 15.72 → 13.42 ms; `par_sum` allocation events 88 → 72. GPU `gpu_alloc` (48 × 4 MB cycles) 13.98 ms / 214.78 MB peak RSS → 2.08 ms / 17.56 MB, while `gpu_bandwidth` stayed 56.4–59.1 ms (68–71 GB/s). Full test suite: 0 failures, including new string/nested-vector growth, repeated spawn/join and GPU reuse tests, plus MallocScribble runs. See [BENCHMARKS.md](BENCHMARKS.md) for raw data (`part2_baseline.json`, `latest.json`, `gpu_memory.json`).
 
-Remaining work:
+The December 2026 GPU pass (Part 3) kept the CPU and memory work above and improved the Metal backend and code generator without weakening safety:
+
+- **Done:** `gpu.launch_threads(kernel, grid, group, args...)` explicit launch configuration; `gpu.threadgroup::<T>(len)` shared memory, `gpu.local_id()`, `gpu.group_id()`, `gpu.group_size()`, `gpu.barrier()`; fixed kernel `if`/`else` block checking; runtime validation for invalid/stale launch handles, grid/group bounds and oversized threadgroups.
+- **Done:** MSL emitter combines per-statement slice/shared guards into one branch, CSEs index temporaries, applies lexical bounds facts from immutable `if i < slice.len()` / `for k in 0..slice.len()`, and falls back to sequential guards for nested indices. Runtime fills hidden slice lengths from stored buffer counts (no host `__flux_gpu_bytes` per slice per launch), reuses one compute encoder per pending command buffer, sizes automatic threadgroups from `threadExecutionWidth` starting at 256, and reports GPU batch time with `gpu.last_gpu_ns()`.
+- **Done:** eight-workload GPU suite (`vec_add`, `bandwidth`, `matmul`, `reduce`, `image`, `large_scale`, `multi`, `fused`) compared with native Objective-C/Metal, C, C++, and Rust; runner verifies checksums, separates setup/encode/GPU/wall/process/compile time, records peak RSS and utilization (`benchmarks/gpu/run.py`, `benchmarks/results/gpu_part3.json`). Before/after probes vs commit `9948388` are in `benchmarks/results/gpu_part3_baseline_probes.json`.
+- **Result:** FLUX `vec_add` 48.06 ms GPU / 48.98 ms wall (83.8 GB/s) vs native 49.77/50.15 ms (80.9 GB/s), Rust/C/C++ 53.8–54.7 ms; `matmul` 4.32 ms GPU / 4.83 ms wall (310 GFLOPS) vs native 1.68/2.19 ms (800 GFLOPS), C/C++/Rust ~46.3 ms (29 GFLOPS); fusion 36.09 → 18.02 ms (2.01×); batched vs serialized launches 24.26 → 15.79 ms (1.51×); naive matmul probe 37.16 → 20.33 ms (1.83×) from MSL guard codegen alone. Native Metal remains faster on `image` (5.22 vs 24.00 ms wall) and `matmul` (2.19 vs 4.83 ms); remaining gap is bounds-guard/vector codegen quality. Full test suite: 0 failures, including new `gpu_kernel_features.flux`, threadgroup compile-fail checks, and expanded runtime launch/overflow safety harness. See [BENCHMARKS.md](BENCHMARKS.md) and [GPU.md](GPU.md).
+
+Remaining work (CPU after Part 3; GPU follow-ups are in Stage 4):
 
 1. **Generalize BCE** — extend beyond canonical innermost loops: nested/outer loops, loops with live-out values, multiple indices/induction variables, wider affine offsets, and hoisting guards out of enclosing loops to reduce per-k guard cost in `matmul`.
 2. **Alias metadata for borrowed slices** — add `noalias`/restrict information where FLUX ownership rules guarantee distinct access; investigate the remaining `matmul` and `array_sum` gap against Rust/C.
@@ -57,11 +64,12 @@ Remaining work:
 
 ## Stage 4 — GPU expansion
 
-- Explicit grid/threadgroup sizes and threadgroup memory; typed scalar parameters beyond current set (without `f64` unless Metal adds it).
-- Kernel helper functions with inlining; shared device functions; constant buffers/structs; atomics; simdgroup operations.
-- Async launch handles and per-kernel errors instead of fatal errors; multiple queues; pipelining.
+- **Done in Part 3:** explicit grid/threadgroup sizes (`gpu.launch_threads`), threadgroup shared memory and barriers, local/group/threadgroup builtins, automatic threadgroup configuration, `gpu.last_gpu_ns()` GPU timing, runtime-filled hidden lengths, command-encoder reuse, MSL guard batching/CSE and lexical bounds-fact elimination, and a native-Metal/C/C++/Rust benchmark suite.
+- Broader GPU range/bounds-fact analysis and vector (`float4`) loads to close the remaining `image`/`matmul` gap against native Metal without removing safety checks; automatic kernel fusion pass (Part 3 fusion is explicit).
+- Kernel helper functions with inlining; shared device functions; constant buffers/structs; typed scalar parameters beyond current set (without `f64` unless Metal adds it); atomics; simdgroup operations; texture support.
+- Async launch handles and per-kernel errors instead of fatal errors; multiple queues; pipelining; better shared-memory/cache policy tuning.
 - Precompile MSL at `fluxc` build time if/when the Metal CLI toolchain is available, while keeping runtime compilation as fallback; compile-time MSL syntax checks.
-- Other GPU backends (CUDA/HIP/WebGPU) behind clean interfaces; no fake results.
+- Other GPU backends (CUDA/HIP/WebGPU) behind clean interfaces; no fake results. CUDA/Vulkan/ROCm are out of scope for Part 3.
 
 ## Stage 5 — Tooling and platform
 

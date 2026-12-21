@@ -1,10 +1,11 @@
 # FLUX Benchmarks
 
-All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the latest (Part 2 memory) run is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json), with snapshots at [part1.json](../benchmarks/results/part1.json) and the pre-optimisation baseline [part2_baseline.json](../benchmarks/results/part2_baseline.json). GPU measurements are in [gpu_memory.json](../benchmarks/results/gpu_memory.json). Re-run with:
+All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the latest CPU/memory run (Part 2) is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json), with snapshots at [part1.json](../benchmarks/results/part1.json) and the pre-optimisation baseline [part2_baseline.json](../benchmarks/results/part2_baseline.json). GPU measurements are in [gpu_memory.json](../benchmarks/results/gpu_memory.json), the Part 3 cross-language GPU suite in [gpu_part3.json](../benchmarks/results/gpu_part3.json), and the Part 2 vs Part 3 probe comparison in [gpu_part3_baseline_probes.json](../benchmarks/results/gpu_part3_baseline_probes.json). Re-run with:
 
 ```sh
 cargo build --release
 python3 benchmarks/run.py
+python3 benchmarks/gpu/run.py --trials 3
 ./target/release/fluxc run benchmarks/gpu_bandwidth.flux
 ./target/release/fluxc run benchmarks/gpu_alloc.flux
 ```
@@ -233,7 +234,7 @@ The lower copy bandwidth on `vec_grow` is the expected result of copying far few
 
 ### Workloads and GPU verification in the final run
 
-- CPU wall times on the original six workloads remain at parity with Rust within run-to-run noise: FLUX 101.6 vs Rust 101.1 ms (`fib`), 17.5 vs 19.6 ms (`sieve`), 6.7 vs 6.9 ms (`matmul`), 7.0 vs 6.8 ms (`array_sum`), 32.7 vs 35.3 ms (`mem_stream`), 8.4 vs 10.2 ms (`par_sum`). No Part 3 compiler work was started.
+- CPU wall times on the original six workloads remain at parity with Rust within run-to-run noise: FLUX 101.6 vs Rust 101.1 ms (`fib`), 17.5 vs 19.6 ms (`sieve`), 6.7 vs 6.9 ms (`matmul`), 7.0 vs 6.8 ms (`array_sum`), 32.7 vs 35.3 ms (`mem_stream`), 8.4 vs 10.2 ms (`par_sum`). No GPU compiler changes were part of the Part 2 pass; Part 3 results follow in the next section.
 - FLUX peak RSS on `vec_grow` and `str_build` is now at the C/Rust level rather than 2× higher; `alloc_churn` RSS is unchanged at 1.69 MB (identical to C/C++). C++ `vec_grow`/`str_build` still use allocate-copy-free (`std::vector`/`std::string` growth without `realloc`), which is why their RSS and copies match the old FLUX numbers.
 
 ## GPU measurement (real M3 hardware)
@@ -255,11 +256,119 @@ The lower copy bandwidth on `vec_grow` is the expected result of copying far few
 
 Traffic per launch: 2 reads + 1 write × 4 bytes × 16,777,216 = 201,326,592 bytes; 20 launches = 4,026,531,840 bytes. Outputs were verified after synchronization by reading both the first and last element from the GPU buffer and printing them (both `3.0`). `examples/gpu_add.flux` additionally verifies SAXPY with an `f32` scalar slot, in-place GPU buffer writes after `gpu.write`, and `i32` kernel arithmetic on real buffers. `tests/run.py` also runs `tests/runtime/gpu_reuse.flux` (40 reuse cycles across five buffer sizes, output `1560`), the GPU runtime safety harness (`tests/runtime/gpu_runtime_safety.m`: cache caps, zero-length buffer, double-free and stale-handle-after-reuse failures), and keeps the out-of-bounds/zero-length GPU failure tests. `MTLResourceStorageModeShared` unified memory was already zero-copy between CPU and GPU (no explicit blit copies); Part 2 did not change that path, and bandwidth stayed within noise (56.4–59.1 ms vs 57.2–60.1 ms). The host/device buffer cache is bounded (64 MB total, 4 per size, 64 distinct sizes) and all buffers are released at process exit; stale handles are rejected.
 
-There is no Rust/C/C++ GPU comparison in this repository yet; adding a Metal (or other API) comparison would need equivalent host/device code and is left as future work. FLUX's GPU advantage today is integration, safety (typed buffers, automatic slot ABI, bounds guards), and measured buffer reuse, not a speed lead over another language's Metal bindings.
+Part 2 had no native Metal or CPU GPU-harness comparison; Part 3 adds one for every workload in the suite below.
+
+## Part 3 GPU optimisation (final run, December 21, 2026)
+
+### Method
+
+`benchmarks/gpu/run.py` builds each workload with `fluxc build` (release compiler, default `--opt 2`), native Objective-C/Metal with `clang -O2 -fobjc-arc -framework Foundation -framework Metal`, C with `clang -O3 -std=c11`, C++ with `clang++ -O3 -std=c++17`, and Rust with `rustc -O`. Each implementation runs 3 trials after its own warm-up (inside the program); the table reports medians and the runner fails if any checksum differs from the expected value. Run date December 21, 2026 on the same Apple M3 (8 GB unified memory, 8 CPU cores, 10-core GPU, macOS 27.2.0, Metal 4). The machine was not isolated; kernel timings vary with clock state and load.
+
+Definitions (also stored in `gpu_part3.json` under `meta.metric_definitions`):
+
+- `gpu_ms`: `MTLCommandBuffer.GPUEndTime - GPUStartTime` for the timed batch, returned by `gpu.last_gpu_ns()` in FLUX and the same API in the native harness. It covers all launches in the timed loop, not host encode/setup.
+- `wall_ms`: monotonic host wall time around the timed launch loop plus `gpu.sync()` for GPU implementations; for C/C++/Rust it is the timed CPU loop.
+- `encode_ms`: host time to issue all launches in the timed loop before sync; 0 for CPU implementations.
+- `setup_ms`: allocation, input initialization and warm-up before the timed loop (for FLUX this includes `gpu.alloc` filling every buffer on the CPU).
+- `gpu_utilization`: `gpu_ms / wall_ms`, the fraction of the timed window the command buffer was active; it is not a hardware occupancy counter.
+- `GB/s`: decimal GB/s = modeled bytes / time × 1e9. GPU throughput columns use GPU time; CPU uses wall time. `image` counts 6 element passes (5 reads + 1 write) per output; some neighbor reads hit cache, so its modeled DRAM bandwidth is an upper-bound traffic model, not a DRAM-counter measurement.
+- `GFLOPS`: 2 × 512³ × 5 = 1,342,177,280 FLOPs divided by time.
+- `peak_rss_bytes`: `/usr/bin/time -l` maximum resident set size per process. On Apple silicon unified memory, host-touched buffer pages count; GPU-only writes may not count the same way (see `large_scale`).
+- `process_overhead_ms`: external process wall time minus `setup_ms` and `wall_ms`: OS launch, sign-in/framework initialization, and for FLUX the runtime MSL compile/pipeline setup before `main`. Native compile time is additionally reported by the native harness as its own trailing `compile_ns` output line.
+
+Workloads: `vec_add` = 16,777,216 f32 out=a+b, 20 launches; `bandwidth` = 16,777,216 f32 copy, 20 launches; `matmul` = 512×512 f32, 5 iterations of a 4×4 register-blocked kernel plus a separate 16×16 shared-memory tiled variant; `reduce` = 16,777,216 i32 two-pass strided partial reduction plus 256-thread shared-memory tree reduction, 10 iterations; `image` = 2048×2048 i32 5-point stencil, 10 iterations, with checksum reduction outside the timed loop; `large_scale` = 67,108,864 i32 branching transform (2×256 MB buffers), 4 iterations; `multi` = 4 independent 2,097,152-element f32 adds × 10 iterations, batched vs serialized sync-per-kernel; `fused` = 8,388,608 f32 fused affine `a*2+1` (1 launch, 2 passes) vs unfused scale+bias (2 launches, 4 passes, temp buffer), 20 iterations. Expected checksums: 200, 100, 32182, 805306320, 268369887, 1330, 524, 195.
+
+### Results: wall/GPU time and throughput
+
+Median of 3 trials. GPU rows: `gpu_ms / wall_ms`; CPU rows: wall time only (GPU column `-`). Throughput for GPU rows uses GPU time; for CPU rows uses wall time.
+
+| Workload | FLUX GPU / wall ms | Native Metal GPU / wall ms | C wall ms | C++ wall ms | Rust wall ms | FLUX throughput | Native throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `vec_add` 16M f32 × 20 | 48.06 / 48.98 | 49.77 / 50.15 | 54.73 | 53.83 | 54.18 | 83.8 GB/s | 80.9 GB/s |
+| `bandwidth` copy 16M f32 × 20 | 32.43 / 32.75 | 32.74 / 33.09 | 35.88 | 35.05 | 35.99 | 82.8 GB/s | 82.0 GB/s |
+| `matmul` 512³ f32 × 5 | 4.32 / 4.83 | 1.68 / 2.19 | 46.38 | 46.28 | 46.33 | 310.4 GFLOPS | 799.7 GFLOPS |
+| `reduce` 16M i32 × 10 | 9.69 / 10.56 | 9.55 / 9.84 | 11.07 | 10.79 | 11.53 | 69.3 GB/s | 70.2 GB/s |
+| `image` 2048² stencil × 10 | 23.47 / 24.00 | 4.49 / 5.22 | 28.09 | 25.97 | 39.87 | 42.9 GB/s modeled | 224.2 GB/s modeled |
+| `large_scale` 64M i32 × 4 | 26.45 / 26.75 | 25.54 / 25.83 | 35.60 | 30.27 | 33.07 | 81.2 GB/s | 84.1 GB/s |
+| `multi` 4×2M add (batched) | 12.82 / 15.79 | 13.04 / 16.01 | 12.68 | 12.95 | 13.62 | 78.5 GB/s | 77.2 GB/s |
+| `fused` affine 8M × 20 | 17.75 / 18.02 | 16.62 / 16.96 | 17.86 | 18.64 | 18.72 | 75.6 GB/s | 80.8 GB/s |
+
+Wall-time ratios: FLUX beats Rust on `vec_add` (0.90× time, 1.10× faster), `bandwidth` (0.91×), `matmul` (0.10×, 9.6× faster), `reduce` (0.92×), `image` (0.60×, 1.66× faster), `large_scale` (0.81×, 1.24× faster), and `fused` (0.96×); FLUX is slower than Rust on `multi` (1.16× time) because four small 8 MB kernels are bound by per-kernel dispatch and host overhead, and the CPU harness has no GPU setup/sync. FLUX beats native Metal's wall time on `vec_add` (48.98 vs 50.15 ms) and is within 1–2% on `bandwidth` (32.75 vs 33.09 ms), `reduce` (10.56 vs 9.84 ms), `large_scale` (26.75 vs 25.83 ms), `multi` (15.79 vs 16.01 ms), and `fused` (18.02 vs 16.96 ms). Native is faster on `matmul` (2.19 vs 4.83 ms, 2.2× wall; 2.6× GPU) and `image` (5.22 vs 24.00 ms, 4.6× wall). The C/C++/Rust CPU rows are optimized native loops with volatile guards that prevent dead-store or loop elimination; they have no GPU setup, transfer or dispatch cost.
+
+### Setup, encode, utilization and peak memory
+
+| Workload | Impl | Setup ms | Encode ms | GPU utilization | Peak RSS MB |
+|---|---|---:|---:|---:|---:|
+| `vec_add` | FLUX / native | 37.97 / 19.76 | 0.045 / 0.007 | 0.99 / 0.99 | 215.2 / 148.6 |
+| `bandwidth` | FLUX / native | 23.29 / 11.87 | 0.044 / 0.004 | 0.99 / 0.98 | 148.2 / 81.4 |
+| `matmul` | FLUX / native | 6.10 / 3.15 | 0.054 / 0.005 | 0.93 / 0.77 | 18.2 / 16.5 |
+| `reduce` | FLUX / native | 10.26 / 8.97 | 0.042 / 0.006 | 0.92 / 0.97 | 81.2 / 81.3 |
+| `image` | FLUX / native | 10.34 / 4.46 | 0.032 / 0.004 | 0.98 / 0.86 | 47.7 / 31.0 |
+| `large_scale` | FLUX / native | 88.48 / 42.26 | 0.027 / 0.006 | 0.99 / 0.99 | 550.8 / 282.8 |
+| `multi` | FLUX / native | 20.26 / 8.80 | 0.082 / 0.129 | 0.80 / 0.80 | 114.7 / 81.5 |
+| `fused` | FLUX / native | 18.93 / 9.92 | 0.029 / 0.006 | 0.98 / 0.98 | 148.4 / 48.0 |
+
+CPU peak RSS (MB): `vec_add` C/C++/Rust 203.1/203.1/203.3; `bandwidth` 135.9/135.9/136.1; `matmul` 4.9/4.9/5.1; `reduce` 68.8/68.8/69.0; `image` 35.3/35.3/35.5; `large_scale` 538.6/538.6/538.8; `multi` 102.5/102.5/102.7; `fused` 136.0/136.0/136.2. FLUX GPU peak RSS is higher than native on several workloads because FLUX `gpu.alloc` fills every buffer on the CPU (3×64 MB for `vec_add`, 2×256 MB for `large_scale`), whereas native allocates output buffers and lets the GPU write them; FLUX `large_scale` setup is correspondingly 88.5 ms vs native 42.3 ms, and RSS 550.8 vs 282.8 MB. Setup and encode are reported separately from GPU time; encode is only 0.027–0.082 ms per timed batch of 4–20 launches in FLUX and 0.004–0.129 ms in native, so host dispatch is a small fraction of these workloads. GPU utilization is 0.92–0.99 on sustained workloads; `multi` drops to 0.80 because it interleaves four independent buffers and host-side setup between batches (serialized sync-per-kernel drops to 0.52).
+
+### Build and runtime shader compilation
+
+One measured build per implementation (includes driver startup/linking; excludes `cargo build --release` of `fluxc` itself):
+
+| Implementation | Build time | Notes |
+|---|---:|---|
+| FLUX (`fluxc build` per workload) | 78.5–94.1 ms (median ~83 ms) | eight program builds: 94.1, 87.3, 83.3, 79.5, 80.1, 78.5, 83.9, 79.3 ms |
+| Native Objective-C/Metal | 400.1 ms | single binary for all workloads |
+| C | 138.2 ms | `clang -O3` |
+| C++ | 359.2 ms | `clang++ -O3 -std=c++17` |
+| Rust | 267.0 ms | `rustc -O` |
+
+Native Metal runtime shader compilation per workload measured inside the harness (trailing `compile_ns` line): median 1.57 ms (range 1.49–1.66 ms). FLUX compiles its MSL source in `__flux_gpu_init` before `main`, so `process_overhead_ms` includes that compile plus OS/Metal framework startup; measured FLUX overhead was 46.0–62.1 ms on most workloads (76.2 ms `multi`, 101.5 ms `fused`) vs native 44.9–49.8 ms typical (68.3 ms `multi`, 79.2 ms `fused`), showing that process/Metal startup dominates runtime shader compilation on this machine. These overheads are not included in `gpu_ms`, `wall_ms` or `setup_ms`; they are the gap to external process time.
+
+### Matmul, batching and fusion details
+
+| Case | FLUX GPU / wall ms | Native GPU / wall ms | C wall ms | C++ wall ms | Rust wall ms |
+|---|---:|---:|---:|---:|---:|
+| `matmul` 4×4 register block | 4.32 / 4.83 (310.4 GFLOPS GPU, 277.7 wall) | 1.68 / 2.19 (799.7 GPU, 613.4 wall) | 46.38 (28.9) | 46.28 (29.0) | 46.33 (29.0) |
+| `matmul` 16×16 shared tile | 13.84 / 14.34 (97.0 GFLOPS GPU, 93.6 wall) | 3.40 / 3.94 (394.3 GPU, 340.3 wall) | — | — | — |
+| `multi` batched (10×4 launches) | 12.82 / 15.79 | 13.04 / 16.01 | 12.68 | 12.95 | 13.62 |
+| `multi` serialized sync-per-kernel | 12.50 / 24.26 | 13.52 / 25.83 | 14.16 | 13.16 | 14.54 |
+| `fused` fused affine | 17.75 / 18.02 | 16.62 / 16.96 | 17.86 | 18.64 | 18.72 |
+| `fused` unfused scale+bias | 35.54 / 36.09 | 33.41 / 33.75 | 36.56 | 36.04 | 39.05 |
+
+- Both `matmul` FLUX variants verify checksum `32182`; both `multi` modes verify `524`; both `fused` modes verify `195`.
+- FLUX register-blocked matmul is 3.2× faster in GPU time than FLUX's shared-memory tile (4.32 vs 13.84 ms); native's register-blocked kernel is 2.6× faster than FLUX's and its shared tile is 4.1× faster.
+- Batching four independent kernels removes sync/wait gaps: FLUX wall drops 24.26 → 15.79 ms (1.51×, GPU time 12.50 → 12.82 ms, utilization 0.52 → 0.80); native drops 25.83 → 16.01 ms (1.61×). CPU rows show the host baseline without GPU dispatch.
+- Fusion halves memory traffic and launches: FLUX 36.09 → 18.02 ms wall (2.01×), native 33.75 → 16.96 ms (1.99×); C/C++/Rust fused vs unfused are also ~1.9–2.1×. This uses an explicit fused FLUX kernel (`benchmarks/gpu/flux/fused.flux`), not an automatic compiler fusion pass.
+- FLUX `large_scale` compiles with kernel `if/else` (fixed in Part 3 sema) and achieves 81.2 GB/s effective wall throughput vs native 84.1 GB/s; C++ 70.9, Rust 64.9, C 60.3 GB/s.
+- `image` gap: FLUX and native run the same stencil arithmetic, but FLUX emits per-statement slice bounds guards and 64-bit index temporaries for all five neighbor accesses; native shares no bounds checks. FLUX is still 8% faster than C++ wall and 17% faster than C, but native is 4.6× faster, showing the main remaining codegen target.
+
+### Part 2 vs Part 3 before/after probes
+
+To isolate codegen/runtime effects, identical probe sources were compiled with `fluxc` at commit `9948388` (Part 2) and at the Part 3 working tree, then run 3 times each on the M3. Raw data: [gpu_part3_baseline_probes.json](../benchmarks/results/gpu_part3_baseline_probes.json).
+
+| Probe (same source, both compilers) | Part 2 fluxc wall ms | Part 3 fluxc wall ms | Change | Checksum |
+|---|---:|---:|---:|---:|
+| `vec_add` 16M f32 × 20 batched launches | 49.88 | 50.25 | within noise (+0.7%) | 200 both |
+| `bandwidth` copy 16M f32 × 20 | 33.82 | 33.38 | within noise (−1.3%) | 100 both |
+| `image` stencil 2048² × 10 | 23.76 | 23.43 | within noise (−1.4%) | 201 both |
+| `matmul` naive one-thread-per-output 512³ × 5 | 37.16 | 20.33 | **1.83× faster** | 32182 both |
+| `large_scale` branching transform 64M i32 × 4 | compile error (`if/else` rejected) | 27.80 | now compiles/runs | 1330 |
+
+- The naive matmul kernel gains 1.83× from MSL guard batching and index-temp CSE alone, with the same checksum and same algorithm.
+- Bandwidth-bound probes were already near the ~80–84 GB/s achievable on this 8 GB M3 memory configuration and did not move beyond noise; Part 3 did not hurt them. The legacy sync-per-launch `benchmarks/gpu_bandwidth.flux` re-run in Part 3 measured 57.1–60.6 ms warm (66.4–70.6 GB/s as printed), consistent with its Part 2 56.4–59.1 ms range; the new suite reports the batched timed window (48.98 ms wall / 83.8 GB/s on `vec_add`), which is not directly comparable to sync-per-launch results.
+- Combining the Part 2→Part 3 codegen improvement with the new explicit-grid 4×4 register-blocked kernel gives FLUX `matmul` 4.83 ms wall vs 37.16 ms for the old naive probe (7.7×), and vs 46.3 ms for the CPU C/C++/Rust harnesses (9.6×).
+- What changed in Part 3: MSL guard batching/CSE and lexical bounds-fact elimination; threadgroup shared memory, barriers, local/group builtins; explicit `gpu.launch_threads` grid/group plus runtime validation; auto threadgroup sizing aligned to `threadExecutionWidth`; runtime-filled hidden slice lengths; compute-encoder reuse across batched launches; `gpu.last_gpu_ns()`; kernel `if/else` checking fix. No safety check was removed; OOB slice/shared guards and host validation tests remain.
+
+### Verification in the final Part 3 run
+
+- Full test suite: `cargo build --release && python3 tests/run.py` reports **0 failures**, including all examples, opt0/opt1/opt2 differential tests, CPU runtime/compile-fail tests, MallocScribble runs, GPU examples, `gpu_kernel_features.flux`, GPU reuse/failure tests, the expanded `gpu_runtime_safety.m` (allocation overflow, invalid/stale handle launch, bad grid/group, valid launch with hidden lengths and 1,000 repeated launches, `last_gpu_ns`), and threadgroup compile-fail tests.
+- Every benchmark output checksum matches across FLUX, native Metal, C, C++, and Rust; all runs use real M3 Metal buffers and kernels.
+- Not claimed: FLUX beats native Metal overall (native wins matmul by 2.2× wall and image by 4.6×), nor that CPU kernels are slower than GPUs on every small workload (`multi`: four 8 MB kernels favor CPU). Remaining GPU work is tracked in [GPU.md](GPU.md) and [ROADMAP.md](ROADMAP.md).
 
 ## Reproducibility notes
 
-- The runner raises an error if any language prints a different result for a benchmark.
+- The CPU runner raises an error if any language prints a different result for a benchmark; the Part 3 GPU runner verifies expected checksums for every implementation and both matmul variants.
+- Part 3 GPU benchmarks were run with `python3 benchmarks/gpu/run.py --trials 3`; the CPU/memory suite used the separate `benchmarks/run.py` runner and its own `-O2` conventions. The Part 3 CPU harnesses use `clang -O3`/`rustc -O`, not the CPU suite's earlier `clang -O2`; compare throughput within the Part 3 run.
 - `--opt 0` disables FLUX's own passes and compiles with `clang -O0`; corpora here use the default `--opt 2` (FLUX passes + `clang -O2`).
 - The M3 has heterogeneous cores; macOS schedules the single-threaded benchmark processes on performance cores when possible, but this is not pinned. Run-to-run variance is large on millisecond-scale process runs (10–30% on absolute times between the last two runs); compare languages within one run. The large improvements on `sieve`/`matmul` over the old baseline are far above that variance. FLUX-vs-Rust differences of a few percent should be read as parity, not a stable lead or gap; `matmul` varied from ~1% to 16% between runs.
 - These benchmarks are small microbenchmarks chosen to compare language implementations on identical algorithms. They do not cover all workloads (huge heaps, I/O, startup-heavy applications, long-running multithreaded scaling). Memory-copy volume is libc-call volume: inlined copies are invisible to the interposer, and `realloc` movement can appear in both `realloc_moved_bytes` and `copied_bytes` when libc calls the interposed `memmove`. Only `copied_bytes` is reported as `copy_bytes_total`; use `part2_baseline.json` vs `latest.json` for the same methodology.

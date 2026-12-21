@@ -23,6 +23,8 @@ static NSMutableArray<NSNumber *> *g_free_slots = nil;
 static NSMutableDictionary<NSNumber *, NSMutableArray<id<MTLBuffer>> *> *g_buffer_cache = nil;
 static uint64_t g_cache_bytes = 0;
 static id<MTLCommandBuffer> g_command = nil;
+static id<MTLComputeCommandEncoder> g_encoder = nil;
+static uint64_t g_last_gpu_ns = 0;
 static int g_ready = 0;
 
 #define FLUX_GPU_CACHE_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
@@ -120,10 +122,21 @@ static void gpu_sync_locked(void) {
     if (!g_command) return;
     id<MTLCommandBuffer> cb = g_command;
     g_command = nil;
+    if (g_encoder) {
+        [g_encoder endEncoding];
+        g_encoder = nil;
+    }
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) {
         flux_gpu_fail(cb.error ? cb.error.localizedDescription : @"Metal command buffer failed");
+    }
+    CFTimeInterval gpu_start = cb.GPUStartTime;
+    CFTimeInterval gpu_end = cb.GPUEndTime;
+    if (gpu_end >= gpu_start && gpu_start > 0) {
+        g_last_gpu_ns = (uint64_t)((gpu_end - gpu_start) * 1e9);
+    } else {
+        g_last_gpu_ns = 0;
     }
 }
 
@@ -319,6 +332,8 @@ void __flux_gpu_write_u32(long handle, uint64_t index, uint32_t value) {
     if (p) p[index] = value;
 }
 
+#define FLUX_GPU_MAX_ARGS 64
+
 void __flux_gpu_launch(int kernel_id, const long *handles, int nbufs,
                        const uint64_t *slots, int nslots, long grid, long group) {
     @autoreleasepool {
@@ -330,43 +345,117 @@ void __flux_gpu_launch(int kernel_id, const long *handles, int nbufs,
             flux_gpu_fail(@"invalid GPU kernel id");
             return;
         }
+        if (nbufs < 0 || nbufs > FLUX_GPU_MAX_ARGS || nslots < nbufs) {
+            flux_gpu_fail(@"invalid GPU launch arguments");
+            return;
+        }
+        if (grid < 0 || grid > 0x7FFFFFFFL || group < 0) {
+            flux_gpu_fail(@"invalid GPU launch grid or threadgroup size");
+            return;
+        }
+        if (group > 0x7FFFFFFFL) {
+            flux_gpu_fail(@"invalid GPU launch threadgroup size");
+            return;
+        }
         id<MTLComputePipelineState> pso = g_pipelines[(NSUInteger)kernel_id];
+        NSUInteger indices[FLUX_GPU_MAX_ARGS];
         uint64_t max_len = 0;
+        uint64_t *slotw = (uint64_t *)slots;
+        int hidden_base = nslots - nbufs;
         for (int i = 0; i < nbufs; i++) {
-            id<MTLBuffer> b = gpu_buffer(handles[i]);
+            NSUInteger idx;
+            if (!gpu_decode_handle(handles[i], &idx)) {
+                flux_gpu_fail(@"invalid GPU buffer handle in launch");
+                return;
+            }
+            id<MTLBuffer> b = (id<MTLBuffer>)g_buffers[idx];
             if (!b || (id)b == [NSNull null]) {
                 flux_gpu_fail(@"invalid GPU buffer handle in launch");
                 return;
             }
+            indices[i] = idx;
             if (b.length > max_len) max_len = b.length;
+            // Hidden slice lengths are logical element counts. The runtime
+            // fills them from the buffer table so host code avoids repeated
+            // __flux_gpu_bytes calls and division per slice per launch.
+            slotw[hidden_base + i] = g_buffer_counts[idx].unsignedLongLongValue;
         }
-        if (!g_command) g_command = [g_queue commandBuffer];
-        id<MTLCommandBuffer> cb = g_command;
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        NSUInteger max_threads = pso.maxTotalThreadsPerThreadgroup;
+        NSUInteger exec_width = pso.threadExecutionWidth;
+        if (exec_width == 0) exec_width = 32;
+        if (max_threads == 0) max_threads = 256;
+        long want = grid > 0 ? grid : (long)((max_len + 3) / 4);
+        long g;
+        if (group > 0) {
+            if ((NSUInteger)group > max_threads) {
+                flux_gpu_fail(@"GPU threadgroup size exceeds device limit");
+                return;
+            }
+            g = group;
+        } else {
+            // Automatic threadgroup sizing: start from 256 (the measured
+            // optimum on Apple silicon for bandwidth kernels), align down to
+            // the pipeline execution width, and shrink small grids to a
+            // multiple of the execution width to avoid empty lanes.
+            NSUInteger auto_g = 256;
+            if (auto_g > max_threads) auto_g = max_threads;
+            NSUInteger aligned = (auto_g / exec_width) * exec_width;
+            if (aligned == 0) aligned = exec_width;
+            if (aligned > max_threads) aligned = max_threads;
+            auto_g = aligned;
+            if (want > 0 && (NSUInteger)want < auto_g) {
+                NSUInteger w = (NSUInteger)want;
+                NSUInteger rounded = ((w + exec_width - 1) / exec_width) * exec_width;
+                if (rounded < exec_width) rounded = exec_width;
+                if (rounded < auto_g) auto_g = rounded;
+            }
+            if (auto_g < 1) auto_g = 1;
+            g = (long)auto_g;
+        }
+        long total;
+        if (grid > 0) {
+            total = grid;
+        } else {
+            // Auto grid: enough threads for the largest buffer when it holds
+            // 4-byte elements. Explicit launch_threads sets the grid itself.
+            long w = want < 1 ? 1 : want;
+            if (w > 0x7FFFFFFFL - g) {
+                flux_gpu_fail(@"GPU launch grid is too large");
+                return;
+            }
+            total = ((w + g - 1) / g) * g;
+            if (total < g) total = g;
+        }
+        // Reuse one compute encoder for every launch in the pending command
+        // buffer. Ending it only at sync keeps command batching cheap and
+        // preserves submission order across kernels.
+        if (!g_command) {
+            g_command = [g_queue commandBuffer];
+            g_encoder = nil;
+            if (!g_command) {
+                flux_gpu_fail(@"failed to create Metal command buffer");
+                return;
+            }
+        }
+        if (!g_encoder) {
+            g_encoder = [g_command computeCommandEncoder];
+            if (!g_encoder) {
+                flux_gpu_fail(@"failed to create Metal compute encoder");
+                return;
+            }
+        }
+        id<MTLComputeCommandEncoder> enc = g_encoder;
         [enc setComputePipelineState:pso];
         for (int i = 0; i < nbufs; i++) {
-            [enc setBuffer:gpu_buffer(handles[i]) offset:0 atIndex:(NSUInteger)i];
+            id<MTLBuffer> b = (id<MTLBuffer>)g_buffers[indices[i]];
+            [enc setBuffer:b offset:0 atIndex:(NSUInteger)i];
         }
         for (int i = 0; i < nslots; i++) {
             uint64_t v = slots[i];
             [enc setBytes:&v length:sizeof(v) atIndex:(NSUInteger)(nbufs + i)];
         }
-        NSUInteger max_threads = pso.maxTotalThreadsPerThreadgroup;
-        long g = group > 0 ? group : 256;
-        if ((NSUInteger)g > max_threads) g = (long)max_threads;
-        if (g < 1) g = 1;
-        long total = grid;
-        if (total <= 0) {
-            // Auto grid: enough threads for the largest buffer when it holds
-            // 4-byte elements, which is what every current kernel element
-            // loop needs. Launch args that carry length pass their own guard.
-            long want = (long)((max_len + 3) / 4);
-            total = ((want + g - 1) / g) * g;
-            if (total < g) total = g;
-        }
         [enc dispatchThreads:MTLSizeMake((NSUInteger)total, 1, 1)
         threadsPerThreadgroup:MTLSizeMake((NSUInteger)g, 1, 1)];
-        [enc endEncoding];
     }
 }
 
@@ -381,6 +470,10 @@ long __flux_gpu_available(void) {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         return dev != nil ? 1 : 0;
     }
+}
+
+int64_t __flux_gpu_last_gpu_ns(void) {
+    return (int64_t)g_last_gpu_ns;
 }
 
 uint64_t __flux_gpu_bytes(long handle) {

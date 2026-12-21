@@ -33,11 +33,12 @@ FLUX is **not** a wrapper around Rust, a Rust transpiler, or a modified Rust com
 | Memory safety: bounds checks, division/remainder guards, shift-count guards, GPU host read/write bounds and allocation-overflow checks, raw pointers only via `unsafe` | Implemented and tested |
 | `unsafe { ... }`, `ptr_read`, `ptr_write`, `extern "C"` calls | Implemented and tested |
 | `spawn`/`join`, `threads()`, `time_ns()` with a work-stealing pthread pool | Implemented and tested |
-| GPU kernels (`gpu fn`), `gpu.alloc::<T>`, `gpu.launch`, `gpu.read`, `gpu.write`, `gpu.sync`, `gpu.available`, `gpu.thread_id` | Implemented and tested on the real Apple M3 GPU via Metal; elements `f32` and `i32` only; host read/write/fill bounds and alloc overflow are checked |
-| Benchmarks against Rust, C, C++ | Implemented; measured results below |
+| GPU kernels (`gpu fn`), `gpu.alloc::<T>`, `gpu.launch`, `gpu.launch_threads`, `gpu.read`, `gpu.write`, `gpu.sync`, `gpu.available`, `gpu.thread_id`, `gpu.local_id`, `gpu.group_id`, `gpu.group_size`, `gpu.barrier`, `gpu.threadgroup::<T>(len)`, `gpu.last_gpu_ns` | Implemented and tested on the real Apple M3 GPU via Metal; elements `f32` and `i32` only; host read/write/fill bounds, alloc overflow, explicit launch grid/group and stale handles are checked |
+| GPU codegen and runtime optimisations | Part 3: MSL guard batching/CSE and lexical bounds-fact elimination, threadgroup shared memory, explicit/automatic threadgroup sizing, reused compute encoder, runtime-filled hidden lengths, pipeline caching, bounded buffer cache; measured against native Metal, C, C++ and Rust below |
+| Benchmarks against Rust, C, C++ and native Metal | Implemented; measured results below |
 | Enums, `match`, traits/interfaces, closures, user-defined methods/`impl`, modules/imports, standard library I/O and process arguments, debug info | **Not implemented** |
 | Non-lexical lifetimes (NLL), returning references, references in fields/arrays/`Vec` | **Not implemented** (rejected with diagnostics) |
-| GPU `f64`, explicit grid/threadgroup controls, MSL compiler CLI, CUDA/other GPU APIs | **Not implemented** (`f64` is rejected because Metal does not support `double`) |
+| GPU `f64`, atomics, simdgroups, textures, kernel helper calls, automatic kernel fusion, MSL compiler CLI, CUDA/Vulkan/ROCm | **Not implemented** (`f64` is rejected because Metal does not support `double`; part 3 provides explicit `gpu.launch_threads`, threadgroup memory and barriers) |
 | Bounds-check elimination | Implemented for innermost loops whose index range fits a stable length: a preheader guard selects a check-free fast loop, and the original checked loop stays as the fallback; general range analysis is still limited |
 | Loop vectorization | No custom SIMD pass in `fluxc`; field-based `Vec` lowering plus `nocapture`/`noalias` runtime declarations let LLVM auto-vectorize hot loops |
 | Linux/x86-64 support | Code paths exist, but only arm64 macOS was built and tested |
@@ -66,7 +67,8 @@ Run the tests and benchmarks:
 
 ```sh
 python3 tests/run.py        # examples, opt0-vs-opt2, runtime and compile-fail safety tests
-python3 benchmarks/run.py   # builds and times FLUX, Rust, C, C++ versions
+python3 benchmarks/run.py   # builds and times FLUX, Rust, C, C++ CPU versions
+python3 benchmarks/gpu/run.py --trials 3   # GPU suite: FLUX, native Metal, C, C++, Rust
 ./target/release/fluxc run benchmarks/gpu_bandwidth.flux
 ./target/release/fluxc run benchmarks/gpu_alloc.flux
 ```
@@ -152,6 +154,23 @@ The Part 1 CPU pass changes remain in place: field-based `Vec` lowering, LLVM `n
 
 Real GPU result on the same machine: `examples/gpu_add.flux` computes float vector add, SAXPY with an `f32` scalar argument, and `i32` scaling on the M3 GPU and prints `3, 3, 10.5, 7, 42`. A 16,777,216-element `f32` vector-add loop (20 launches, 64 MB per buffer) took 56.4–59.1 ms across three runs, about 68–71 GB/s effective bandwidth including launch/sync overhead (`benchmarks/gpu_bandwidth.flux`). `benchmarks/gpu_alloc.flux` performs 48 cycles of allocating, filling, reading and dropping a 4 MB shared buffer: the old bridge took 13.98 ms median and 214.78 MB peak RSS; slot reuse plus the bounded buffer cache reduced that to 2.08 ms median and 17.56 MB peak RSS with output `48` (`benchmarks/results/gpu_memory.json`). The CPU/GPU shared-memory zero-copy path is unchanged; the win comes from reusing Metal buffers instead of allocating fresh backing pages every cycle.
 
+### Part 3 GPU pass (December 21, 2026)
+
+`python3 benchmarks/gpu/run.py --trials 3` builds and verifies eight real M3 GPU workloads across FLUX, native Objective-C/Metal, C, C++ and Rust. Each row is: GPU ms / wall ms; CPU rows are wall ms. Raw medians and trials: `benchmarks/results/gpu_part3.json`; full definitions and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| Workload | FLUX GPU / wall ms | Native Metal GPU / wall ms | C ms | C++ ms | Rust ms |
+|---|---:|---:|---:|---:|---:|
+| `vec_add` 16M f32 × 20 | 48.06 / 48.98 (83.8 GB/s) | 49.77 / 50.15 (80.9 GB/s) | 54.73 | 53.83 | 54.18 |
+| `bandwidth` copy 16M f32 × 20 | 32.43 / 32.75 (82.8 GB/s) | 32.74 / 33.09 (82.0 GB/s) | 35.88 | 35.05 | 35.99 |
+| `matmul` 512³ f32 × 5 | 4.32 / 4.83 (310 GFLOPS) | 1.68 / 2.19 (800 GFLOPS) | 46.38 | 46.28 | 46.33 |
+| `reduce` 16M i32 × 10 | 9.69 / 10.56 | 9.55 / 9.84 | 11.07 | 10.79 | 11.53 |
+| `image` 2048² stencil × 10 | 23.47 / 24.00 | 4.49 / 5.22 | 28.09 | 25.97 | 39.87 |
+| `large_scale` 64M i32 × 4 | 26.45 / 26.75 | 25.54 / 25.83 | 35.60 | 30.27 | 33.07 |
+| `multi` 4×2M add batched | 12.82 / 15.79 | 13.04 / 16.01 | 12.68 | 12.95 | 13.62 |
+| `fused` affine 8M × 20 | 17.75 / 18.02 | 16.62 / 16.96 | 17.86 | 18.64 | 18.72 |
+
+Measured findings: FLUX fuses scale+bias into one affine kernel for a **2.01×** wall-time reduction vs the unfused two-kernel sequence (native 1.99×); batching four independent 2M-element adds cuts wall time **1.51×** vs sync-per-kernel (native 1.61×); 4×4 register blocking gives 4.32 ms GPU vs 13.84 ms for the 16×16 shared-memory tile with the same checksum; naive matmul probes show **1.83×** faster MSL from Part 2 to Part 3 guard batching/CSE alone (37.16 → 20.33 ms), and the explicit-grid 4×4 kernel reaches 4.83 ms wall. GPU utilization is 0.92–0.99 on sustained workloads (`gpu_ms / wall_ms`, command-buffer active fraction), encode overhead is 0.03–0.08 ms per timed batch of 4–20 launches, and peak RSS/setup are reported separately. Native Metal remains faster on `image` (4.6× wall) and `matmul` (2.2× wall); closing that gap needs broader GPU bounds/vector codegen, not fewer checks. Tests pass with **0 failures**, including `gpu_kernel_features.flux`, threadgroup compile-fail checks, and runtime safety tests for allocation overflow, invalid/stale launch handles, bad grid/group, hidden-length launch, repeated execution and GPU timing (`benchmarks/results/gpu_part3_baseline_probes.json` preserves the before/after probe data).
+
 ## Repository layout
 
 ```text
@@ -159,7 +178,7 @@ src/            fluxc compiler (lexer, parser, sema, borrow, IR, opt, LLVM and M
 runtime/        C runtime (flux_rt.c) and Objective-C Metal bridge (flux_metal.m)
 examples/       working FLUX programs
 tests/          example runner, opt0-vs-opt2 checks, runtime-fail/GPU tests, compile-fail safety tests
-benchmarks/     FLUX/Rust/C/C++ benchmark sources, runner, and recorded results
+benchmarks/     FLUX/Rust/C/C++ CPU benchmark sources/results; benchmarks/gpu/ has the Part 3 GPU suite (FLUX, native Metal, C, C++, Rust)
 docs/           language, architecture, GPU, benchmarks, and roadmap documentation
 ```
 

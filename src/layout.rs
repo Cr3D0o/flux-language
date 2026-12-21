@@ -20,7 +20,7 @@ pub fn layout(ty: &Ty, structs: &[StructInstance]) -> Layout {
         Ty::Unit | Ty::Never => Layout { size: 0, align: 1, fields: vec![] },
         Ty::Bool => Layout { size: 1, align: 1, fields: vec![] },
         Ty::I32 | Ty::F32 => Layout { size: 4, align: 4, fields: vec![] },
-        Ty::I64 | Ty::U64 | Ty::Usize | Ty::F64 | Ty::Ref(_, _) | Ty::Ptr(_, _) | Ty::GpuBuf(_) | Ty::Task(_) => {
+        Ty::I64 | Ty::U64 | Ty::Usize | Ty::F64 | Ty::Ref(_, _) | Ty::Ptr(_, _) | Ty::GpuBuf(_) | Ty::GpuShared(_) | Ty::Task(_) => {
             Layout { size: 8, align: 8, fields: vec![] }
         }
         Ty::Str => Layout { size: 16, align: 8, fields: vec![0, 8] },
@@ -73,6 +73,6 @@ pub fn needs_drop(ty: &Ty, structs: &[StructInstance]) -> bool {
 pub fn is_aggregate(ty: &Ty) -> bool {
     matches!(
         ty,
-        Ty::Str | Ty::String | Ty::Vec(_) | Ty::Array(_, _) | Ty::Struct(_) | Ty::GpuBuf(_) | Ty::Task(_)
+        Ty::Str | Ty::String | Ty::Vec(_) | Ty::Array(_, _) | Ty::Struct(_) | Ty::GpuBuf(_) | Ty::GpuShared(_) | Ty::Task(_)
     )
 }

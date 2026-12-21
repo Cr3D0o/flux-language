@@ -437,7 +437,9 @@ impl<'a> BorrowChecker<'a> {
         let info = self.prog.call_info.get(&e.id).cloned().unwrap_or(CallInfo { kind: CallKind::Gpu(GpuBuiltin::Sync), ret: Ty::Unit });
         let CallKind::Gpu(g) = info.kind else { return Ok(()) };
         match g {
-            GpuBuiltin::Alloc | GpuBuiltin::Sync | GpuBuiltin::Available | GpuBuiltin::ThreadId => {
+            GpuBuiltin::Alloc | GpuBuiltin::Sync | GpuBuiltin::Available | GpuBuiltin::ThreadId
+            | GpuBuiltin::LocalId | GpuBuiltin::GroupId | GpuBuiltin::GroupSize | GpuBuiltin::Barrier
+            | GpuBuiltin::Threadgroup | GpuBuiltin::LastGpuNs => {
                 for a in args {
                     self.check_expr(a, Mode::Value, state, report, fn_name)?;
                 }
@@ -463,16 +465,15 @@ impl<'a> BorrowChecker<'a> {
                 }
                 Ok(())
             }
-            GpuBuiltin::Launch => {
+            GpuBuiltin::Launch | GpuBuiltin::LaunchThreads => {
                 let Some(li) = self.prog.gpu_launch_info.get(&e.id) else { return Ok(()) };
                 let kernel = &self.prog.kernels[li.kernel];
-                for a in args.iter().skip(1) {
-                    // Scalar checks happen below in parameter order; buffer
-                    // arguments are accessed through their handles.
-                    let _ = a;
+                let offset = if matches!(g, GpuBuiltin::LaunchThreads) { 3 } else { 1 };
+                for a in args.iter().take(offset).skip(1) {
+                    self.check_expr(a, Mode::Value, state, report, fn_name)?;
                 }
                 for (i, p) in kernel.params.iter().enumerate() {
-                    let actual = &args[i + 1];
+                    let actual = &args[offset + i];
                     match &p.ty {
                         Ty::Slice(_, mutable) => {
                             let access = if *mutable { Access::Mutate } else { Access::Read };

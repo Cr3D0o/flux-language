@@ -360,12 +360,22 @@ impl Checker {
                     init_ty.clone()
                 };
                 if ctx.in_kernel && !is_kernel_local_ty(&final_ty) {
-                    return Err(CompileError::new(format!("gpu kernel local variables must have scalar types (got {})", display_ty(&final_ty)), stmt.span));
+                    return Err(CompileError::new(format!("gpu kernel local variables must have scalar types or threadgroup storage (got {})", display_ty(&final_ty)), stmt.span));
+                }
+                if let Ty::GpuShared(_) = &final_ty {
+                    if !ctx.in_kernel {
+                        return Err(CompileError::new("gpu.threadgroup storage is only available inside gpu functions", init.span));
+                    }
+                    let Some(len) = self.out.gpu_shared_lens.get(&init.id).copied() else {
+                        return Err(CompileError::new("threadgroup storage must be initialized with gpu.threadgroup::<T>(len)", init.span));
+                    };
+                    self.out.shared_binding_lens.insert(self.out.bindings.len() as BindingId, len);
                 }
                 if matches!(final_ty, Ty::Task(_)) && ctx.unsafe_depth > 0 {
                     // allowed; no special rule
                 }
-                let bid = self.alloc_binding(name, final_ty, *mutable, false, stmt.span);
+                let bind_mut = *mutable && !matches!(final_ty, Ty::GpuShared(_));
+                let bid = self.alloc_binding(name, final_ty, bind_mut, false, stmt.span);
                 ctx.scopes.last_mut().unwrap().insert(name.clone(), bid);
                 self.out.let_binding.insert(stmt.id, bid);
                 Ok(Ty::Unit)
@@ -543,6 +553,12 @@ impl Checker {
                         }
                         (**elem).clone()
                     }
+                    Ty::GpuShared(elem) => {
+                        if !ctx.in_kernel {
+                            return Err(CompileError::new("threadgroup storage can only be indexed inside gpu functions", span));
+                        }
+                        (**elem).clone()
+                    }
                     _ => return Err(CompileError::new(format!("cannot index value of type {}", display_ty(&base_ty)), span)),
                 };
                 let ity = self.check_expr(index, None, false, ctx)?;
@@ -688,7 +704,15 @@ impl Checker {
                 }
                 let tty = self.check_block(then_block, expected, ctx)?;
                 let result = if let Some(eb) = else_branch {
-                    let ety = self.check_expr(eb, expected, false, ctx)?;
+                    let ety = if ctx.in_kernel {
+                        if let ExprKind::Block(b) = &eb.kind {
+                            self.check_block(b, expected, ctx)?
+                        } else {
+                            self.check_expr(eb, expected, false, ctx)?
+                        }
+                    } else {
+                        self.check_expr(eb, expected, false, ctx)?
+                    };
                     if tty == Ty::Never {
                         ety
                     } else if ety == Ty::Never {
@@ -931,7 +955,7 @@ impl Checker {
             }
             ExprKind::Index { base, .. } => {
                 let bt = self.out.expr_ty.get(&base.id).cloned().unwrap_or(Ty::Unit);
-                Ok(matches!(bt, Ty::Slice(_, true)))
+                Ok(matches!(bt, Ty::Slice(_, true) | Ty::GpuShared(_)))
             }
             _ => Ok(false),
         }
@@ -1354,14 +1378,43 @@ impl Checker {
     fn check_gpu_call(&mut self, e: &Expr, name: &str, type_args: &[TypeExpr], args: &[Expr], expected: Option<&Ty>, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
         let span = e.span;
         if ctx.in_kernel {
-            if name == "thread_id" {
+            let no_arg_builtin = match name {
+                "thread_id" => Some((GpuBuiltin::ThreadId, Ty::Usize)),
+                "local_id" => Some((GpuBuiltin::LocalId, Ty::Usize)),
+                "group_id" => Some((GpuBuiltin::GroupId, Ty::Usize)),
+                "group_size" => Some((GpuBuiltin::GroupSize, Ty::Usize)),
+                "barrier" => Some((GpuBuiltin::Barrier, Ty::Unit)),
+                _ => None,
+            };
+            if let Some((builtin, ret)) = no_arg_builtin {
                 if !type_args.is_empty() || !args.is_empty() {
-                    return Err(CompileError::new("gpu.thread_id() takes no arguments", span));
+                    return Err(CompileError::new(format!("gpu.{name}() takes no arguments"), span));
                 }
-                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::ThreadId), ret: Ty::Usize });
-                return Ok(Ty::Usize);
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(builtin), ret: ret.clone() });
+                return Ok(ret);
             }
-            return Err(CompileError::new("only gpu.thread_id() is available inside gpu functions", span));
+            if name == "threadgroup" {
+                if type_args.len() != 1 {
+                    return Err(CompileError::new("gpu.threadgroup needs one type argument: gpu.threadgroup::<f32>(len)", span));
+                }
+                let elem = self.resolve_type(&type_args[0], &ctx.type_env, false)?;
+                if !is_gpu_elem(&elem) {
+                    return Err(CompileError::new("threadgroup storage element type must be f32 or i32", span));
+                }
+                if args.len() != 1 {
+                    return Err(CompileError::new("gpu.threadgroup(len) expects one length argument", span));
+                }
+                let cv = eval_const_expr(&args[0], &self.out.const_vals, &self.comptime_fns)?;
+                let len = match cv {
+                    ConstVal::Int(i) if i >= 1 && i <= 16384 => i as usize,
+                    _ => return Err(CompileError::new("threadgroup storage length must be a compile-time integer between 1 and 16384", args[0].span)),
+                };
+                self.out.gpu_shared_lens.insert(e.id, len);
+                let ret = Ty::GpuShared(Box::new(elem));
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Threadgroup), ret: ret.clone() });
+                return Ok(ret);
+            }
+            return Err(CompileError::new("unsupported gpu operation inside a gpu function (available: thread_id, local_id, group_id, group_size, barrier, threadgroup)", span));
         }
         match name {
             "alloc" => {
@@ -1427,9 +1480,27 @@ impl Checker {
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Available), ret: Ty::Bool });
                 Ok(Ty::Bool)
             }
-            "launch" => {
-                if !type_args.is_empty() || args.is_empty() {
-                    return Err(CompileError::new("gpu.launch(kernel, args...) expects a kernel name and its arguments", span));
+            "last_gpu_ns" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("gpu.last_gpu_ns() takes no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::LastGpuNs), ret: Ty::I64 });
+                Ok(Ty::I64)
+            }
+            "launch" | "launch_threads" => {
+                let explicit = name == "launch_threads";
+                let offset = if explicit { 3 } else { 1 };
+                let opname = if explicit {
+                    "gpu.launch_threads(kernel, grid, group, args...)"
+                } else {
+                    "gpu.launch(kernel, args...)"
+                };
+                if !type_args.is_empty() || args.len() < offset {
+                    return Err(CompileError::new(format!("{opname} expects a kernel name and its arguments"), span));
+                }
+                if explicit {
+                    self.expect_arg(args, 1, &Ty::Usize, ctx)?;
+                    self.expect_arg(args, 2, &Ty::Usize, ctx)?;
                 }
                 let kname = match &args[0].kind {
                     ExprKind::Var(n) => n.clone(),
@@ -1439,14 +1510,14 @@ impl Checker {
                     return Err(CompileError::new(format!("unknown gpu kernel '{kname}'"), args[0].span));
                 };
                 let kernel = self.out.kernels[kid].clone();
-                if args.len() - 1 != kernel.params.len() {
-                    return Err(CompileError::new(format!("gpu kernel '{kname}' expects {} arguments, got {}", kernel.params.len(), args.len() - 1), span));
+                if args.len() - offset != kernel.params.len() {
+                    return Err(CompileError::new(format!("gpu kernel '{kname}' expects {} arguments, got {}", kernel.params.len(), args.len() - offset), span));
                 }
                 let mut buffer_args = Vec::new();
                 let mut scalar_args = Vec::new();
                 let mut buffer_vars: Vec<(usize, String, bool)> = Vec::new();
                 for (i, param) in kernel.params.iter().enumerate() {
-                    let actual = &args[i + 1];
+                    let actual = &args[offset + i];
                     match &param.ty {
                         Ty::Slice(elem, mutable) => {
                             let expected_ty = Ty::GpuBuf(elem.clone());
@@ -1476,13 +1547,14 @@ impl Checker {
                     if *m {
                         for (j, b, _) in &buffer_vars {
                             if i != j && a == b {
-                                return Err(CompileError::new(format!("gpu.launch passes buffer '{a}' more than once while one parameter is mutable"), args[i + 1].span));
+                                return Err(CompileError::new(format!("gpu.launch passes buffer '{a}' more than once while one parameter is mutable"), args[offset + i].span));
                             }
                         }
                     }
                 }
-                self.out.gpu_launch_info.insert(e.id, GpuLaunchInfo { kernel: kid, buffer_args, scalar_args });
-                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Launch), ret: Ty::Unit });
+                self.out.gpu_launch_info.insert(e.id, GpuLaunchInfo { kernel: kid, buffer_args, scalar_args, explicit_config: explicit });
+                let variant = if explicit { GpuBuiltin::LaunchThreads } else { GpuBuiltin::Launch };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(variant), ret: Ty::Unit });
                 Ok(Ty::Unit)
             }
             _ => Err(CompileError::new(format!("unknown gpu operation 'gpu.{name}'"), span)),
@@ -1564,7 +1636,7 @@ fn is_gpu_scalar(ty: &Ty) -> bool {
 }
 
 fn is_kernel_local_ty(ty: &Ty) -> bool {
-    is_gpu_scalar(ty)
+    is_gpu_scalar(ty) || matches!(ty, Ty::GpuShared(_))
 }
 
 impl Ty {

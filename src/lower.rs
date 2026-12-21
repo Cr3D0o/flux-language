@@ -1885,7 +1885,11 @@ impl<'a> FnLower<'a> {
     fn lower_gpu(&mut self, e: &Expr, all_args: &[Expr]) -> Result<Value, CompileError> {
         let info = self.checked.call_info.get(&e.id).cloned().ok_or_else(|| CompileError::new("internal error: missing gpu call info", e.span))?;
         let CallKind::Gpu(g) = info.kind else { return Err(CompileError::new("internal error: not a gpu call", e.span)); };
-        let args: &[Expr] = if g == GpuBuiltin::Launch { &all_args[1..] } else { all_args };
+        let args: &[Expr] = match g {
+            GpuBuiltin::Launch => &all_args[1..],
+            GpuBuiltin::LaunchThreads => &all_args[3..],
+            _ => all_args,
+        };
         match g {
             GpuBuiltin::Alloc => {
                 let ret_ty = info.ret.clone();
@@ -1969,7 +1973,11 @@ impl<'a> FnLower<'a> {
                 let b = self.cmp(CmpOp::Ne, Operand::Val(v), Operand::int(0), IrTy::I64);
                 Ok(Value::Scalar(b, IrTy::Bool))
             }
-            GpuBuiltin::Launch => {
+            GpuBuiltin::LastGpuNs => {
+                let v = self.extern_call("__flux_gpu_last_gpu_ns", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            GpuBuiltin::Launch | GpuBuiltin::LaunchThreads => {
                 let li = self.checked.gpu_launch_info[&e.id].clone();
                 let kernel = self.checked.kernels[li.kernel].clone();
                 let nbuf = kernel.params.iter().filter(|p| matches!(p.ty, Ty::Slice(_, _))).count();
@@ -1977,19 +1985,16 @@ impl<'a> FnLower<'a> {
                 let nslots = n_scalars + nbuf;
                 let handles_slot = self.new_alloca(((nbuf as u64) * 8).max(8), 8, None);
                 let slots_slot = self.new_alloca(((nslots as u64) * 8).max(8), 8, None);
-                let mut handles: Vec<Operand> = Vec::new();
                 let mut scalar_index = 0usize;
                 let mut slice_index = 0usize;
                 for (i, p) in kernel.params.iter().enumerate() {
                     let actual = &args[i];
                     match &p.ty {
-                        Ty::Slice(elem, _) => {
+                        Ty::Slice(_, _) => {
                             let bp = Self::as_place(self.lower_value(actual)?)?;
                             let handle = self.load(Operand::Val(bp.ptr), IrTy::I64);
                             let hp = self.addr(handles_slot, slice_index as u64 * 8);
                             self.store(Operand::Val(hp), Operand::Val(handle), IrTy::I64);
-                            handles.push(Operand::Val(handle));
-                            let _ = elem;
                             slice_index += 1;
                         }
                         scalar => {
@@ -2001,24 +2006,18 @@ impl<'a> FnLower<'a> {
                         }
                     }
                 }
-                // Hidden slice lengths, in slice-parameter order.
-                let mut sidx = 0usize;
-                for p in kernel.params.iter() {
-                    if let Ty::Slice(elem, _) = &p.ty {
-                        let handle = handles[sidx].clone();
-                        let bytes = self.extern_call("__flux_gpu_bytes", vec![IrTy::I64], IrTy::I64, vec![handle], IrTy::I64).unwrap();
-                        let esz = size_of(elem, &self.checked.structs);
-                        let len = if esz <= 1 {
-                            Operand::Val(bytes)
-                        } else {
-                            self.bin(IrBinOp::DivU, Operand::Val(bytes), Operand::int(esz as i128), IrTy::I64)
-                        };
-                        let off = (n_scalars + sidx) as u64 * 8;
-                        let sp = self.addr(slots_slot, off);
-                        self.store(Operand::Val(sp), len, IrTy::I64);
-                        sidx += 1;
-                    }
-                }
+                // The runtime fills the hidden slice lengths from the buffer
+                // table after decoding each handle once, so the host launch
+                // path does not call __flux_gpu_bytes per slice per launch.
+                let (grid, group) = if li.explicit_config {
+                    let (gv, gty) = self.lower_scalar(&all_args[1])?;
+                    let g64 = self.to_index_i64(gv, gty, &self.checked.expr_ty[&all_args[1].id].clone());
+                    let (tv, tty) = self.lower_scalar(&all_args[2])?;
+                    let t64 = self.to_index_i64(tv, tty, &self.checked.expr_ty[&all_args[2].id].clone());
+                    (g64, t64)
+                } else {
+                    (Operand::int(0), Operand::int(0))
+                };
                 self.extern_call(
                     "__flux_gpu_launch",
                     vec![IrTy::I32, IrTy::Ptr, IrTy::I32, IrTy::Ptr, IrTy::I32, IrTy::I64, IrTy::I64],
@@ -2029,14 +2028,17 @@ impl<'a> FnLower<'a> {
                         Operand::int(nbuf as i128),
                         Operand::Val(slots_slot),
                         Operand::int(nslots as i128),
-                        Operand::int(0),
-                        Operand::int(0),
+                        grid,
+                        group,
                     ],
                     IrTy::Unit,
                 );
                 Ok(Value::Unit)
             }
-            GpuBuiltin::ThreadId => Err(CompileError::new("internal error: gpu.thread_id in host code", e.span)),
+            GpuBuiltin::ThreadId | GpuBuiltin::LocalId | GpuBuiltin::GroupId | GpuBuiltin::GroupSize
+            | GpuBuiltin::Barrier | GpuBuiltin::Threadgroup => {
+                Err(CompileError::new("internal error: gpu kernel builtin in host code", e.span))
+            }
         }
     }
 

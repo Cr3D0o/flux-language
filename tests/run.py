@@ -220,6 +220,13 @@ def main():
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+        r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "gpu_kernel_features.flux")])
+        expected_features = "64\n164\n264\n364\n101\n20\n44\n3\n3\n3\n0\n0\n64\n5\n3\n1"
+        ok = r.returncode == 0 and r.stdout.strip() == expected_features
+        print(f"{'PASS' if ok else 'FAIL'} runtime gpu_kernel_features.flux")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / "gpu_runtime_safety"
             rb = run([
@@ -247,6 +254,25 @@ def main():
                     if not ok:
                         failures += 1
                         print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+                for mode, msg in (
+                    ("alloc_overflow", "GPU allocation size overflow"),
+                    ("launch_invalid_handle", "invalid GPU buffer handle in launch"),
+                    ("launch_bad_grid", "invalid GPU launch grid or threadgroup size"),
+                    ("launch_bad_group", "GPU threadgroup size exceeds device limit"),
+                    ("launch_stale", "invalid GPU buffer handle in launch"),
+                ):
+                    rr = run([str(exe), mode])
+                    ok = rr.returncode == 1 and msg in rr.stderr
+                    print(f"{'PASS' if ok else 'FAIL'} runtime gpu_runtime_safety {mode}")
+                    if not ok:
+                        failures += 1
+                        print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+                rr = run([str(exe), "launch_valid"])
+                ok = rr.returncode == 0 and rr.stdout.strip() == "gpu-launch-safety-ok"
+                print(f"{'PASS' if ok else 'FAIL'} runtime gpu_runtime_safety launch_valid")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
         for name in ("gpu_read_oob.flux", "gpu_zero_read.flux"):
             r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
             ok = r.returncode != 0 and "out of bounds" in r.stderr and "after" not in r.stdout and "no gpu" not in r.stdout

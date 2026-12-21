@@ -1,0 +1,134 @@
+{
+  "meta": {
+    "date": "2026-12-21",
+    "description": "Before/after probe comparison: identical .flux probe sources compiled with fluxc at commit 9948388 (Part 2) and the Part 3 working tree, run on Apple M3 Metal. Three trials per build; median wall_ms around the timed launch loop + sync. Checksums verified equal across trials and builds.",
+    "probes": {
+      "vec_add": "16,777,216 f32, 20 batched launches of out=a+b; checksum 200.",
+      "bandwidth": "16,777,216 f32, 20 batched launches of out=a; checksum 100.",
+      "image": "2048x2048 i32 5-point stencil, 10 batched launches; checksum of 3 sample outputs 201.",
+      "large_scale": "67,108,864 i32 branching transform (if/else), 4 launches; baseline fluxc rejected if/else inside kernels; after checksum 1330.",
+      "matmul": "512x512 f32 naive one-thread-per-output matmul with gpu.launch auto-grid, 5 launches; checksum 32182."
+    },
+    "note": "Matmul naive improvement comes from MSL code generation improvements (combined bounds guards per statement, index temp CSE). vec_add/bandwidth/image bandwidth-bound probes are within run-to-run noise. The Part 3 suite also adds register-blocked explicit-grid matmul (4.83 ms wall vs 37.16 ms Part 2 naive), shared-memory reduction/tiling, explicit launch_threads, and fusion/batching comparisons."
+  },
+  "results": {
+    "vec_add": {
+      "before": {
+        "checksum": 200,
+        "checksums_ok": true,
+        "setup_ms": 36.375,
+        "encode_ms": 0.062,
+        "wall_ms": 49.875,
+        "runs": [
+          50.49,
+          49.625,
+          49.875
+        ]
+      },
+      "after": {
+        "checksum": 200,
+        "checksums_ok": true,
+        "setup_ms": 37.605,
+        "encode_ms": 0.048,
+        "wall_ms": 50.249,
+        "runs": [
+          50.249,
+          49.369,
+          50.522
+        ]
+      }
+    },
+    "bandwidth": {
+      "before": {
+        "checksum": 100,
+        "checksums_ok": true,
+        "setup_ms": 26.469,
+        "encode_ms": 0.057,
+        "wall_ms": 33.819,
+        "runs": [
+          33.751,
+          34.357,
+          33.819
+        ]
+      },
+      "after": {
+        "checksum": 100,
+        "checksums_ok": true,
+        "setup_ms": 23.095,
+        "encode_ms": 0.051,
+        "wall_ms": 33.383,
+        "runs": [
+          33.383,
+          33.314,
+          33.463
+        ]
+      }
+    },
+    "image": {
+      "before": {
+        "checksum": 201,
+        "checksums_ok": true,
+        "setup_ms": 9.072,
+        "encode_ms": 0.058,
+        "wall_ms": 23.755,
+        "runs": [
+          33.229,
+          23.755,
+          23.273
+        ]
+      },
+      "after": {
+        "checksum": 201,
+        "checksums_ok": true,
+        "setup_ms": 9.274,
+        "encode_ms": 0.036,
+        "wall_ms": 23.434,
+        "runs": [
+          28.778,
+          23.434,
+          22.838
+        ]
+      }
+    },
+    "large_scale": {
+      "after": {
+        "checksum": 1330,
+        "checksums_ok": true,
+        "setup_ms": 109.155,
+        "encode_ms": 0.04,
+        "wall_ms": 27.796,
+        "runs": [
+          27.445,
+          27.796,
+          29.109
+        ]
+      }
+    },
+    "matmul": {
+      "before": {
+        "checksum": 32182,
+        "checksums_ok": true,
+        "setup_ms": 9.815,
+        "encode_ms": 0.043,
+        "wall_ms": 37.164,
+        "runs": [
+          41.691,
+          37.164,
+          31.729
+        ]
+      },
+      "after": {
+        "checksum": 32182,
+        "checksums_ok": true,
+        "setup_ms": 6.346,
+        "encode_ms": 0.028,
+        "wall_ms": 20.33,
+        "runs": [
+          27.282,
+          20.33,
+          20.33
+        ]
+      }
+    }
+  }
+}

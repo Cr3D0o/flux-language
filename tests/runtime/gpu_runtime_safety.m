@@ -7,7 +7,17 @@ long __flux_gpu_alloc(uint64_t count, uint64_t elem_size);
 void __flux_gpu_free(long handle);
 void __flux_gpu_fill_f32(long handle, uint64_t count, float value);
 float __flux_gpu_read_f32(long handle, uint64_t index);
+int32_t __flux_gpu_read_i32(long handle, uint64_t index);
 uint64_t __flux_gpu_bytes(long handle);
+void __flux_gpu_init(const char *source, int count);
+void __flux_gpu_launch(int kernel_id, const long *handles, int nbufs, const uint64_t *slots, int nslots, long grid, long group);
+void __flux_gpu_sync(void);
+int64_t __flux_gpu_last_gpu_ns(void);
+
+static const char *kLaunchMsl =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void flux_kernel_0(device int* out [[buffer(0)]], constant ulong& l0 [[buffer(1)]], uint gid [[thread_position_in_grid]]) { if (gid < l0) out[gid] = 42; }\n";
 
 static int check(int cond, const char *msg) {
     if (!cond) {
@@ -35,6 +45,58 @@ int main(int argc, char **argv) {
             if (h2 <= 0) return 2;
             __flux_gpu_free(h1); // old generation must be rejected (exit 1)
             return 3;
+        }
+        if (strcmp(mode, "alloc_overflow") == 0) {
+            long h = __flux_gpu_alloc(UINT64_MAX, 4);
+            (void)h;
+            return 3;
+        }
+        if (strcmp(mode, "launch_invalid_handle") == 0) {
+            __flux_gpu_init(kLaunchMsl, 1);
+            long bad = 0x123456789L;
+            uint64_t slots[1] = {0};
+            __flux_gpu_launch(0, &bad, 1, slots, 1, 1, 1);
+            return 3;
+        }
+        if (strcmp(mode, "launch_bad_grid") == 0) {
+            __flux_gpu_init(kLaunchMsl, 1);
+            long h = __flux_gpu_alloc(4, 4);
+            uint64_t slots[1] = {0};
+            __flux_gpu_launch(0, &h, 1, slots, 1, -1, 0);
+            return 3;
+        }
+        if (strcmp(mode, "launch_bad_group") == 0) {
+            __flux_gpu_init(kLaunchMsl, 1);
+            long h = __flux_gpu_alloc(4, 4);
+            uint64_t slots[1] = {0};
+            __flux_gpu_launch(0, &h, 1, slots, 1, 1, 1000000);
+            return 3;
+        }
+        if (strcmp(mode, "launch_stale") == 0) {
+            __flux_gpu_init(kLaunchMsl, 1);
+            long h = __flux_gpu_alloc(4, 4);
+            __flux_gpu_free(h);
+            uint64_t slots[1] = {0};
+            __flux_gpu_launch(0, &h, 1, slots, 1, 1, 1);
+            return 3;
+        }
+        if (strcmp(mode, "launch_valid") == 0) {
+            __flux_gpu_init(kLaunchMsl, 1);
+            long h = __flux_gpu_alloc(4, 4);
+            uint64_t slots[1] = {0};
+            __flux_gpu_launch(0, &h, 1, slots, 1, 4, 4);
+            __flux_gpu_sync();
+            for (int i = 0; i < 4; i++) {
+                if (!check(__flux_gpu_read_i32(h, (uint64_t)i) == 42, "launch hidden length result")) return 1;
+            }
+            for (int i = 0; i < 1000; i++) {
+                __flux_gpu_launch(0, &h, 1, slots, 1, 1, 1);
+            }
+            __flux_gpu_sync();
+            if (!check(__flux_gpu_read_i32(h, 0) == 42, "repeated launch result")) return 1;
+            if (!check(__flux_gpu_last_gpu_ns() > 0, "last GPU time is reported")) return 1;
+            printf("gpu-launch-safety-ok\n");
+            return 0;
         }
 
         int ok = 1;
