@@ -7,3 +7,4 @@
 .DS_Store
 benchmarks/results/raw/
 benchmarks/build/
+benchmarks/concurrency/build/

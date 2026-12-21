@@ -145,8 +145,19 @@ pub enum Builtin {
     PtrWrite,
     Exit,
     Join,
+    Cancel,
     TimeNs,
     Threads,
+    ShutdownThreads,
+    ParSum,
+    ParScale,
+    ParAdd,
+    ParFill,
+    ParMatmul,
+    ChannelNew,
+    ChannelSend,
+    ChannelRecv,
+    ChannelClose,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +207,19 @@ pub struct SpawnInfo {
     pub target_fn: String,
     pub arg_tys: Vec<Ty>,
     pub ret_ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub enum ParLoopKind {
+    Sum { acc: BindingId, array: BindingId, elem_ty: Ty },
+    MapScalar { dst: BindingId, src: BindingId, elem_ty: Ty, op: u64, scalar: Expr },
+    Map2 { dst: BindingId, a: BindingId, b: BindingId, elem_ty: Ty, op: u64 },
+}
+
+#[derive(Clone, Debug)]
+pub struct ParLoopInfo {
+    pub var: BindingId,
+    pub kind: ParLoopKind,
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +290,7 @@ pub struct CheckedProgram {
     pub let_binding: HashMap<NodeId, BindingId>,
     pub for_binding: HashMap<NodeId, BindingId>,
     pub spawn_info: HashMap<NodeId, SpawnInfo>,
+    pub par_loops: HashMap<NodeId, ParLoopInfo>,
     pub gpu_launch_info: HashMap<NodeId, GpuLaunchInfo>,
     pub gpu_shared_lens: HashMap<NodeId, usize>,
     pub shared_binding_lens: HashMap<BindingId, usize>,
@@ -325,7 +350,9 @@ pub struct Checker {
 
 const RESERVED_FNS: &[&str] = &[
     "vec_new", "vec_with_capacity", "string_new", "string_from", "print", "println",
-    "ptr_read", "ptr_write", "exit", "join", "time_ns", "threads",
+    "ptr_read", "ptr_write", "exit", "join", "cancel", "time_ns", "threads",
+    "shutdown_threads", "par_sum", "par_scale", "par_add", "par_fill", "par_matmul",
+    "channel_new", "channel_send", "channel_recv", "channel_close",
 ];
 
 impl Checker {
@@ -352,6 +379,7 @@ impl Checker {
                 let_binding: HashMap::new(),
                 for_binding: HashMap::new(),
                 spawn_info: HashMap::new(),
+                par_loops: HashMap::new(),
                 gpu_launch_info: HashMap::new(),
                 gpu_shared_lens: HashMap::new(),
                 shared_binding_lens: HashMap::new(),

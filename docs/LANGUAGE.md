@@ -155,8 +155,19 @@ Builtins (not user-definable; reserved names):
 | `ptr_read(p)`, `ptr_write(p, v)` | Raw pointer access; `unsafe` only |
 | `exit(code: i32)` | Flush and exit process; type `!` |
 | `join(task)` | Wait for a spawned task and return `T`; consumes `Task<T>` |
+| `cancel(task)` | Request cancellation, wait for completion and consume `Task<T>`; a pending task is skipped, a running task finishes, its result is discarded |
 | `time_ns()` | Monotonic-ish wall clock nanoseconds (`i64`) |
-| `threads()` | Worker thread count (`usize`) |
+| `threads()` | Current worker count (`usize`); creates the pool if needed |
+| `shutdown_threads()` | Join and stop all idle pool workers; a later spawn creates a fresh pool. Panics if called from a worker |
+| `par_sum(&v)` | Parallel sum of integer elements in a `Vec` or array (`i32`, `i64`, `u64`, `usize`); returns the element type |
+| `par_scale(&mut v, k)` | In-place `v[i] *= k` for numeric `Vec`/array elements |
+| `par_fill(&mut v, x)` | In-place `v[i] = x` for numeric `Vec`/array elements |
+| `par_add(&mut dst, &a, &b)` | `dst[i] = a[i] + b[i]` for equal-length numeric collections; borrows reject aliasing |
+| `par_matmul(&mut c, &a, &b, n)` | `c = a * b` for three non-aliasing `Vec`/array collections of `f64` with exact length `n * n`; `n = 0` is a no-op |
+| `channel_new(cap) -> usize` | Create a bounded MPMC channel of `i64` values (`cap >= 1`) and return a generation-tagged handle |
+| `channel_send(ch, v)` | Blocking send of one `i64`; panics on a closed/invalid handle |
+| `channel_recv(ch) -> i64` | Blocking receive; panics on an invalid handle or a closed, empty channel |
+| `channel_close(ch)` | Close a channel, wake all waiters and release its slot after in-flight operations finish; further waits with no buffered data panic |
 
 Methods (built-in only):
 
@@ -175,10 +186,13 @@ let t = spawn square(12);
 let r = join(t);
 ```
 
-- `spawn f(args...)` calls a non-generic FLUX function with `Copy` scalar arguments and a `Copy` scalar return type. The call is queued to a work-stealing pool; the task begins concurrently.
-- `join(t)` waits and returns the result. The task handle is consumed. A spawned function may itself spawn and join other tasks; `join` helps run queued work while waiting, so nested spawn/join completes. Unjoined task handles leak their allocation because `Task<T>` has no destructor yet.
-- The pool is created lazily on first `spawn`/`threads()` with one worker per CPU (up to a fixed cap) using pthreads; work-stealing deques plus a global queue.
-- There are no channels, mutexes, atomics, `async`/`await`, or shared-memory APIs beyond raw pointers in `unsafe` (data races are the programmer's responsibility there).
+- `spawn f(args...)` calls a non-generic FLUX function with `Copy` scalar arguments and a `Copy` scalar return type. Arguments are copied once into the task block (inline for payloads up to 64 argument bytes plus an 8-byte result); no owned `Vec`/`String` data is shared or moved by `spawn`.
+- `join(t)` waits and returns the result and consumes the handle. Workers help run queued work while joining. A non-worker host thread helps only when at most one job is globally queued, so sequential spawn/join stays fast without pulling a whole parallel tree onto the host thread. `cancel(t)` consumes the handle, requests cancellation (pending tasks are skipped, running tasks finish) and frees it; its result must not be used. Unjoined task handles leak because `Task<T>` has no destructor yet.
+- The pool is created lazily by `spawn`, `threads()`, parallel loops or parallel builtins. It uses `FLUX_THREADS` workers (1–32, default logical CPU count) with pthreads, 512 KB worker stacks, fixed-capacity lock-free local work-stealing deques, a global overflow queue, and a bounded thread-local job cache. `shutdown_threads()` stops and joins the workers; a later spawn restarts the pool. Worker creation failure is reported and falls back to the workers that did start (or inline execution if none).
+- **Automatic parallel loops.** The compiler recognises canonical innermost loops over arrays or `Vec`s with a numeric index and lowers eligible loops to the parallel runtime; `--stats` prints `auto-parallel loops`. Recognised forms are: `acc += a[i]` with an integer accumulator (integer sum); `c[i] = <numeric scalar>` (fill); `c[i] +=/-=/*=/&=/|=/^= <numeric scalar>` (scalar map; bitwise ops require integer elements); `c[i] = a[i] <op> b[i]` (map2); and `c[i] = a[i] <op> <scalar>` (map with scalar), with `+ - *` for floats/integers and `& | ^` for integers only. Loop bounds are evaluated as signed 64-bit values and range-checked; an invalid range aborts. Loops run in parallel only when there are at least 32,768 elements and more than one worker; otherwise they run sequentially with identical results. Chunks are claimed dynamically in 16,384-element units and per-task integer sums are combined; integer addition is independent of task-order rounding.
+- **Explicit parallel builtins** operate on numeric `Vec<T>`/arrays (`i32`, `i64`, `u64`, `usize`, `f32`, `f64`, with bitwise forms integer-only). `par_sum` requires integer elements and returns the same integer type; `par_scale`/`par_fill` mutate through `&mut`; `par_add` uses `&mut dst` plus shared `&a`/`&b`; `par_matmul` requires `f64`, exact `n*n` lengths and distinct non-aliasing collections (the borrow checker rejects conflicting loans). Runtime checks abort on bad lengths or ranges.
+- **Channels** carry only `i64` values through `usize` handles. The runtime has a fixed 64-slot table with generation tags; send/receive validate the handle with an atomic slot reference and block on bounded capacity or empty state. Closing wakes waiters, lets buffered values drain, and rejects further sends and empty receives (invalid/closed handles panic). Channel slots are reclaimed and reused after close, tested across 200/100 create/close cycles. Channels do not own or transfer `Vec`/`String`/struct values.
+- **Not yet available:** atomics, mutex/rwlock/barrier builtins, `async`/`await`, typed channels or ownership transfer through channels, task error propagation, and `Drop` for `Task`. Shared mutable data remains possible only through raw pointers in `unsafe`, where data races are the programmer's responsibility.
 
 ## GPU subset
 
@@ -191,4 +205,4 @@ See [GPU.md](GPU.md) for the full description. In short:
 
 ## Not supported yet
 
-Enums and `match`; traits, interfaces, and generic bounds; closures and function values; user-defined `impl` methods; modules, imports, visibility; `for` over iterators or ranges as values; tuple types; enums with payloads; pattern matching/destructuring; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/time APIs (only `time_ns`); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; incremental compilation or package manager; threads/channels beyond `spawn`/`join`.
+Enums and `match`; traits, interfaces, and generic bounds; closures and function values; user-defined `impl` methods; modules, imports, visibility; `for` over iterators or ranges as values; tuple types; enums with payloads; pattern matching/destructuring; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/time APIs (only `time_ns`); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; incremental compilation or package manager; atomics, mutexes/rwlocks, barriers, typed channels and `async`/`await` on the CPU runtime (current concurrency is `spawn`/`join`/`cancel`, parallel loops/builtins, `i64` channels and pool shutdown).

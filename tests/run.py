@@ -76,13 +76,75 @@ def main():
             failures += 1
             print("  ", outs)
     # CPU-only runtime checks.
-    for name, expected in (("nested_spawn.flux", "42"), ("repeated_spawn.flux", "40000")):
+    runtime_expected = (
+        ("nested_spawn.flux", "42"),
+        ("repeated_spawn.flux", "40000"),
+        ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),
+        ("concurrency_channels_matmul.flux", "17171200\n16770000\n203998000\n203998000\n100"),
+    )
+    for name, expected in runtime_expected:
         r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
         ok = r.returncode == 0 and r.stdout.strip() == expected
         print(f"{'PASS' if ok else 'FAIL'} runtime {name}")
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:500])
+    # Concurrency runtime safety harness: channels, parallel helpers, spawn/join,
+    # cancellation, shutdown, worker-creation failure and completion events.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        harness = td / "concurrency_runtime_safety"
+        rb = run([
+            "clang", "-O2", "-std=c11", "-DFLUX_RUNTIME_TEST", "-pthread",
+            str(ROOT / "runtime" / "flux_rt.c"),
+            str(ROOT / "tests" / "runtime" / "concurrency_runtime_safety.c"),
+            "-o", str(harness),
+        ])
+        modes = ("basic", "nested", "cancel", "cancel_running", "stress",
+                 "event", "worker_fail", "channel", "par_ops", "matmul")
+        if rb.returncode == 0:
+            for mode in modes:
+                rr = run([str(harness), mode])
+                ok = rr.returncode == 0 and rr.stdout.strip() == f"concurrency-runtime-{mode}-ok"
+                print(f"{'PASS' if ok else 'FAIL'} concurrency runtime {mode}")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+        else:
+            print("FAIL concurrency runtime harness build")
+            failures += 1
+            print("  ", rb.stderr[:800])
+        tsan = td / "concurrency_runtime_safety_tsan"
+        rb = run([
+            "clang", "-O1", "-g", "-std=c11", "-DFLUX_RUNTIME_TEST", "-fsanitize=thread", "-pthread",
+            str(ROOT / "runtime" / "flux_rt.c"),
+            str(ROOT / "tests" / "runtime" / "concurrency_runtime_safety.c"),
+            "-o", str(tsan),
+        ])
+        if rb.returncode == 0:
+            env = dict(os.environ)
+            env["TSAN_OPTIONS"] = "halt_on_error=1 second_deadlock_stack=1"
+            for mode in modes:
+                rr = run([str(tsan), mode], env=env)
+                ok = rr.returncode == 0 and rr.stdout.strip() == f"concurrency-runtime-{mode}-ok"
+                print(f"{'PASS' if ok else 'FAIL'} concurrency runtime TSAN {mode}")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:800])
+        else:
+            print("SKIP concurrency runtime TSAN (thread sanitizer unavailable)")
+    for name, msg in (
+        ("par_bounds_fail.flux", "bounds check failed"),
+        ("par_matmul_len_fail.flux", "parallel matrix length mismatch"),
+        ("bad_channel_handle.flux", "invalid channel handle"),
+        ("bad_channel_closed.flux", "invalid or closed channel handle"),
+    ):
+        r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
+        ok = r.returncode != 0 and msg in r.stderr
+        print(f"{'PASS' if ok else 'FAIL'} runtime-fail {name}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'no diagnostic'}")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
     # Bounds-check elimination must actually remove proven checks while keeping
     # the checked fallback when its guard can be false.
     for name, _expected in (("bce_loop.flux", "10\n13\n16\n19\n22\n10\n20\n30\n40"), ("bce_offsets.flux", "35\n65\n110\n245\n575")):

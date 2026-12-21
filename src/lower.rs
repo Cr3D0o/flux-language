@@ -1364,6 +1364,9 @@ impl<'a> FnLower<'a> {
     }
 
     fn lower_for(&mut self, e: &Expr, start: &Expr, end: &Expr, body: &Block) -> Result<(), CompileError> {
+        if let Some(info) = self.checked.par_loops.get(&e.id).cloned() {
+            return self.lower_par_loop(&info, start, end);
+        }
         let sty = self.checked.expr_ty[&start.id].clone();
         let bid = *self.checked.for_binding.get(&e.id).ok_or_else(|| CompileError::new("internal error: missing for binding", e.span))?;
         let (so, sirty) = self.lower_scalar(start)?;
@@ -1660,6 +1663,120 @@ impl<'a> FnLower<'a> {
             Builtin::Threads => {
                 let v = self.extern_call("__flux_threads", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
                 Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            Builtin::Cancel => {
+                let tp = Self::as_place(self.lower_value(&args[0])?)?;
+                let handle = self.load(Operand::Val(tp.ptr), IrTy::Ptr);
+                self.extern_call("__flux_task_cancel", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            Builtin::ShutdownThreads => {
+                self.extern_call("__flux_pool_shutdown", vec![], IrTy::Unit, vec![], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            Builtin::ParSum => {
+                let (data, len, elem) = self.collection_ref_data(&args[0])?;
+                let (esz, _) = self.par_elem_layout(&elem);
+                let res = self
+                    .extern_call(
+                        "__flux_par_sum_whole",
+                        vec![IrTy::Ptr, IrTy::I64, IrTy::I64],
+                        IrTy::I64,
+                        vec![Operand::Val(data), len, Operand::int(esz as i128)],
+                        IrTy::I64,
+                    )
+                    .unwrap();
+                let irty = ir_scalar_ty(&ret_ty).ok_or_else(|| CompileError::new("internal error: par_sum return type", e.span))?;
+                let out = if irty == IrTy::I32 {
+                    self.cast(CastOp::Trunc, Operand::Val(res), IrTy::I64, IrTy::I32)
+                } else {
+                    Operand::Val(res)
+                };
+                Ok(Value::Scalar(out, irty))
+            }
+            Builtin::ParScale | Builtin::ParFill => {
+                let (data, len, elem) = self.collection_ref_data(&args[0])?;
+                let scalar = self.par_scalar_bits(&args[1], &elem)?;
+                let (esz, fl) = self.par_elem_layout(&elem);
+                let fname = if b == Builtin::ParScale { "__flux_par_scale_whole" } else { "__flux_par_fill_whole" };
+                self.extern_call(
+                    fname,
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(data), len, Operand::int(esz as i128), Operand::int(fl as i128), scalar],
+                    IrTy::Unit,
+                );
+                Ok(Value::Unit)
+            }
+            Builtin::ParAdd => {
+                let (dptr, dlen, delem) = self.collection_ref_data(&args[0])?;
+                let (aptr, alen, aelem) = self.collection_ref_data(&args[1])?;
+                let (bptr, blen, belem) = self.collection_ref_data(&args[2])?;
+                if aelem != delem || belem != delem {
+                    return Err(CompileError::new("internal error: par_add element type mismatch", e.span));
+                }
+                let (esz, fl) = self.par_elem_layout(&delem);
+                self.extern_call(
+                    "__flux_par_add_collections",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64],
+                    IrTy::Unit,
+                    vec![
+                        Operand::Val(dptr),
+                        dlen,
+                        Operand::Val(aptr),
+                        alen,
+                        Operand::Val(bptr),
+                        blen,
+                        Operand::int(esz as i128),
+                        Operand::int(fl as i128),
+                    ],
+                    IrTy::Unit,
+                );
+                Ok(Value::Unit)
+            }
+            Builtin::ParMatmul => {
+                let (cptr, clen, celem) = self.collection_ref_data(&args[0])?;
+                let (aptr, alen, aelem) = self.collection_ref_data(&args[1])?;
+                let (bptr, blen, belem) = self.collection_ref_data(&args[2])?;
+                if celem != Ty::F64 || aelem != Ty::F64 || belem != Ty::F64 {
+                    return Err(CompileError::new("internal error: par_matmul element type mismatch", e.span));
+                }
+                let nty = self.checked.expr_ty[&args[3].id].clone();
+                let (no, nirty) = self.lower_scalar(&args[3])?;
+                let n64 = self.to_index_i64(no, nirty, &nty);
+                self.extern_call(
+                    "__flux_par_matmul",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(cptr), clen, Operand::Val(aptr), alen, Operand::Val(bptr), blen, n64],
+                    IrTy::Unit,
+                );
+                Ok(Value::Unit)
+            }
+            Builtin::ChannelNew => {
+                let (cap, _) = self.lower_scalar(&args[0])?;
+                let h = self
+                    .extern_call("__flux_channel_new", vec![IrTy::I64], IrTy::I64, vec![cap], IrTy::I64)
+                    .unwrap();
+                Ok(Value::Scalar(Operand::Val(h), IrTy::I64))
+            }
+            Builtin::ChannelSend => {
+                let (h, _) = self.lower_scalar(&args[0])?;
+                let (v, _) = self.lower_scalar(&args[1])?;
+                self.extern_call("__flux_channel_send", vec![IrTy::I64, IrTy::I64], IrTy::Unit, vec![h, v], IrTy::Unit);
+                Ok(Value::Unit)
+            }
+            Builtin::ChannelRecv => {
+                let (h, _) = self.lower_scalar(&args[0])?;
+                let v = self
+                    .extern_call("__flux_channel_recv", vec![IrTy::I64], IrTy::I64, vec![h], IrTy::I64)
+                    .unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            Builtin::ChannelClose => {
+                let (h, _) = self.lower_scalar(&args[0])?;
+                self.extern_call("__flux_channel_close", vec![IrTy::I64], IrTy::Unit, vec![h], IrTy::Unit);
+                Ok(Value::Unit)
             }
         }
     }
@@ -2043,6 +2160,161 @@ impl<'a> FnLower<'a> {
                 Err(CompileError::new("internal error: gpu kernel builtin in host code", e.span))
             }
         }
+    }
+
+    fn binding_array_data(&mut self, bid: BindingId) -> Result<(Val, Operand, Ty), CompileError> {
+        let loc = self.binding_locs.get(&bid).cloned().ok_or_else(|| CompileError::new("internal error: missing array binding", Span::default()))?;
+        match &loc.ty {
+            Ty::Vec(elem) => {
+                let data = self.load(Operand::Val(loc.ptr), IrTy::Ptr);
+                let len = self.load_i64(loc.ptr, 8);
+                Ok((data, Operand::Val(len), (**elem).clone()))
+            }
+            Ty::Array(elem, n) => Ok((loc.ptr, Operand::int(*n as i128), (**elem).clone())),
+            _ => Err(CompileError::new("internal error: parallel loop target is not an array or Vec", Span::default())),
+        }
+    }
+
+    fn collection_ref_data(&mut self, arg: &Expr) -> Result<(Val, Operand, Ty), CompileError> {
+        let aty = self.checked.expr_ty.get(&arg.id).cloned().unwrap_or(Ty::Unit);
+        let Ty::Ref(inner, _) = aty else {
+            return Err(CompileError::new("internal error: parallel builtin argument is not a reference", arg.span));
+        };
+        let (op, _) = self.lower_scalar(arg)?;
+        let ptr = match op {
+            Operand::Val(v) => v,
+            _ => return Err(CompileError::new("internal error: collection reference is not a pointer", arg.span)),
+        };
+        match &*inner {
+            Ty::Vec(elem) => {
+                let data = self.load(Operand::Val(ptr), IrTy::Ptr);
+                let len = self.load_i64(ptr, 8);
+                Ok((data, Operand::Val(len), (**elem).clone()))
+            }
+            Ty::Array(elem, n) => Ok((ptr, Operand::int(*n as i128), (**elem).clone())),
+            _ => Err(CompileError::new("internal error: parallel builtin argument is not a Vec or array", arg.span)),
+        }
+    }
+
+    fn par_elem_layout(&self, elem: &Ty) -> (u64, u64) {
+        let esz = size_of(elem, &self.checked.structs);
+        let fl = if matches!(elem, Ty::F32 | Ty::F64) { 1u64 } else { 0u64 };
+        (esz, fl)
+    }
+
+    fn par_scalar_bits(&mut self, expr: &Expr, elem: &Ty) -> Result<Operand, CompileError> {
+        let (op, irty) = self.lower_scalar(expr)?;
+        Ok(self.encode_slot_i64(op, irty, elem, true))
+    }
+
+    fn lower_par_loop(&mut self, info: &ParLoopInfo, start: &Expr, end: &Expr) -> Result<(), CompileError> {
+        let sty = self.checked.expr_ty[&start.id].clone();
+        let (so, sirty) = self.lower_scalar(start)?;
+        let start64 = self.to_index_i64(so, sirty, &sty);
+        let (eo, eirty) = self.lower_scalar(end)?;
+        let end64 = self.to_index_i64(eo, eirty, &sty);
+        let flags = if sty.is_signed_int() { 1i128 } else { 0i128 };
+        match &info.kind {
+            ParLoopKind::Sum { acc, array, elem_ty } => {
+                let (data, len, elem) = self.binding_array_data(*array)?;
+                if elem != *elem_ty {
+                    return Err(CompileError::new("internal error: parallel sum element type mismatch", Span::default()));
+                }
+                let (esz, _) = self.par_elem_layout(&elem);
+                let sum = self
+                    .extern_call(
+                        "__flux_par_sum_range",
+                        vec![IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64],
+                        IrTy::I64,
+                        vec![
+                            Operand::Val(data),
+                            start64,
+                            end64,
+                            len,
+                            Operand::int(esz as i128),
+                            Operand::int(flags),
+                        ],
+                        IrTy::I64,
+                    )
+                    .unwrap();
+                let loc = self.binding_locs.get(acc).cloned().ok_or_else(|| CompileError::new("internal error: missing accumulator binding", Span::default()))?;
+                let irty = ir_scalar_ty(&loc.ty).ok_or_else(|| CompileError::new("internal error: accumulator is not scalar", Span::default()))?;
+                let sum_op = if irty == IrTy::I32 {
+                    self.cast(CastOp::Trunc, Operand::Val(sum), IrTy::I64, IrTy::I32)
+                } else {
+                    Operand::Val(sum)
+                };
+                let old = self.load(Operand::Val(loc.ptr), irty);
+                let new = self.bin(IrBinOp::Add, Operand::Val(old), sum_op, irty);
+                self.store(Operand::Val(loc.ptr), new, irty);
+            }
+            ParLoopKind::MapScalar { dst, src, elem_ty, op, scalar } => {
+                let (dptr, dlen, delem) = self.binding_array_data(*dst)?;
+                if delem != *elem_ty {
+                    return Err(CompileError::new("internal error: parallel map element type mismatch", Span::default()));
+                }
+                let (sptr, slen) = if dst == src {
+                    (dptr, dlen.clone())
+                } else {
+                    let (sp, sl, se) = self.binding_array_data(*src)?;
+                    if se != delem {
+                        return Err(CompileError::new("internal error: parallel map source type mismatch", Span::default()));
+                    }
+                    (sp, sl)
+                };
+                let scalar_bits = self.par_scalar_bits(scalar, &delem)?;
+                let (esz, fl) = self.par_elem_layout(&delem);
+                self.extern_call(
+                    "__flux_par_map_scalar",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64],
+                    IrTy::Unit,
+                    vec![
+                        Operand::Val(dptr),
+                        dlen,
+                        Operand::Val(sptr),
+                        slen,
+                        start64,
+                        end64,
+                        Operand::int(esz as i128),
+                        Operand::int(fl as i128),
+                        Operand::int(*op as i128),
+                        scalar_bits,
+                        Operand::int(flags),
+                    ],
+                    IrTy::Unit,
+                );
+            }
+            ParLoopKind::Map2 { dst, a, b, elem_ty, op } => {
+                let (dptr, dlen, delem) = self.binding_array_data(*dst)?;
+                let (aptr, alen, aelem) = self.binding_array_data(*a)?;
+                let (bptr, blen, belem) = self.binding_array_data(*b)?;
+                if delem != *elem_ty || aelem != *elem_ty || belem != *elem_ty {
+                    return Err(CompileError::new("internal error: parallel map element type mismatch", Span::default()));
+                }
+                let (esz, fl) = self.par_elem_layout(&delem);
+                self.extern_call(
+                    "__flux_par_map2",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64],
+                    IrTy::Unit,
+                    vec![
+                        Operand::Val(dptr),
+                        dlen,
+                        Operand::Val(aptr),
+                        alen,
+                        Operand::Val(bptr),
+                        blen,
+                        start64,
+                        end64,
+                        Operand::int(esz as i128),
+                        Operand::int(fl as i128),
+                        Operand::int(*op as i128),
+                        Operand::int(flags),
+                    ],
+                    IrTy::Unit,
+                );
+            }
+        }
+        Ok(())
     }
 
     fn lower_spawn(&mut self, e: &Expr, inner: &Expr) -> Result<Value, CompileError> {

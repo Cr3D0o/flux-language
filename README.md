@@ -32,7 +32,8 @@ FLUX is **not** a wrapper around Rust, a Rust transpiler, or a modified Rust com
 | Borrow checker: lexical loans, double-mutable-borrow and mutate-while-borrowed errors | Implemented and tested; intentionally conservative |
 | Memory safety: bounds checks, division/remainder guards, shift-count guards, GPU host read/write bounds and allocation-overflow checks, raw pointers only via `unsafe` | Implemented and tested |
 | `unsafe { ... }`, `ptr_read`, `ptr_write`, `extern "C"` calls | Implemented and tested |
-| `spawn`/`join`, `threads()`, `time_ns()` with a work-stealing pthread pool | Implemented and tested |
+| `spawn`/`join`, `cancel`, `threads()`, `shutdown_threads()`, `time_ns()` | Implemented and tested; fixed-capacity Chase-Lev work-stealing deques, global overflow queue, lock-free job state, striped join waiters, TLS job cache |
+| Concurrency and parallel execution (Part 4) | Auto-parallel canonical loops, `par_sum`, `par_scale`, `par_fill`, `par_add`, `par_matmul`, bounded `i64` channels, cancellation, pool shutdown/restart, runtime completion events; see below |
 | GPU kernels (`gpu fn`), `gpu.alloc::<T>`, `gpu.launch`, `gpu.launch_threads`, `gpu.read`, `gpu.write`, `gpu.sync`, `gpu.available`, `gpu.thread_id`, `gpu.local_id`, `gpu.group_id`, `gpu.group_size`, `gpu.barrier`, `gpu.threadgroup::<T>(len)`, `gpu.last_gpu_ns` | Implemented and tested on the real Apple M3 GPU via Metal; elements `f32` and `i32` only; host read/write/fill bounds, alloc overflow, explicit launch grid/group and stale handles are checked |
 | GPU codegen and runtime optimisations | Part 3: MSL guard batching/CSE and lexical bounds-fact elimination, threadgroup shared memory, explicit/automatic threadgroup sizing, reused compute encoder, runtime-filled hidden lengths, pipeline caching, bounded buffer cache; measured against native Metal, C, C++ and Rust below |
 | Benchmarks against Rust, C, C++ and native Metal | Implemented; measured results below |
@@ -68,6 +69,7 @@ Run the tests and benchmarks:
 ```sh
 python3 tests/run.py        # examples, opt0-vs-opt2, runtime and compile-fail safety tests
 python3 benchmarks/run.py   # builds and times FLUX, Rust, C, C++ CPU versions
+python3 benchmarks/concurrency/run.py --rebuild  # Part 4 concurrency suite: FLUX, C, C++, Rust
 python3 benchmarks/gpu/run.py --trials 3   # GPU suite: FLUX, native Metal, C, C++, Rust
 ./target/release/fluxc run benchmarks/gpu_bandwidth.flux
 ./target/release/fluxc run benchmarks/gpu_alloc.flux
@@ -107,7 +109,7 @@ See [examples/](examples/) for working programs, including [`gpu_add.flux`](exam
 
 ## Benchmarks (measured on this machine)
 
-Machine: Apple M3, 8 GB unified memory, 8 CPU cores (4P + 4E), 10-core GPU, macOS 27.2.0 (Darwin 27.2.0), `rustc 1.100.1`, Apple `clang 21.0.0`. FLUX and Rust were built with `-O2`-class optimization; C/C++ with `clang -O2`. The latest run is the Part 2 memory pass (`benchmarks/results/latest.json`); Part 1 CPU results are preserved at `benchmarks/results/part1.json`, and the pre-optimisation memory baseline at `benchmarks/results/part2_baseline.json`. Each timing is the median of 5 or 7 process runs after one warm-up; all variants print the same verified output. Memory figures come from a macOS interposer over process-wide `malloc`/`realloc` and libc `memcpy`/`memmove` and include startup allocations (about 55 for a CPU-only program). Full data, definitions and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Machine: Apple M3, 8 GB unified memory, 8 CPU cores (4P + 4E), 10-core GPU, macOS 27.2.0 (Darwin 27.2.0), `rustc 1.100.1`, Apple `clang 21.0.0`. FLUX and Rust were built with `-O2`-class optimization; C/C++ with `clang -O2`. The original CPU/memory suite is in `benchmarks/results/latest.json` (Part 1 at `part1.json`, pre-Part-2 baseline at `part2_baseline.json`); the Part 4 concurrency suite is in `benchmarks/results/concurrency_part4.json`, with pre-change baseline at `part4_baseline.json` and old-vs-new runtime scheduler comparison at `concurrency_part4_scheduler_baseline.json`. Each timing is the median of 5 or 7 process runs after one warm-up; all variants print the same verified output. Memory figures come from a macOS interposer over process-wide `malloc`/`realloc` and libc `memcpy`/`memmove` and include startup allocations (about 55 for a CPU-only program). Full data, definitions and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 Median wall time (lower is better):
 
@@ -171,6 +173,26 @@ Real GPU result on the same machine: `examples/gpu_add.flux` computes float vect
 
 Measured findings: FLUX fuses scale+bias into one affine kernel for a **2.01×** wall-time reduction vs the unfused two-kernel sequence (native 2.00×; fused and unfused outputs both verified); batching four independent 2M-element adds per batch (10 batches) cuts wall time **1.75×** by medians vs sync-per-kernel (native 1.49×); 4×4 register blocking gives 4.07 ms GPU vs 13.91 ms for the 16×16 shared-memory tile with the same checksum; naive matmul probes show **1.83×** faster MSL from Part 2 to Part 3 guard batching/CSE alone (37.16 → 20.33 ms), and the explicit-grid 4×4 kernel reaches 4.77 ms wall. GPU utilization is 0.93–0.99 on sustained single workloads (`gpu_ms / wall_ms`, command-buffer active fraction; 0.80 for `multi`), encode overhead is 0.026–0.159 ms per timed batch of 4–20 launches, and peak RSS/setup are reported separately. Native Metal remains faster on `image` (4.9× wall) and `matmul` (1.9× wall); closing that gap needs broader GPU bounds/vector codegen, not fewer checks. Tests pass with **0 failures**, including `gpu_kernel_features.flux`, `gpu_div_guard_order.flux`, threadgroup compile-fail checks, and runtime safety tests for allocation overflow, invalid/stale launch handles, bad grid/group, hidden-length launch, repeated execution, churn and GPU timing (`benchmarks/results/gpu_part3_baseline_probes.json` preserves the before/after probe data).
 
+### Part 4 concurrency pass (December 21, 2026)
+
+The runtime scheduler now uses per-worker bounded Chase-Lev lock-free deques (LIFO local push/pop, FIFO stealing), a mutex-protected overflow global queue only on overflow, cache-line-padded workers, lock-free job state, 64 padded join wait-stripes (no per-job mutex/condvar), idle-worker rescan and wake heuristics, and a bounded 32-entry thread-local cache for small task blocks. `FLUX_THREADS` selects 1..32 workers (default logical CPU count); `shutdown_threads()` joins workers and a later spawn restarts the pool. Worker creation failures fall back cleanly (including to inline execution with zero workers). On Linux, `FLUX_AFFINITY=1` optionally pins workers; macOS exposes no public affinity API, so migration is reduced by local LIFO queues instead.
+
+The compiler detects canonical innermost numeric loops (`acc += a[i]` integer reduction, scalar map, in-place maps, two-array maps and scalar maps) and lowers them to dynamically chunked runtime loops (threshold 32,768 elements, 16,384-element chunks, atomic chunk counter, worker-count tasks). Explicit builtins `par_sum`, `par_scale`, `par_fill`, `par_add` and `par_matmul` cover integer/float numeric arrays and `Vec`s; `par_matmul` is `f64` with exact `n*n` lengths and borrow-checked non-aliasing. Small inputs or one worker take the sequential path. Bounded MPMC channels carry `i64` values (maximum 64 live slots, generation-tagged handles, atomic slot-reference fast path, close wakes waiters and rejects further use). Runtime completion events (`__flux_completion_new/signal/wait/free`) are ready for future CPU/GPU dependencies; the Metal backend was not rewritten.
+
+Part 4 concurrency suite (`python3 benchmarks/concurrency/run.py --rebuild`, median wall ms, 8 threads; full small/large × 1/2/4/8-core data, CPU %, switches and RSS in `benchmarks/results/concurrency_part4.json`):
+
+| Workload (large) | FLUX 8t | C 8t | C++ 8t | Rust 8t | FLUX 1t → 8t | FLUX CPU 8t |
+|---|---:|---:|---:|---:|---:|---:|
+| `matrix` 512×512 f64 | 7.63 | 7.47 | 8.12 | 7.52 | 23.14 → 7.63 ms (3.03×) | 396% |
+| `array` 2M f64 × 2 maps × 4 passes | 12.60 | 9.23 | 10.33 | 9.64 | 16.48 → 12.60 ms (1.31×) | 287% |
+| `reduce` 8M i64 × 16 | 20.35 | 17.07 | 19.23 | 17.64 | 28.56 → 20.35 ms (1.40×) | 423% |
+| `nested` depth-11 binary tree | 3.44 | 122.68 | 148.59 | 147.29 | 13.19 → 3.44 ms (3.83×) | 278% |
+| `steal` 8×128 branches | 3.21 | 8.74 | 8.86 | 12.12 | 7.85 → 3.21 ms (2.45×) | 128% |
+| `producer_consumer` 2P/2C, 100k items each | 15.49 | 14.32 | 18.78 | 16.05 | 17.41 (4t) → 15.49 ms | 243% |
+| `memory` 4M f64 × 8 passes | 11.54 | 8.30 | 8.88 | 8.14 | 17.60 → 11.54 ms (1.52×) | 341% |
+
+Small workloads at 8 threads are startup-bound (FLUX 2.36–2.99 ms; nested 2.51 ms vs 127–150 ms for per-node OS threads). Same-source old-runtime (`7ac6f0c`) → Part 4 runtime medians: `nested` 3.97 → 3.52 ms (1.13×), `steal` 4.38 → 2.84 ms (1.54×), sequential spawn/join `spawn_many` 60.07 → 22.86 ms at 8 threads (2.63×) and 52.44 → 7.21 ms at 1 thread (7.27×), `par_sum` 7.98 → 7.98 ms (tie within noise). FLUX is at parity on matrix, faster than C/C++/Rust on nested and stealing and competitive on producer-consumer, while array, reduce and memory loops remain 15–42% slower than the best C/Rust loop because each separate parallel region pays job dispatch and join cost; context switches are far lower on nested (84 vs 13,540–14,955) and steal (71 vs 2,439–2,707). No claim is made that FLUX wins all workloads. `python3 tests/run.py` reports **107 PASS, 0 failures**, including 11-mode runtime safety harness under normal, ThreadSanitizer and ASan/UBSan builds, concurrency compile-fail/runtime-fail tests and existing GPU checks.
+
 ## Repository layout
 
 ```text
@@ -178,7 +200,7 @@ src/            fluxc compiler (lexer, parser, sema, borrow, IR, opt, LLVM and M
 runtime/        C runtime (flux_rt.c) and Objective-C Metal bridge (flux_metal.m)
 examples/       working FLUX programs
 tests/          example runner, opt0-vs-opt2 checks, runtime-fail/GPU tests, compile-fail safety tests
-benchmarks/     FLUX/Rust/C/C++ CPU benchmark sources/results; benchmarks/gpu/ has the Part 3 GPU suite (FLUX, native Metal, C, C++, Rust)
+benchmarks/     FLUX/Rust/C/C++ CPU benchmark sources/results; benchmarks/concurrency/ has the Part 4 concurrency suite; benchmarks/gpu/ has the Part 3 GPU suite (FLUX, native Metal, C, C++, Rust)
 docs/           language, architecture, GPU, benchmarks, and roadmap documentation
 ```
 

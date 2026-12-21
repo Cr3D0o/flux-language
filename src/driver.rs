@@ -43,10 +43,14 @@ pub fn compile_source(src: &str, opt_level: u32) -> Result<CompileOutput, Compil
     opt::optimize_module(&mut module, opt_level);
     opt::check_module(&module).map_err(|m| CompileError::new(format!("internal verifier error: {m}"), crate::diag::Span::default()))?;
     let llvm = llvm::emit_llvm(&module, host_triple());
+    let mut stats = module.opt_stats.clone();
+    if !checked.par_loops.is_empty() {
+        stats.push(("auto-parallel loops".into(), checked.par_loops.len() as u64));
+    }
     Ok(CompileOutput {
         llvm,
         msl,
-        stats: module.opt_stats.clone(),
+        stats,
         function_count: module.functions.len(),
     })
 }

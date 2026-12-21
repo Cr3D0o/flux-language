@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -275,281 +276,1108 @@ int64_t __flux_time_ns(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Task handles and work-stealing scheduler
+// Task handles, parallel execution and work-stealing scheduler
 // ---------------------------------------------------------------------------
 
 typedef void (*FluxTaskEntry)(const void *args, void *result);
 
+#define FLUX_DEQUE_CAP 4096u
+#define FLUX_MAX_WORKERS 32
+#define FLUX_JOB_INLINE_ARGS 64u
+#define FLUX_JOB_INLINE_RESULT 8u
+#define FLUX_JOB_TLS_CACHE 32
+#define FLUX_PAR_MIN_ELEMS 32768u
+#define FLUX_PAR_CHUNK_ELEMS 16384u
+#define FLUX_CACHELINE 64
+
 typedef struct FluxJob {
     FluxTaskEntry entry;
-    void *args;
-    size_t args_size;
+    unsigned char *args;
     void *result;
+    size_t args_size;
     size_t result_size;
-    atomic_int state; // 0 = pending, 1 = running, 2 = done
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    _Atomic int state;      // 0 = pending, 1 = running, 2 = done
+    _Atomic int cancelled;
+    _Atomic int waiter;
     struct FluxJob *next;
+    int heap_alloc;
+    _Alignas(8) unsigned char inline_payload[FLUX_JOB_INLINE_ARGS + FLUX_JOB_INLINE_RESULT];
 } FluxJob;
 
-// Task slots hold 8-byte scalars and the payload starts after the struct.
 _Static_assert(_Alignof(FluxJob) <= 8, "FluxJob alignment must fit 8-byte task slots");
-_Static_assert(sizeof(FluxJob) % 8 == 0, "FluxJob size must keep the payload 8-byte aligned");
+_Static_assert(sizeof(FluxJob) % 8 == 0, "FluxJob size must keep payloads 8-byte aligned");
+_Static_assert(offsetof(FluxJob, inline_payload) % 8 == 0, "inline task payload must be 8-byte aligned");
 
-#define FLUX_DEQUE_CAP 1024
-#define FLUX_MAX_WORKERS 16
+// Small task blocks are recycled through a bounded thread-local cache. The
+// cache needs no locks, so workers and joiners never contend for task memory;
+// overflow blocks return to libc's per-thread allocator. Large payloads keep
+// one malloc/free pair.
+static _Thread_local FluxJob *tls_job_cache = NULL;
+static _Thread_local int tls_job_cache_count = 0;
+
+static void flush_tls_job_cache(void) {
+    while (tls_job_cache) {
+        FluxJob *j = tls_job_cache;
+        tls_job_cache = j->next;
+        free(j);
+    }
+    tls_job_cache_count = 0;
+}
+
+static FluxJob *job_pool_alloc_small(void) {
+    if (tls_job_cache) {
+        FluxJob *j = tls_job_cache;
+        tls_job_cache = j->next;
+        tls_job_cache_count--;
+        return j;
+    }
+    return (FluxJob *)malloc(sizeof(FluxJob));
+}
+
+static void job_release(FluxJob *job) {
+    if (job->heap_alloc) {
+        free(job);
+        return;
+    }
+    if (tls_job_cache_count < FLUX_JOB_TLS_CACHE) {
+        job->next = tls_job_cache;
+        tls_job_cache = job;
+        tls_job_cache_count++;
+        return;
+    }
+    free(job);
+}
+
+static FluxJob *job_create(FluxTaskEntry entry, const void *args, size_t args_size, size_t result_size) {
+    if (args_size > UINT64_MAX - 7) __flux_panic("out of memory for task");
+    size_t aligned_args = (args_size + 7u) & ~(size_t)7u;
+    size_t result_bytes = result_size ? result_size : 1u;
+    if (aligned_args > UINT64_MAX - sizeof(FluxJob) ||
+        result_bytes > UINT64_MAX - sizeof(FluxJob) - aligned_args) {
+        __flux_panic("out of memory for task");
+    }
+    size_t total = aligned_args + result_bytes;
+    FluxJob *job;
+    int heap = 0;
+    unsigned char *payload;
+    if (total <= sizeof(job->inline_payload)) {
+        job = job_pool_alloc_small();
+        if (!job) __flux_panic("out of memory for task");
+        payload = job->inline_payload;
+    } else {
+        size_t bytes = sizeof(FluxJob) + total;
+        job = (FluxJob *)malloc(bytes);
+        if (!job) __flux_panic("out of memory for task");
+        heap = 1;
+        payload = (unsigned char *)(job + 1);
+    }
+    job->entry = entry;
+    job->args_size = args_size;
+    job->result_size = result_size;
+    job->args = args_size ? payload : NULL;
+    job->result = payload + aligned_args;
+    job->next = NULL;
+    job->heap_alloc = heap;
+    atomic_init(&job->state, 0);
+    atomic_init(&job->cancelled, 0);
+    atomic_init(&job->waiter, 0);
+    if (args_size) memcpy(job->args, args, args_size);
+    return job;
+}
+
+// Separate lock stripes keep idle-worker wakeups, global queue access and
+// completion waiting independent. Per-task mutexes and condition variables are
+// gone: only a join that actually sleeps touches the completion lock.
+static pthread_mutex_t g_pool_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_global_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_idle_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_idle_cv = PTHREAD_COND_INITIALIZER;
+#define FLUX_JOIN_STRIPES 64
+
+typedef struct FluxJoinStripe {
+    _Alignas(FLUX_CACHELINE) pthread_mutex_t mu;
+    pthread_cond_t cv;
+} FluxJoinStripe;
+
+static pthread_once_t g_join_once = PTHREAD_ONCE_INIT;
+static FluxJoinStripe g_join_stripes[FLUX_JOIN_STRIPES];
+static pthread_mutex_t g_completion_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_completion_cv = PTHREAD_COND_INITIALIZER;
+
+static void join_stripes_init(void) {
+    for (int i = 0; i < FLUX_JOIN_STRIPES; i++) {
+        pthread_mutex_init(&g_join_stripes[i].mu, NULL);
+        pthread_cond_init(&g_join_stripes[i].cv, NULL);
+    }
+}
+
+static FluxJoinStripe *join_stripe_for(const FluxJob *job) {
+    pthread_once(&g_join_once, join_stripes_init);
+    uintptr_t h = ((uintptr_t)job >> 4) ^ ((uintptr_t)job >> 12);
+    return &g_join_stripes[h & (FLUX_JOIN_STRIPES - 1u)];
+}
 
 typedef struct FluxWorker {
+    _Alignas(FLUX_CACHELINE) _Atomic uint64_t top;
+    _Alignas(FLUX_CACHELINE) _Atomic uint64_t bottom;
+    _Alignas(FLUX_CACHELINE)     FluxJob *ring[FLUX_DEQUE_CAP];
     pthread_t thread;
-    FluxJob *ring[FLUX_DEQUE_CAP];
-    uint64_t top;
-    uint64_t bottom;
-    pthread_mutex_t mu;
     int index;
+    uint64_t rng;
+    uint32_t spawn_tick;
 } FluxWorker;
 
 typedef struct FluxPool {
     FluxWorker workers[FLUX_MAX_WORKERS];
-    int worker_count;
-    pthread_mutex_t global_mu;
-    pthread_cond_t global_cv;
+    _Atomic int worker_count;
+    _Atomic int initialized;
     FluxJob *global_head;
     FluxJob *global_tail;
-    int initialized;
-    int idle;
 } FluxPool;
 
 static FluxPool g_pool;
-static pthread_mutex_t g_pool_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_global_queued = 0;
+static _Atomic int g_idle_count = 0;
+static _Atomic int g_shutdown = 0;
 static _Thread_local FluxWorker *tls_worker = NULL;
+
+#ifdef FLUX_RUNTIME_TEST
+static int g_test_fail_create_after = -1;
+void __flux_test_fail_create_after(int count) {
+    pthread_mutex_lock(&g_pool_init_mu);
+    g_test_fail_create_after = count;
+    pthread_mutex_unlock(&g_pool_init_mu);
+}
+#endif
 
 static void pool_init(void);
 
-static void dequeue_push(FluxWorker *w, FluxJob *job) {
-    pthread_mutex_lock(&w->mu);
-    if (w->bottom - w->top >= FLUX_DEQUE_CAP) {
-        pthread_mutex_unlock(&w->mu);
-        pthread_mutex_lock(&g_pool.global_mu);
-        job->next = NULL;
-        if (g_pool.global_tail) g_pool.global_tail->next = job;
-        else g_pool.global_head = job;
-        g_pool.global_tail = job;
-        pthread_cond_signal(&g_pool.global_cv);
-        pthread_mutex_unlock(&g_pool.global_mu);
-        return;
-    }
-    w->ring[w->bottom % FLUX_DEQUE_CAP] = job;
-    w->bottom++;
-    pthread_mutex_unlock(&w->mu);
+// Chase-Lev deque: the owner pushes/pops at the bottom in LIFO order, and
+// stealers take from the top in FIFO order. Ring capacity is a power of two.
+static int deque_push(FluxWorker *w, FluxJob *job) {
+    uint64_t b = atomic_load_explicit(&w->bottom, memory_order_relaxed);
+    uint64_t t = atomic_load_explicit(&w->top, memory_order_acquire);
+    if (b < t || b - t >= FLUX_DEQUE_CAP) return 0;
+    w->ring[b & (FLUX_DEQUE_CAP - 1u)] = job;
+    // seq_cst publishes the push against the idle-worker work scan protocol.
+    atomic_store_explicit(&w->bottom, b + 1u, memory_order_seq_cst);
+    return (int)(b - t + 1u);
 }
 
-static FluxJob *dequeue_pop(FluxWorker *w) {
-    pthread_mutex_lock(&w->mu);
-    if (w->bottom == w->top) {
-        pthread_mutex_unlock(&w->mu);
+static FluxJob *deque_pop(FluxWorker *w) {
+    uint64_t b = atomic_load_explicit(&w->bottom, memory_order_relaxed);
+    if (b == 0) return NULL;
+    uint64_t t = atomic_load_explicit(&w->top, memory_order_acquire);
+    if (t >= b) return NULL;
+    b--;
+    atomic_store_explicit(&w->bottom, b, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    t = atomic_load_explicit(&w->top, memory_order_relaxed);
+    if (t <= b) {
+        FluxJob *job = w->ring[b & (FLUX_DEQUE_CAP - 1u)];
+        if (t == b) {
+            if (!atomic_compare_exchange_strong_explicit(
+                    &w->top, &t, t + 1u,
+                    memory_order_seq_cst, memory_order_relaxed)) {
+                atomic_store_explicit(&w->bottom, b + 1u, memory_order_relaxed);
+                return NULL;
+            }
+            // Advance bottom with top after popping the last element so the
+            // deque returns to top == bottom (not bottom < top) when empty.
+            atomic_store_explicit(&w->bottom, b + 1u, memory_order_relaxed);
+        }
+        return job;
+    }
+    atomic_store_explicit(&w->bottom, b + 1u, memory_order_relaxed);
+    return NULL;
+}
+
+static FluxJob *deque_steal(FluxWorker *w) {
+    uint64_t t = atomic_load_explicit(&w->top, memory_order_acquire);
+    atomic_thread_fence(memory_order_seq_cst);
+    uint64_t b = atomic_load_explicit(&w->bottom, memory_order_acquire);
+    if (t >= b) return NULL;
+    FluxJob *job = w->ring[t & (FLUX_DEQUE_CAP - 1u)];
+    if (!atomic_compare_exchange_strong_explicit(
+            &w->top, &t, t + 1u,
+            memory_order_seq_cst, memory_order_acquire)) {
         return NULL;
     }
-    w->bottom--;
-    FluxJob *job = w->ring[w->bottom % FLUX_DEQUE_CAP];
-    pthread_mutex_unlock(&w->mu);
     return job;
 }
 
-static FluxJob *dequeue_steal(FluxWorker *w) {
-    pthread_mutex_lock(&w->mu);
-    if (w->bottom == w->top) {
-        pthread_mutex_unlock(&w->mu);
-        return NULL;
-    }
-    FluxJob *job = w->ring[w->top % FLUX_DEQUE_CAP];
-    w->top++;
-    pthread_mutex_unlock(&w->mu);
-    return job;
+static void global_push_locked(FluxJob *job) {
+    job->next = NULL;
+    if (g_pool.global_tail) g_pool.global_tail->next = job;
+    else g_pool.global_head = job;
+    g_pool.global_tail = job;
+    atomic_fetch_add_explicit(&g_global_queued, 1, memory_order_release);
 }
 
 static FluxJob *global_pop(void) {
-    pthread_mutex_lock(&g_pool.global_mu);
+    if (atomic_load_explicit(&g_global_queued, memory_order_acquire) == 0) return NULL;
+    pthread_mutex_lock(&g_global_mu);
     FluxJob *job = g_pool.global_head;
     if (job) {
         g_pool.global_head = job->next;
         if (!g_pool.global_head) g_pool.global_tail = NULL;
         job->next = NULL;
+        atomic_fetch_sub_explicit(&g_global_queued, 1, memory_order_release);
     }
-    pthread_mutex_unlock(&g_pool.global_mu);
+    pthread_mutex_unlock(&g_global_mu);
     return job;
 }
 
-static void execute_job(FluxJob *job) {
-    atomic_store_explicit(&job->state, 1, memory_order_release);
-    job->entry(job->args, job->result);
-    pthread_mutex_lock(&job->mu);
-    atomic_store_explicit(&job->state, 2, memory_order_release);
-    pthread_cond_signal(&job->cv);
-    pthread_mutex_unlock(&job->mu);
+static void wake_idle(int count) {
+    if (count <= 0) return;
+    if (atomic_load_explicit(&g_idle_count, memory_order_seq_cst) == 0) return;
+    pthread_mutex_lock(&g_idle_mu);
+    for (int i = 0; i < count; i++) {
+        if (atomic_load_explicit(&g_idle_count, memory_order_relaxed) == 0) break;
+        pthread_cond_signal(&g_idle_cv);
+    }
+    pthread_mutex_unlock(&g_idle_mu);
 }
 
-static FluxJob *worker_find_job(FluxWorker *self) {
-    FluxJob *job = dequeue_pop(self);
-    if (job) return job;
-    for (int i = 0; i < g_pool.worker_count; i++) {
-        if (&g_pool.workers[i] == self) continue;
-        job = dequeue_steal(&g_pool.workers[i]);
+static FluxJob *find_job(FluxWorker *self) {
+    if (self) {
+        FluxJob *job = deque_pop(self);
         if (job) return job;
     }
+    int n = g_pool.worker_count;
+    if (n > 1) {
+        int start = 0;
+        if (self) start = (int)(self->rng++ % (uint64_t)n);
+        for (int k = 0; k < n; k++) {
+            int idx = (start + k) % n;
+            FluxWorker *v = &g_pool.workers[idx];
+            if (v == self) continue;
+            FluxJob *job = deque_steal(v);
+            if (job) return job;
+        }
+    }
     return global_pop();
+}
+
+// Completion protocol: the completer reads the waiter flag before the final
+// state store so it never touches the job after publishing completion. A
+// waiter that races with that load uses a short timed wait and rechecks state,
+// so a missed wakeup can add one short timeout but can never deadlock. This
+// also means a fast join can free the job immediately after observing state 2.
+static void job_complete(FluxJob *job) {
+    int notify = atomic_load_explicit(&job->waiter, memory_order_acquire);
+    atomic_store_explicit(&job->state, 2, memory_order_release);
+    if (notify) {
+        FluxJoinStripe *stripe = join_stripe_for(job);
+        pthread_mutex_lock(&stripe->mu);
+        pthread_cond_broadcast(&stripe->cv);
+        pthread_mutex_unlock(&stripe->mu);
+    }
+}
+
+static void execute_job(FluxJob *job) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &job->state, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return;
+    }
+    if (atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
+        job_complete(job);
+        return;
+    }
+    job->entry(job->args, job->result);
+    job_complete(job);
+}
+
+static void join_job(FluxJob *job, void *result_out) {
+    FluxWorker *self = tls_worker;
+    if (!job) return;
+    for (;;) {
+        if (atomic_load_explicit(&job->state, memory_order_acquire) == 2) break;
+        // Pool workers always help. A non-worker host thread helps only when
+        // little global work is queued: this keeps sequential spawn/join
+        // fast without pulling a whole parallel tree onto the host thread.
+        if (self || atomic_load_explicit(&g_global_queued, memory_order_acquire) <= 1) {
+            FluxJob *other = find_job(self);
+            if (other) {
+                execute_job(other);
+                continue;
+            }
+        }
+        atomic_store_explicit(&job->waiter, 1, memory_order_release);
+        FluxJoinStripe *stripe = join_stripe_for(job);
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 200000L; // 200 microseconds
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_mutex_lock(&stripe->mu);
+        if (atomic_load_explicit(&job->state, memory_order_acquire) != 2) {
+            pthread_cond_timedwait(&stripe->cv, &stripe->mu, &ts);
+        }
+        pthread_mutex_unlock(&stripe->mu);
+    }
+    if (result_out && job->result_size) memcpy(result_out, job->result, job->result_size);
+    job_release(job);
 }
 
 static void *worker_main(void *arg) {
     FluxWorker *self = (FluxWorker *)arg;
     tls_worker = self;
     for (;;) {
-        FluxJob *job = worker_find_job(self);
+        FluxJob *job = find_job(self);
         if (job) {
             execute_job(job);
             continue;
         }
-        pthread_mutex_lock(&g_pool.global_mu);
-        g_pool.idle++;
-        // Re-check under the lock to avoid a lost wakeup.
-        while (!g_pool.global_head) {
-            int woke = 0;
-            for (int i = 0; i < g_pool.worker_count; i++) {
-                FluxWorker *w = &g_pool.workers[i];
-                pthread_mutex_lock(&w->mu);
-                int nonempty = w->bottom != w->top;
-                pthread_mutex_unlock(&w->mu);
-                if (nonempty) { woke = 1; break; }
-            }
-            if (woke) break;
-            pthread_cond_wait(&g_pool.global_cv, &g_pool.global_mu);
+        if (atomic_load_explicit(&g_shutdown, memory_order_acquire)) break;
+        pthread_mutex_lock(&g_idle_mu);
+        if (atomic_load_explicit(&g_shutdown, memory_order_acquire)) {
+            pthread_mutex_unlock(&g_idle_mu);
+            break;
         }
-        g_pool.idle--;
-        pthread_mutex_unlock(&g_pool.global_mu);
+        atomic_fetch_add_explicit(&g_idle_count, 1, memory_order_seq_cst);
+        // Re-scan the queues while holding idle_mu. This replaces a global
+        // per-job queued counter on the hot path; a spawn before this scan
+        // either increments idle_count (and wakes us) or is visible through
+        // the seq_cst deque bottom/global queue publication.
+        int have_work = 0;
+        int nworkers = atomic_load_explicit(&g_pool.worker_count, memory_order_acquire);
+        for (int i = 0; i < nworkers; i++) {
+            FluxWorker *w = &g_pool.workers[i];
+            uint64_t t = atomic_load_explicit(&w->top, memory_order_seq_cst);
+            uint64_t b = atomic_load_explicit(&w->bottom, memory_order_seq_cst);
+            if (t < b) { have_work = 1; break; }
+        }
+        if (!have_work) {
+            have_work = atomic_load_explicit(&g_global_queued, memory_order_acquire) > 0;
+        }
+        if (have_work) {
+            atomic_fetch_sub_explicit(&g_idle_count, 1, memory_order_seq_cst);
+            pthread_mutex_unlock(&g_idle_mu);
+            continue;
+        }
+        pthread_cond_wait(&g_idle_cv, &g_idle_mu);
+        atomic_fetch_sub_explicit(&g_idle_count, 1, memory_order_seq_cst);
+        pthread_mutex_unlock(&g_idle_mu);
     }
+    flush_tls_job_cache();
+    tls_worker = NULL;
     return NULL;
 }
 
+#ifdef __linux__
+static void maybe_pin_worker(int index) {
+    const char *aff = getenv("FLUX_AFFINITY");
+    if (!aff || atoi(aff) == 0) return;
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cpus <= 0) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(index % (int)cpus, &set);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+#endif
+
 static void pool_init(void) {
+    if (atomic_load_explicit(&g_pool.initialized, memory_order_acquire)) return;
     pthread_mutex_lock(&g_pool_init_mu);
-    if (g_pool.initialized) {
+    if (atomic_load_explicit(&g_pool.initialized, memory_order_relaxed)) {
         pthread_mutex_unlock(&g_pool_init_mu);
         return;
     }
-    memset(&g_pool, 0, sizeof(g_pool));
-    pthread_mutex_init(&g_pool.global_mu, NULL);
-    pthread_cond_init(&g_pool.global_cv, NULL);
+    g_pool.global_head = NULL;
+    g_pool.global_tail = NULL;
+    atomic_store_explicit(&g_pool.worker_count, 0, memory_order_release);
+    atomic_store_explicit(&g_global_queued, 0, memory_order_seq_cst);
+    atomic_store_explicit(&g_idle_count, 0, memory_order_seq_cst);
+    atomic_store_explicit(&g_shutdown, 0, memory_order_seq_cst);
+
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     const char *env = getenv("FLUX_THREADS");
     if (env && atoi(env) > 0) n = atoi(env);
     if (n < 1) n = 1;
     if (n > FLUX_MAX_WORKERS) n = FLUX_MAX_WORKERS;
-    g_pool.worker_count = (int)n;
-    for (int i = 0; i < g_pool.worker_count; i++) {
+    int attempted = (int)n;
+    int started = 0;
+    // Initialise every slot before publishing the worker count so workers can
+    // start immediately without spinning on a global ready flag.
+    for (int i = 0; i < attempted; i++) {
         FluxWorker *w = &g_pool.workers[i];
-        w->top = 0;
-        w->bottom = 0;
+        atomic_init(&w->top, 0);
+        atomic_init(&w->bottom, 0);
         w->index = i;
-        pthread_mutex_init(&w->mu, NULL);
+        w->rng = (uint64_t)i * 0x9e3779b97f4a7c15ULL + 1u;
+        w->spawn_tick = 0;
+    }
+    atomic_store_explicit(&g_pool.worker_count, attempted, memory_order_release);
+    for (int i = 0; i < attempted; i++) {
+        FluxWorker *w = &g_pool.workers[i];
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 512 * 1024);
-        int rc = pthread_create(&w->thread, &attr, worker_main, w);
+#ifdef FLUX_RUNTIME_TEST
+        int force_fail = (g_test_fail_create_after >= 0 && i >= g_test_fail_create_after);
+#else
+        int force_fail = 0;
+#endif
+        int rc = force_fail ? EAGAIN : pthread_create(&w->thread, &attr, worker_main, w);
         pthread_attr_destroy(&attr);
         if (rc != 0) {
             fprintf(stderr, "FLUX: failed to create worker thread: %s\n", strerror(rc));
-            g_pool.worker_count = i;
             break;
         }
-        pthread_detach(w->thread);
+        started++;
+#ifdef __linux__
+        maybe_pin_worker(i);
+#endif
     }
-    g_pool.initialized = 1;
+    atomic_store_explicit(&g_pool.worker_count, started, memory_order_release);
+    atomic_store_explicit(&g_pool.initialized, 1, memory_order_release);
     pthread_mutex_unlock(&g_pool_init_mu);
 }
 
 void *__flux_task_spawn(void *entry_ptr, const void *args, uint64_t args_size, uint64_t result_size) {
     pool_init();
-    // One allocation holds the job, argument bytes, and result slot. Task
-    // arguments/results are 8-byte scalar slots; align the payload to 8.
-    if (args_size > UINT64_MAX - 7) __flux_panic("out of memory for task");
-    uint64_t aligned_args = (args_size + 7) & ~(uint64_t)7;
-    uint64_t result_bytes = result_size ? result_size : 1;
-    if (aligned_args > UINT64_MAX - sizeof(FluxJob) ||
-        result_bytes > UINT64_MAX - sizeof(FluxJob) - aligned_args) {
-        __flux_panic("out of memory for task");
+    FluxJob *job = job_create((FluxTaskEntry)entry_ptr, args, (size_t)args_size, (size_t)result_size);
+    if (g_pool.worker_count == 0) {
+        execute_job(job);
+        return job;
     }
-    size_t total = (size_t)(sizeof(FluxJob) + aligned_args + result_bytes);
-    FluxJob *job = (FluxJob *)calloc(1, total);
-    if (!job) __flux_panic("out of memory for task");
-    unsigned char *payload = (unsigned char *)(job + 1);
-    job->entry = (FluxTaskEntry)entry_ptr;
-    job->args_size = (size_t)args_size;
-    job->result_size = (size_t)result_size;
-    job->args = args_size ? payload : NULL;
-    job->result = payload + aligned_args;
-    if (args_size) memcpy(job->args, args, (size_t)args_size);
-    atomic_init(&job->state, 0);
-    pthread_mutex_init(&job->mu, NULL);
-    pthread_cond_init(&job->cv, NULL);
-
     FluxWorker *self = tls_worker;
     if (self) {
-        dequeue_push(self, job);
-        // Wake idle workers so they can steal.
-        if (g_pool.idle > 0) {
-            pthread_mutex_lock(&g_pool.global_mu);
-            pthread_cond_broadcast(&g_pool.global_cv);
-            pthread_mutex_unlock(&g_pool.global_mu);
+        int depth = deque_push(self, job);
+        if (!depth) {
+            pthread_mutex_lock(&g_global_mu);
+            global_push_locked(job);
+            pthread_mutex_unlock(&g_global_mu);
         }
+        self->spawn_tick++;
+        // Waking sleepers on every spawn is costly when the same worker pops
+        // and joins the child immediately. Wake eagerly for a real backlog or
+        // the first child, then poll idle workers periodically.
+        if (depth > 1) wake_idle(2);
+        else if (self->spawn_tick <= 1u || (self->spawn_tick & 31u) == 0u) wake_idle(1);
     } else {
-        pthread_mutex_lock(&g_pool.global_mu);
-        job->next = NULL;
-        if (g_pool.global_tail) g_pool.global_tail->next = job;
-        else g_pool.global_head = job;
-        g_pool.global_tail = job;
-        pthread_cond_signal(&g_pool.global_cv);
-        pthread_mutex_unlock(&g_pool.global_mu);
+        pthread_mutex_lock(&g_global_mu);
+        global_push_locked(job);
+        pthread_mutex_unlock(&g_global_mu);
+        wake_idle(1);
     }
     return job;
 }
 
 void __flux_task_join(void *handle, void *result_out) {
+    join_job((FluxJob *)handle, result_out);
+}
+
+void __flux_task_cancel(void *handle) {
     FluxJob *job = (FluxJob *)handle;
     if (!job) return;
-    for (;;) {
-        pthread_mutex_lock(&job->mu);
-        int done = atomic_load_explicit(&job->state, memory_order_acquire) == 2;
-        if (done) {
-            pthread_mutex_unlock(&job->mu);
-            break;
-        }
-        FluxWorker *self = tls_worker;
-        if (self) {
-            pthread_mutex_unlock(&job->mu);
-            FluxJob *other = worker_find_job(self);
-            if (other) {
-                execute_job(other);
-                continue;
-            }
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 200000;
-            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-            pthread_mutex_lock(&job->mu);
-            if (atomic_load_explicit(&job->state, memory_order_acquire) != 2)
-                pthread_cond_timedwait(&job->cv, &job->mu, &ts);
-            pthread_mutex_unlock(&job->mu);
-        } else {
-            pthread_cond_wait(&job->cv, &job->mu);
-            pthread_mutex_unlock(&job->mu);
-        }
-    }
-    if (result_out && job->result_size) memcpy(result_out, job->result, job->result_size);
-    pthread_mutex_destroy(&job->mu);
-    pthread_cond_destroy(&job->cv);
-    free(job);
+    atomic_store_explicit(&job->cancelled, 1, memory_order_release);
+    join_job(job, NULL);
 }
 
 uint64_t __flux_threads(void) {
     pool_init();
     return (uint64_t)g_pool.worker_count;
+}
+
+void __flux_pool_shutdown(void) {
+    pthread_mutex_lock(&g_pool_init_mu);
+    if (!atomic_load_explicit(&g_pool.initialized, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_pool_init_mu);
+        return;
+    }
+    if (tls_worker) {
+        pthread_mutex_unlock(&g_pool_init_mu);
+        __flux_panic("cannot shut down the worker pool from inside a worker");
+    }
+    atomic_store_explicit(&g_shutdown, 1, memory_order_release);
+    pthread_mutex_lock(&g_idle_mu);
+    pthread_cond_broadcast(&g_idle_cv);
+    pthread_mutex_unlock(&g_idle_mu);
+    for (int i = 0; i < g_pool.worker_count; i++) {
+        pthread_join(g_pool.workers[i].thread, NULL);
+    }
+    atomic_store_explicit(&g_pool.worker_count, 0, memory_order_release);
+    atomic_store_explicit(&g_pool.initialized, 0, memory_order_release);
+    g_pool.global_head = NULL;
+    g_pool.global_tail = NULL;
+    atomic_store_explicit(&g_global_queued, 0, memory_order_seq_cst);
+    atomic_store_explicit(&g_idle_count, 0, memory_order_seq_cst);
+    flush_tls_job_cache();
+    pthread_mutex_unlock(&g_pool_init_mu);
+}
+
+// ---------------------------------------------------------------------------
+// Runtime parallel helpers (native loops and parallel collection builtins)
+// ---------------------------------------------------------------------------
+
+typedef struct FluxParCtx {
+    int fn_kind; // 0 = sum, 1 = map scalar, 2 = map two inputs
+    int float_elems;
+    uint64_t esz;
+    uint64_t op;
+    uint64_t scalar;
+    const unsigned char *a;
+    const unsigned char *b;
+    unsigned char *dst;
+    uint64_t start;
+    uint64_t end;
+    uint64_t chunk;
+    uint64_t nchunks;
+    uint64_t mat_n;
+    _Atomic uint64_t next_chunk;
+} FluxParCtx;
+
+typedef struct FluxParTaskArgs {
+    FluxParCtx *ctx;
+} FluxParTaskArgs;
+
+static int par_validate_range(uint64_t start_bits, uint64_t end_bits, uint64_t len, uint64_t flags, uint64_t *lo, uint64_t *hi) {
+    int is_signed = (int)(flags & 1u);
+    if (is_signed) {
+        int64_t s = (int64_t)start_bits;
+        int64_t e = (int64_t)end_bits;
+        if (s >= e) return 0;
+        if (s < 0 || (uint64_t)s >= len) __flux_bounds_fail((uint64_t)s, len);
+        if ((uint64_t)e > len) __flux_bounds_fail(len, len);
+        *lo = (uint64_t)s;
+        *hi = (uint64_t)e;
+        return 1;
+    }
+    if (start_bits >= end_bits) return 0;
+    if (start_bits >= len) __flux_bounds_fail(start_bits, len);
+    if (end_bits > len) __flux_bounds_fail(len, len);
+    *lo = start_bits;
+    *hi = end_bits;
+    return 1;
+}
+
+static uint64_t par_sum_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
+    uint64_t sum = 0;
+    if (ctx->esz == 8) {
+        const uint64_t *p = (const uint64_t *)ctx->a;
+        for (uint64_t i = lo; i < hi; i++) sum += p[i];
+    } else {
+        const uint32_t *p = (const uint32_t *)ctx->a;
+        for (uint64_t i = lo; i < hi; i++) sum += p[i];
+    }
+    return sum;
+}
+
+// The operation is selected outside the element loop so the compiler sees a
+// simple vectorisable loop for every arithmetic operation.
+static void par_map_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
+    const uint64_t op = ctx->op;
+    const uint64_t scalar = ctx->scalar;
+    if (ctx->float_elems) {
+        if (ctx->esz == 8) {
+            double *dst = (double *)ctx->dst;
+            const double *src = (const double *)ctx->a;
+            double s;
+            memcpy(&s, &scalar, 8);
+            switch (op) {
+                case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] + s; break;
+                case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] - s; break;
+                case 2: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] * s; break;
+                default: for (uint64_t i = lo; i < hi; i++) dst[i] = s; break;
+            }
+        } else {
+            float *dst = (float *)ctx->dst;
+            const float *src = (const float *)ctx->a;
+            uint32_t sb = (uint32_t)scalar;
+            float s;
+            memcpy(&s, &sb, 4);
+            switch (op) {
+                case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] + s; break;
+                case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] - s; break;
+                case 2: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] * s; break;
+                default: for (uint64_t i = lo; i < hi; i++) dst[i] = s; break;
+            }
+        }
+        return;
+    }
+    if (ctx->esz == 8) {
+        uint64_t *dst = (uint64_t *)ctx->dst;
+        const uint64_t *src = (const uint64_t *)ctx->a;
+        switch (op) {
+            case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] + scalar; break;
+            case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] - scalar; break;
+            case 2: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] * scalar; break;
+            case 3: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] & scalar; break;
+            case 4: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] | scalar; break;
+            case 5: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] ^ scalar; break;
+            default: for (uint64_t i = lo; i < hi; i++) dst[i] = scalar; break;
+        }
+    } else {
+        uint32_t *dst = (uint32_t *)ctx->dst;
+        const uint32_t *src = (const uint32_t *)ctx->a;
+        uint32_t s = (uint32_t)scalar;
+        switch (op) {
+            case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] + s; break;
+            case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] - s; break;
+            case 2: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] * s; break;
+            case 3: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] & s; break;
+            case 4: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] | s; break;
+            case 5: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] ^ s; break;
+            default: for (uint64_t i = lo; i < hi; i++) dst[i] = s; break;
+        }
+    }
+}
+
+static void par_map2_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
+    const uint64_t op = ctx->op;
+    if (ctx->float_elems) {
+        if (ctx->esz == 8) {
+            double *dst = (double *)ctx->dst;
+            const double *a = (const double *)ctx->a;
+            const double *b = (const double *)ctx->b;
+            switch (op) {
+                case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] + b[i]; break;
+                case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] - b[i]; break;
+                case 2: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] * b[i]; break;
+                default: for (uint64_t i = lo; i < hi; i++) dst[i] = b[i]; break;
+            }
+        } else {
+            float *dst = (float *)ctx->dst;
+            const float *a = (const float *)ctx->a;
+            const float *b = (const float *)ctx->b;
+            switch (op) {
+                case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] + b[i]; break;
+                case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] - b[i]; break;
+                case 2: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] * b[i]; break;
+                default: for (uint64_t i = lo; i < hi; i++) dst[i] = b[i]; break;
+            }
+        }
+        return;
+    }
+    if (ctx->esz == 8) {
+        uint64_t *dst = (uint64_t *)ctx->dst;
+        const uint64_t *a = (const uint64_t *)ctx->a;
+        const uint64_t *b = (const uint64_t *)ctx->b;
+        switch (op) {
+            case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] + b[i]; break;
+            case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] - b[i]; break;
+            case 2: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] * b[i]; break;
+            case 3: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] & b[i]; break;
+            case 4: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] | b[i]; break;
+            case 5: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] ^ b[i]; break;
+            default: for (uint64_t i = lo; i < hi; i++) dst[i] = b[i]; break;
+        }
+    } else {
+        uint32_t *dst = (uint32_t *)ctx->dst;
+        const uint32_t *a = (const uint32_t *)ctx->a;
+        const uint32_t *b = (const uint32_t *)ctx->b;
+        switch (op) {
+            case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] + b[i]; break;
+            case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] - b[i]; break;
+            case 2: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] * b[i]; break;
+            case 3: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] & b[i]; break;
+            case 4: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] | b[i]; break;
+            case 5: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] ^ b[i]; break;
+            default: for (uint64_t i = lo; i < hi; i++) dst[i] = b[i]; break;
+        }
+    }
+}
+
+static void par_matmul_rows(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
+    const uint64_t n = ctx->mat_n;
+    double *c = (double *)ctx->dst;
+    const double *a = (const double *)ctx->a;
+    const double *b = (const double *)ctx->b;
+    for (uint64_t i = lo; i < hi; i++) {
+        double *crow = c + i * n;
+        const double *arow = a + i * n;
+        for (uint64_t j = 0; j < n; j++) crow[j] = 0.0;
+        for (uint64_t k = 0; k < n; k++) {
+            double aik = arow[k];
+            const double *brow = b + k * n;
+            for (uint64_t j = 0; j < n; j++) crow[j] += aik * brow[j];
+        }
+    }
+}
+
+static uint64_t par_process_range(FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
+    switch (ctx->fn_kind) {
+        case 0:
+            return par_sum_range(ctx, lo, hi);
+        case 1:
+            par_map_range(ctx, lo, hi);
+            return 0;
+        case 2:
+            par_map2_range(ctx, lo, hi);
+            return 0;
+        default:
+            par_matmul_rows(ctx, lo, hi);
+            return 0;
+    }
+}
+
+static void par_task_entry(const void *args, void *result) {
+    FluxParCtx *ctx = ((const FluxParTaskArgs *)args)->ctx;
+    uint64_t acc = 0;
+    for (;;) {
+        uint64_t c = atomic_fetch_add_explicit(&ctx->next_chunk, 1, memory_order_relaxed);
+        if (c >= ctx->nchunks) break;
+        uint64_t lo = ctx->start + c * ctx->chunk;
+        uint64_t hi = lo + ctx->chunk;
+        if (hi > ctx->end) hi = ctx->end;
+        acc += par_process_range(ctx, lo, hi);
+    }
+    if (result) memcpy(result, &acc, sizeof(acc));
+}
+
+static uint64_t par_run(FluxParCtx *ctx) {
+    uint64_t count = ctx->end > ctx->start ? ctx->end - ctx->start : 0;
+    if (count == 0) return 0;
+    pool_init();
+    if (ctx->fn_kind == 3) {
+        if (g_pool.worker_count <= 1 || count < 64) {
+            return par_process_range(ctx, ctx->start, ctx->end);
+        }
+        ctx->chunk = 4;
+        ctx->nchunks = (count + ctx->chunk - 1u) / ctx->chunk;
+    } else {
+        if (g_pool.worker_count <= 1 || count < FLUX_PAR_MIN_ELEMS) {
+            return par_process_range(ctx, ctx->start, ctx->end);
+        }
+        ctx->chunk = FLUX_PAR_CHUNK_ELEMS;
+        ctx->nchunks = (count + FLUX_PAR_CHUNK_ELEMS - 1u) / FLUX_PAR_CHUNK_ELEMS;
+    }
+    atomic_init(&ctx->next_chunk, 0);
+    int ntasks = g_pool.worker_count;
+    if ((uint64_t)ntasks > ctx->nchunks) ntasks = (int)ctx->nchunks;
+    if (ntasks < 2) return par_process_range(ctx, ctx->start, ctx->end);
+
+    FluxJob *jobs[FLUX_MAX_WORKERS];
+    for (int i = 0; i < ntasks; i++) {
+        FluxParTaskArgs targs = { ctx };
+        jobs[i] = job_create(par_task_entry, &targs, sizeof(targs), sizeof(uint64_t));
+    }
+    pthread_mutex_lock(&g_global_mu);
+    for (int i = 0; i < ntasks; i++) global_push_locked(jobs[i]);
+    pthread_mutex_unlock(&g_global_mu);
+    wake_idle(ntasks);
+
+    uint64_t total = 0;
+    for (int i = 0; i < ntasks; i++) {
+        uint64_t part = 0;
+        join_job(jobs[i], &part);
+        total += part;
+    }
+    return total;
+}
+
+uint64_t __flux_par_sum_range(const void *data, uint64_t start_bits, uint64_t end_bits,
+                              uint64_t len, uint64_t esz, uint64_t flags) {
+    uint64_t lo = 0, hi = 0;
+    if (!par_validate_range(start_bits, end_bits, len, flags, &lo, &hi)) return 0;
+    if (esz != 4 && esz != 8) __flux_panic("parallel sum supports 4-byte and 8-byte integers");
+    FluxParCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fn_kind = 0;
+    ctx.esz = esz;
+    ctx.a = (const unsigned char *)data;
+    ctx.start = lo;
+    ctx.end = hi;
+    return par_run(&ctx);
+}
+
+uint64_t __flux_par_sum_whole(const void *data, uint64_t len, uint64_t esz) {
+    return __flux_par_sum_range(data, 0, len, len, esz, 0);
+}
+
+void __flux_par_map_scalar(void *dst, uint64_t dst_len, const void *src, uint64_t src_len,
+                           uint64_t start_bits, uint64_t end_bits, uint64_t esz,
+                           uint64_t float_elems, uint64_t op, uint64_t scalar, uint64_t flags) {
+    uint64_t lo = 0, hi = 0;
+    if (!par_validate_range(start_bits, end_bits, dst_len, flags, &lo, &hi)) return;
+    if (op != 6) {
+        uint64_t slo = 0, shi = 0;
+        if (!par_validate_range(start_bits, end_bits, src_len, flags, &slo, &shi)) return;
+    }
+    if (esz != 4 && esz != 8) __flux_panic("parallel map supports 4-byte and 8-byte elements");
+    FluxParCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fn_kind = 1;
+    ctx.float_elems = (int)float_elems;
+    ctx.esz = esz;
+    ctx.op = op;
+    ctx.scalar = scalar;
+    ctx.a = (const unsigned char *)src;
+    ctx.dst = (unsigned char *)dst;
+    ctx.start = lo;
+    ctx.end = hi;
+    (void)par_run(&ctx);
+}
+
+void __flux_par_map2(void *dst, uint64_t dst_len, const void *a, uint64_t a_len,
+                     const void *b, uint64_t b_len, uint64_t start_bits, uint64_t end_bits,
+                     uint64_t esz, uint64_t float_elems, uint64_t op, uint64_t flags) {
+    uint64_t lo = 0, hi = 0;
+    if (!par_validate_range(start_bits, end_bits, dst_len, flags, &lo, &hi)) return;
+    uint64_t alo = 0, ahi = 0, blo = 0, bhi = 0;
+    if (!par_validate_range(start_bits, end_bits, a_len, flags, &alo, &ahi)) return;
+    if (!par_validate_range(start_bits, end_bits, b_len, flags, &blo, &bhi)) return;
+    if (esz != 4 && esz != 8) __flux_panic("parallel map supports 4-byte and 8-byte elements");
+    FluxParCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fn_kind = 2;
+    ctx.float_elems = (int)float_elems;
+    ctx.esz = esz;
+    ctx.op = op;
+    ctx.a = (const unsigned char *)a;
+    ctx.b = (const unsigned char *)b;
+    ctx.dst = (unsigned char *)dst;
+    ctx.start = lo;
+    ctx.end = hi;
+    (void)par_run(&ctx);
+}
+
+void __flux_par_scale_whole(void *data, uint64_t len, uint64_t esz, uint64_t float_elems, uint64_t scalar) {
+    __flux_par_map_scalar(data, len, data, len, 0, len, esz, float_elems, 2, scalar, 0);
+}
+
+void __flux_par_fill_whole(void *data, uint64_t len, uint64_t esz, uint64_t float_elems, uint64_t scalar) {
+    __flux_par_map_scalar(data, len, NULL, len, 0, len, esz, float_elems, 6, scalar, 0);
+}
+
+void __flux_par_add_collections(void *dst, uint64_t dst_len, const void *a, uint64_t a_len,
+                                const void *b, uint64_t b_len, uint64_t esz, uint64_t float_elems) {
+    if (dst_len != a_len || dst_len != b_len) {
+        __flux_panic("parallel collection length mismatch");
+    }
+    __flux_par_map2(dst, dst_len, a, a_len, b, b_len, 0, dst_len, esz, float_elems, 0, 0);
+}
+
+void __flux_par_matmul(void *c, uint64_t c_len, const void *a, uint64_t a_len,
+                       const void *b, uint64_t b_len, uint64_t n) {
+    if (n == 0) return;
+    if (n > UINT64_MAX / n) __flux_panic("parallel matrix size overflow");
+    uint64_t total = n * n;
+    if (c_len != total || a_len != total || b_len != total) {
+        __flux_panic("parallel matrix length mismatch (expected n*n elements)");
+    }
+    FluxParCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fn_kind = 3;
+    ctx.float_elems = 1;
+    ctx.esz = 8;
+    ctx.a = (const unsigned char *)a;
+    ctx.b = (const unsigned char *)b;
+    ctx.dst = (unsigned char *)c;
+    ctx.start = 0;
+    ctx.end = n;
+    ctx.mat_n = n;
+    (void)par_run(&ctx);
+}
+
+// ---------------------------------------------------------------------------
+// Bounded MPMC channels and completion events
+// ---------------------------------------------------------------------------
+
+#define FLUX_MAX_CHANNELS 64
+#define CH_ACTIVE (1ULL << 31)
+#define CH_REFS_MASK (CH_ACTIVE - 1ULL)
+
+// The channel table lock is used only when a slot is created or reclaimed.
+// Send/recv validate the handle and take a reference with one atomic CAS on
+// the slot state, so the common path does not touch a process-wide lock.
+typedef struct FluxChannel {
+    _Alignas(FLUX_CACHELINE) _Atomic uint64_t state;
+    _Atomic uint64_t pad[7];
+    int closed;
+    int64_t *buf;
+    uint64_t cap;
+    uint64_t head;
+    uint64_t tail;
+    uint64_t count;
+    pthread_mutex_t mu;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
+} FluxChannel;
+
+static pthread_mutex_t g_channel_table_mu = PTHREAD_MUTEX_INITIALIZER;
+static FluxChannel g_channels[FLUX_MAX_CHANNELS];
+
+static uint64_t channel_handle(int slot, uint32_t gen) {
+    return ((uint64_t)gen << 16) | (uint64_t)slot | 1u;
+}
+
+static FluxChannel *channel_acquire(uint64_t handle) {
+    uint64_t slot_plus = handle & 0xffffu;
+    uint64_t want_gen = (handle >> 16) & 0xffffffffULL;
+    if (slot_plus == 0 || slot_plus > FLUX_MAX_CHANNELS) {
+        __flux_panic("invalid channel handle");
+    }
+    FluxChannel *ch = &g_channels[slot_plus - 1u];
+    for (;;) {
+        uint64_t s = atomic_load_explicit(&ch->state, memory_order_acquire);
+        if ((s & CH_ACTIVE) == 0 || (s >> 32) != want_gen ||
+            (s & CH_REFS_MASK) == CH_REFS_MASK) {
+            __flux_panic("invalid or closed channel handle");
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &ch->state, &s, s + 1u,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return ch;
+        }
+    }
+}
+
+static void channel_release(FluxChannel *ch) {
+    uint64_t s = atomic_fetch_sub_explicit(&ch->state, 1u, memory_order_acq_rel);
+    if ((s & CH_ACTIVE) == 0 && (s & CH_REFS_MASK) == 1u) {
+        // Last reference to a closed channel: reclaim resources. The table
+        // lock serialises this with a future create on the same slot; buf is
+        // set to NULL last so a creator never observes half-freed state.
+        pthread_mutex_lock(&g_channel_table_mu);
+        uint64_t cur = atomic_load_explicit(&ch->state, memory_order_acquire);
+        if ((cur & CH_ACTIVE) == 0 && (cur & CH_REFS_MASK) == 0 && ch->buf) {
+            pthread_cond_destroy(&ch->not_empty);
+            pthread_cond_destroy(&ch->not_full);
+            pthread_mutex_destroy(&ch->mu);
+            free(ch->buf);
+            ch->buf = NULL;
+        }
+        pthread_mutex_unlock(&g_channel_table_mu);
+    }
+}
+
+uint64_t __flux_channel_new(uint64_t capacity) {
+    if (capacity == 0) __flux_panic("channel capacity must be at least 1");
+    if (capacity > UINT64_MAX / sizeof(int64_t)) __flux_panic("channel capacity overflow");
+    int64_t *buf = (int64_t *)malloc((size_t)capacity * sizeof(int64_t));
+    if (!buf) __flux_panic("out of memory for channel");
+    pthread_mutex_lock(&g_channel_table_mu);
+    int slot = -1;
+    for (int i = 0; i < FLUX_MAX_CHANNELS; i++) {
+        FluxChannel *c = &g_channels[i];
+        uint64_t s = atomic_load_explicit(&c->state, memory_order_acquire);
+        if (c->buf == NULL && (s & CH_ACTIVE) == 0 && (s & CH_REFS_MASK) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_channel_table_mu);
+        free(buf);
+        __flux_panic("too many channels");
+    }
+    FluxChannel *ch = &g_channels[slot];
+    uint32_t gen = (uint32_t)(atomic_load_explicit(&ch->state, memory_order_relaxed) >> 32) + 1u;
+    if (gen == 0) gen = 1;
+    ch->closed = 0;
+    ch->buf = buf;
+    ch->cap = capacity;
+    ch->head = 0;
+    ch->tail = 0;
+    ch->count = 0;
+    pthread_mutex_init(&ch->mu, NULL);
+    pthread_cond_init(&ch->not_empty, NULL);
+    pthread_cond_init(&ch->not_full, NULL);
+    atomic_store_explicit(&ch->state, ((uint64_t)gen << 32) | CH_ACTIVE, memory_order_release);
+    uint64_t handle = channel_handle(slot, gen);
+    pthread_mutex_unlock(&g_channel_table_mu);
+    return handle;
+}
+
+void __flux_channel_send(uint64_t handle, int64_t value) {
+    FluxChannel *ch = channel_acquire(handle);
+    pthread_mutex_lock(&ch->mu);
+    while (ch->count == ch->cap && !ch->closed) {
+        pthread_cond_wait(&ch->not_full, &ch->mu);
+    }
+    if (ch->closed) {
+        pthread_mutex_unlock(&ch->mu);
+        channel_release(ch);
+        __flux_panic("channel is closed");
+    }
+    ch->buf[ch->tail] = value;
+    ch->tail = (ch->tail + 1u) % ch->cap;
+    ch->count++;
+    pthread_cond_signal(&ch->not_empty);
+    pthread_mutex_unlock(&ch->mu);
+    channel_release(ch);
+}
+
+int64_t __flux_channel_recv(uint64_t handle) {
+    FluxChannel *ch = channel_acquire(handle);
+    pthread_mutex_lock(&ch->mu);
+    while (ch->count == 0 && !ch->closed) {
+        pthread_cond_wait(&ch->not_empty, &ch->mu);
+    }
+    if (ch->count == 0 && ch->closed) {
+        pthread_mutex_unlock(&ch->mu);
+        channel_release(ch);
+        __flux_panic("channel is closed and empty");
+    }
+    int64_t value = ch->buf[ch->head];
+    ch->head = (ch->head + 1u) % ch->cap;
+    ch->count--;
+    pthread_cond_signal(&ch->not_full);
+    pthread_mutex_unlock(&ch->mu);
+    channel_release(ch);
+    return value;
+}
+
+void __flux_channel_close(uint64_t handle) {
+    FluxChannel *ch = channel_acquire(handle);
+    pthread_mutex_lock(&ch->mu);
+    ch->closed = 1;
+    pthread_cond_broadcast(&ch->not_empty);
+    pthread_cond_broadcast(&ch->not_full);
+    pthread_mutex_unlock(&ch->mu);
+    for (;;) {
+        uint64_t s = atomic_load_explicit(&ch->state, memory_order_acquire);
+        if ((s & CH_ACTIVE) == 0) break;
+        if (atomic_compare_exchange_weak_explicit(
+                &ch->state, &s, s & ~(uint64_t)CH_ACTIVE,
+                memory_order_acq_rel, memory_order_acquire)) break;
+    }
+    channel_release(ch);
+}
+
+// ---------------------------------------------------------------------------
+// Completion events for future CPU/GPU task scheduling
+// ---------------------------------------------------------------------------
+
+typedef struct FluxCompletion {
+    _Atomic int done;
+} FluxCompletion;
+
+void *__flux_completion_new(void) {
+    FluxCompletion *c = (FluxCompletion *)malloc(sizeof(FluxCompletion));
+    if (!c) __flux_panic("out of memory for completion event");
+    atomic_init(&c->done, 0);
+    return c;
+}
+
+void __flux_completion_signal(void *event) {
+    FluxCompletion *c = (FluxCompletion *)event;
+    if (!c) return;
+    pthread_mutex_lock(&g_completion_mu);
+    atomic_store_explicit(&c->done, 1, memory_order_release);
+    pthread_cond_broadcast(&g_completion_cv);
+    pthread_mutex_unlock(&g_completion_mu);
+}
+
+void __flux_completion_wait(void *event) {
+    FluxCompletion *c = (FluxCompletion *)event;
+    if (!c) return;
+    if (atomic_load_explicit(&c->done, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_completion_mu);
+    while (!atomic_load_explicit(&c->done, memory_order_acquire)) {
+        pthread_cond_wait(&g_completion_cv, &g_completion_mu);
+    }
+    pthread_mutex_unlock(&g_completion_mu);
+}
+
+void __flux_completion_free(void *event) {
+    free(event);
 }

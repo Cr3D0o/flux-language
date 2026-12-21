@@ -1,0 +1,140 @@
+{
+  "date": "2026-12-21T14:31:36",
+  "description": "Runtime at 7ac6f0c (old) vs Part 4 runtime (new), same FLUX sources (nested, steal, spawn_many in benchmarks/concurrency/flux/; par_sum in benchmarks/flux/), FLUX_THREADS=1/8 (par_sum 8), median of 12 subprocess runs after 2 warmups; stdout verified equal across revisions",
+  "workloads": {
+    "nested": {
+      "1": {
+        "old": {
+          "median_ms": 9.138,
+          "min_ms": 8.73,
+          "cpu_ms": 7.986,
+          "cpu_percent": 87.4,
+          "context_switches": 24,
+          "output": "4190208000"
+        },
+        "new": {
+          "median_ms": 8.989,
+          "min_ms": 8.823,
+          "cpu_ms": 7.86,
+          "cpu_percent": 87.4,
+          "context_switches": 44,
+          "output": "4190208000"
+        }
+      },
+      "8": {
+        "old": {
+          "median_ms": 3.972,
+          "min_ms": 3.373,
+          "cpu_ms": 11.227,
+          "cpu_percent": 282.6,
+          "context_switches": 167,
+          "output": "4190208000"
+        },
+        "new": {
+          "median_ms": 3.521,
+          "min_ms": 3.005,
+          "cpu_ms": 9.888,
+          "cpu_percent": 280.8,
+          "context_switches": 89,
+          "output": "4190208000"
+        }
+      }
+    },
+    "steal": {
+      "1": {
+        "old": {
+          "median_ms": 5.092,
+          "min_ms": 4.498,
+          "cpu_ms": 3.989,
+          "cpu_percent": 78.3,
+          "context_switches": 16,
+          "output": "1307393984"
+        },
+        "new": {
+          "median_ms": 5.027,
+          "min_ms": 3.954,
+          "cpu_ms": 4.108,
+          "cpu_percent": 81.7,
+          "context_switches": 21,
+          "output": "1307393984"
+        }
+      },
+      "8": {
+        "old": {
+          "median_ms": 4.379,
+          "min_ms": 3.418,
+          "cpu_ms": 10.162,
+          "cpu_percent": 232.1,
+          "context_switches": 944,
+          "output": "1307393984"
+        },
+        "new": {
+          "median_ms": 2.842,
+          "min_ms": 2.482,
+          "cpu_ms": 3.869,
+          "cpu_percent": 136.1,
+          "context_switches": 60,
+          "output": "1307393984"
+        }
+      }
+    },
+    "spawn_many": {
+      "1": {
+        "old": {
+          "median_ms": 52.444,
+          "min_ms": 51.499,
+          "cpu_ms": 51.413,
+          "cpu_percent": 98.0,
+          "context_switches": 40084,
+          "output": "200010000"
+        },
+        "new": {
+          "median_ms": 7.207,
+          "min_ms": 5.435,
+          "cpu_ms": 3.887,
+          "cpu_percent": 53.9,
+          "context_switches": 353,
+          "output": "200010000"
+        }
+      },
+      "8": {
+        "old": {
+          "median_ms": 60.075,
+          "min_ms": 58.074,
+          "cpu_ms": 59.731,
+          "cpu_percent": 99.4,
+          "context_switches": 40116,
+          "output": "200010000"
+        },
+        "new": {
+          "median_ms": 22.861,
+          "min_ms": 19.5,
+          "cpu_ms": 85.257,
+          "cpu_percent": 372.9,
+          "context_switches": 12389,
+          "output": "200010000"
+        }
+      }
+    },
+    "par_sum": {
+      "8": {
+        "old": {
+          "median_ms": 7.976,
+          "min_ms": 7.592,
+          "cpu_ms": 32.063,
+          "cpu_percent": 402.0,
+          "context_switches": 76,
+          "output": "16367997952"
+        },
+        "new": {
+          "median_ms": 7.976,
+          "min_ms": 6.997,
+          "cpu_ms": 32.053,
+          "cpu_percent": 401.9,
+          "context_switches": 75,
+          "output": "16367997952"
+        }
+      }
+    }
+  }
+}

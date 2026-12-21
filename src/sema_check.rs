@@ -831,6 +831,11 @@ impl Checker {
                 if !matches!(bty, Ty::Unit | Ty::Never) {
                     return Err(CompileError::new(format!("for body must have unit type, found {}", display_ty(&bty)), body.span));
                 }
+                if !ctx.in_kernel {
+                    if let Some(info) = self.detect_par_loop(bid, start, end, body) {
+                        self.out.par_loops.insert(e.id, info);
+                    }
+                }
                 Ty::Unit
             }
             ExprKind::Loop { body } => {
@@ -1158,6 +1163,17 @@ impl Checker {
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Join), ret: ret.clone() });
                 return Ok(ret);
             }
+            "cancel" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("cancel expects one Task<T> argument", span));
+                }
+                let at = self.check_expr(&args[0], None, false, ctx)?;
+                if !matches!(at, Ty::Task(_)) {
+                    return Err(CompileError::new(format!("cancel expects a Task<T>, found {}", display_ty(&at)), args[0].span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Cancel), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
             "time_ns" => {
                 if !type_args.is_empty() || !args.is_empty() {
                     return Err(CompileError::new("time_ns expects no arguments", span));
@@ -1171,6 +1187,111 @@ impl Checker {
                 }
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Threads), ret: Ty::Usize });
                 return Ok(Ty::Usize);
+            }
+            "shutdown_threads" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("shutdown_threads expects no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ShutdownThreads), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
+            "par_sum" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("par_sum expects one collection reference: par_sum(&v)", span));
+                }
+                let elem = self.check_par_collection(&args[0], false, ctx, "par_sum")?;
+                if !elem.is_int() {
+                    return Err(CompileError::new("par_sum requires integer elements (i32, i64, u64, usize)", args[0].span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ParSum), ret: elem.clone() });
+                return Ok(elem);
+            }
+            "par_scale" => {
+                if !type_args.is_empty() || args.len() != 2 {
+                    return Err(CompileError::new("par_scale expects two arguments: par_scale(&mut v, factor)", span));
+                }
+                let elem = self.check_par_collection(&args[0], true, ctx, "par_scale")?;
+                let vt = self.check_expr(&args[1], Some(&elem), false, ctx)?;
+                if vt != elem {
+                    return Err(CompileError::new(format!("par_scale factor has type {}, expected {}", display_ty(&vt), display_ty(&elem)), args[1].span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ParScale), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
+            "par_fill" => {
+                if !type_args.is_empty() || args.len() != 2 {
+                    return Err(CompileError::new("par_fill expects two arguments: par_fill(&mut v, value)", span));
+                }
+                let elem = self.check_par_collection(&args[0], true, ctx, "par_fill")?;
+                let vt = self.check_expr(&args[1], Some(&elem), false, ctx)?;
+                if vt != elem {
+                    return Err(CompileError::new(format!("par_fill value has type {}, expected {}", display_ty(&vt), display_ty(&elem)), args[1].span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ParFill), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
+            "par_add" => {
+                if !type_args.is_empty() || args.len() != 3 {
+                    return Err(CompileError::new("par_add expects three collection references: par_add(&mut dst, &a, &b)", span));
+                }
+                let elem = self.check_par_collection(&args[0], true, ctx, "par_add")?;
+                let ae = self.check_par_collection(&args[1], false, ctx, "par_add")?;
+                let be = self.check_par_collection(&args[2], false, ctx, "par_add")?;
+                if ae != elem || be != elem {
+                    return Err(CompileError::new("par_add collections must have the same element type", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ParAdd), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
+            "par_matmul" => {
+                if !type_args.is_empty() || args.len() != 4 {
+                    return Err(CompileError::new("par_matmul expects four arguments: par_matmul(&mut c, &a, &b, n)", span));
+                }
+                let ce = self.check_par_collection(&args[0], true, ctx, "par_matmul")?;
+                let ae = self.check_par_collection(&args[1], false, ctx, "par_matmul")?;
+                let be = self.check_par_collection(&args[2], false, ctx, "par_matmul")?;
+                if ce != Ty::F64 || ae != Ty::F64 || be != Ty::F64 {
+                    return Err(CompileError::new("par_matmul requires f64 matrices", span));
+                }
+                let nt = self.check_expr(&args[3], None, false, ctx)?;
+                if !nt.is_int() {
+                    return Err(CompileError::new(format!("par_matmul dimension must be an integer, found {}", display_ty(&nt)), args[3].span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ParMatmul), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
+            "channel_new" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("channel_new expects one capacity argument", span));
+                }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ChannelNew), ret: Ty::Usize });
+                return Ok(Ty::Usize);
+            }
+            "channel_send" => {
+                if !type_args.is_empty() || args.len() != 2 {
+                    return Err(CompileError::new("channel_send expects a channel handle and an i64 value", span));
+                }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                self.expect_arg(args, 1, &Ty::I64, ctx)?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ChannelSend), ret: Ty::Unit });
+                return Ok(Ty::Unit);
+            }
+            "channel_recv" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("channel_recv expects one channel handle", span));
+                }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ChannelRecv), ret: Ty::I64 });
+                return Ok(Ty::I64);
+            }
+            "channel_close" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("channel_close expects one channel handle", span));
+                }
+                self.expect_arg(args, 0, &Ty::Usize, ctx)?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::ChannelClose), ret: Ty::Unit });
+                return Ok(Ty::Unit);
             }
             _ => {}
         }
@@ -1619,6 +1740,150 @@ impl Checker {
         }
     }
 
+    fn check_par_collection(&mut self, arg: &Expr, want_mut: bool, ctx: &mut FnCtx, what: &str) -> Result<Ty, CompileError> {
+        let at = self.check_expr(arg, None, true, ctx)?;
+        let Ty::Ref(inner, mutable) = at else {
+            return Err(CompileError::new(format!("{what} expects a reference to a Vec or array (for example &v)"), arg.span));
+        };
+        if mutable != want_mut {
+            return Err(CompileError::new(
+                if want_mut {
+                    format!("{what} requires a mutable collection reference (&mut)")
+                } else {
+                    format!("{what} requires a shared collection reference (&)")
+                },
+                arg.span,
+            ));
+        }
+        let elem = match &*inner {
+            Ty::Vec(e) => (**e).clone(),
+            Ty::Array(e, _) => (**e).clone(),
+            _ => return Err(CompileError::new(format!("{what} expects a Vec or array, found {}", display_ty(&inner)), arg.span)),
+        };
+        if !par_numeric_elem(&elem) {
+            return Err(CompileError::new(format!("{what} requires numeric elements, found {}", display_ty(&elem)), arg.span));
+        }
+        Ok(elem)
+    }
+
+    fn par_loop_index_is(&self, e: &Expr, loop_bid: BindingId) -> bool {
+        matches!(e.kind, ExprKind::Var(_))
+            && matches!(self.out.var_res.get(&e.id), Some(VarRes::Local(b)) if *b == loop_bid)
+    }
+
+    fn par_array_index(&self, e: &Expr, loop_bid: BindingId) -> Option<(BindingId, Ty)> {
+        let ExprKind::Index { base, index } = &e.kind else { return None };
+        if !self.par_loop_index_is(index, loop_bid) {
+            return None;
+        }
+        if !matches!(base.kind, ExprKind::Var(_)) {
+            return None;
+        }
+        let Some(VarRes::Local(bid)) = self.out.var_res.get(&base.id) else { return None };
+        if *bid == loop_bid {
+            return None;
+        }
+        let elem = match &self.out.bindings[*bid as usize].ty {
+            Ty::Vec(e) => (**e).clone(),
+            Ty::Array(e, _) => (**e).clone(),
+            _ => return None,
+        };
+        if !par_numeric_elem(&elem) {
+            return None;
+        }
+        Some((*bid, elem))
+    }
+
+    fn par_scalar_expr_ok(&self, e: &Expr, loop_bid: BindingId, elem_ty: &Ty) -> bool {
+        let Some(ty) = self.out.expr_ty.get(&e.id) else { return false };
+        if ty != elem_ty || !ty.is_numeric() {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Int(_, _) | ExprKind::Float(_, _) => true,
+            ExprKind::Var(_) => match self.out.var_res.get(&e.id) {
+                Some(VarRes::Local(b)) => *b != loop_bid && self.out.bindings[*b as usize].ty == *ty,
+                Some(VarRes::Const(_)) => true,
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn detect_par_loop(&self, loop_bid: BindingId, _start: &Expr, _end: &Expr, body: &Block) -> Option<ParLoopInfo> {
+        if body.stmts.len() != 1 || body.tail.is_some() {
+            return None;
+        }
+        let StmtKind::Expr(assign_expr) = &body.stmts[0].kind else { return None };
+        let ExprKind::Assign { op, lhs, rhs } = &assign_expr.kind else { return None };
+        if *op == AssignOp::AddAssign && matches!(lhs.kind, ExprKind::Var(_)) {
+            let Some(VarRes::Local(acc)) = self.out.var_res.get(&lhs.id) else { return None };
+            if *acc == loop_bid || !par_int_elem(&self.out.bindings[*acc as usize].ty) {
+                return None;
+            }
+            let acc_ty = self.out.bindings[*acc as usize].ty.clone();
+            let (array, elem) = self.par_array_index(rhs, loop_bid)?;
+            if elem == acc_ty && array != *acc {
+                return Some(ParLoopInfo {
+                    var: loop_bid,
+                    kind: ParLoopKind::Sum { acc: *acc, array, elem_ty: elem },
+                });
+            }
+            return None;
+        }
+        let (dst, elem_ty) = self.par_array_index(lhs, loop_bid)?;
+        if *op != AssignOp::Assign {
+            let code = match op {
+                AssignOp::AddAssign => 0,
+                AssignOp::SubAssign => 1,
+                AssignOp::MulAssign => 2,
+                AssignOp::BitAndAssign => 3,
+                AssignOp::BitOrAssign => 4,
+                AssignOp::BitXorAssign => 5,
+                _ => return None,
+            };
+            if code >= 3 && !elem_ty.is_int() {
+                return None;
+            }
+            if !self.par_scalar_expr_ok(rhs, loop_bid, &elem_ty) {
+                return None;
+            }
+            return Some(ParLoopInfo {
+                var: loop_bid,
+                kind: ParLoopKind::MapScalar { dst, src: dst, elem_ty, op: code, scalar: (**rhs).clone() },
+            });
+        }
+        if self.par_scalar_expr_ok(rhs, loop_bid, &elem_ty) {
+            return Some(ParLoopInfo {
+                var: loop_bid,
+                kind: ParLoopKind::MapScalar { dst, src: dst, elem_ty, op: 6, scalar: (**rhs).clone() },
+            });
+        }
+        let ExprKind::Binary { op: bop, lhs: bl, rhs: br } = &rhs.kind else { return None };
+        let code = match bop {
+            BinOp::Add => 0,
+            BinOp::Sub => 1,
+            BinOp::Mul => 2,
+            BinOp::BitAnd if elem_ty.is_int() => 3,
+            BinOp::BitOr if elem_ty.is_int() => 4,
+            BinOp::BitXor if elem_ty.is_int() => 5,
+            _ => return None,
+        };
+        let left = self.par_array_index(bl, loop_bid);
+        let right = self.par_array_index(br, loop_bid);
+        match (left, right) {
+            (Some((a, ae)), Some((b, be))) if ae == elem_ty && be == elem_ty => Some(ParLoopInfo {
+                var: loop_bid,
+                kind: ParLoopKind::Map2 { dst, a, b, elem_ty, op: code },
+            }),
+            (Some((a, ae)), None) if ae == elem_ty && self.par_scalar_expr_ok(br, loop_bid, &elem_ty) => Some(ParLoopInfo {
+                var: loop_bid,
+                kind: ParLoopKind::MapScalar { dst, src: a, elem_ty, op: code, scalar: (**br).clone() },
+            }),
+            _ => None,
+        }
+    }
+
     fn check_spawn(&mut self, e: &Expr, inner: &Expr, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
         if ctx.in_kernel || ctx.unsafe_depth > 0 {
             // spawning from unsafe is allowed; only kernels cannot spawn
@@ -1683,6 +1948,14 @@ fn check_int_range(v: i128, ty: &Ty, span: Span) -> Result<(), CompileError> {
     } else {
         Err(CompileError::new(format!("integer literal {v} is out of range for {}", display_ty(ty)), span))
     }
+}
+
+fn par_numeric_elem(ty: &Ty) -> bool {
+    matches!(ty, Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64)
+}
+
+fn par_int_elem(ty: &Ty) -> bool {
+    matches!(ty, Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize)
 }
 
 fn is_ptr_scalar(ty: &Ty) -> bool {

@@ -4,6 +4,8 @@ FLUX compiles `gpu fn` kernels to Metal Shading Language (MSL) and runs them on 
 
 Part 3 (December 2026) keeps the Part 2 handle/buffer-safety model and adds explicit grid/threadgroup launch, threadgroup shared memory, barriers, per-statement MSL guard optimisation, automatic threadgroup sizing aligned to the pipeline execution width, runtime-filled hidden lengths, command-encoder reuse across a batched command buffer, and `gpu.last_gpu_ns()`. The benchmark suite (`benchmarks/gpu/run.py`) compares FLUX with native Metal, C, C++ and Rust on the M3.
 
+Part 4 (concurrency) did not change the Metal backend. It adds CPU runtime task-state/completion primitives (lock-free job states, join wait-stripes and one-shot completion events `__flux_completion_new/signal/wait/free`) intended as the base for future non-blocking GPU task submission and CPU/GPU dependency waits. These are currently C-runtime ABI only (not FLUX syntax), and GPU launches/reads/writes/sync remain synchronous/blocking as described below; no async GPU scheduling is claimed yet.
+
 ## Supported kernels
 
 ```flux

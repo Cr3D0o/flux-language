@@ -392,6 +392,44 @@ impl<'a> BorrowChecker<'a> {
                     }
                     Ok(())
                 }
+                Builtin::ParSum => {
+                    state.push_scope();
+                    if let Some(a) = args.first() {
+                        self.check_ref_arg(a, false, state, report, fn_name)?;
+                    }
+                    state.pop_scope();
+                    Ok(())
+                }
+                Builtin::ParScale | Builtin::ParFill => {
+                    for a in args.iter().skip(1) {
+                        self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                    }
+                    state.push_scope();
+                    if let Some(a) = args.first() {
+                        self.check_ref_arg(a, true, state, report, fn_name)?;
+                    }
+                    state.pop_scope();
+                    Ok(())
+                }
+                Builtin::ParAdd => {
+                    state.push_scope();
+                    for (i, a) in args.iter().enumerate() {
+                        self.check_ref_arg(a, i == 0, state, report, fn_name)?;
+                    }
+                    state.pop_scope();
+                    Ok(())
+                }
+                Builtin::ParMatmul => {
+                    if let Some(a) = args.get(3) {
+                        self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                    }
+                    state.push_scope();
+                    for (i, a) in args.iter().take(3).enumerate() {
+                        self.check_ref_arg(a, i == 0, state, report, fn_name)?;
+                    }
+                    state.pop_scope();
+                    Ok(())
+                }
                 _ => {
                     for a in args {
                         self.check_expr(a, Mode::Value, state, report, fn_name)?;
