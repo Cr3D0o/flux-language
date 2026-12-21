@@ -3,7 +3,7 @@ use std::collections::HashMap;
 pub type Val = u32;
 pub type BlockId = u32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IrTy {
     Unit,
     Bool,
@@ -74,21 +74,21 @@ impl Operand {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BinOp {
     Add, Sub, Mul, DivS, DivU, RemS, RemU,
     And, Or, Xor, Shl, ShrS, ShrU,
     FAdd, FSub, FMul, FDiv, FRem,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum UnOp {
     Neg,
     FNeg,
     Not,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CmpOp {
     Eq, Ne,
     LtS, LeS, GtS, GeS,
@@ -97,7 +97,7 @@ pub enum CmpOp {
     FEq, FNe,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CastOp {
     Trunc,
     ZExt,

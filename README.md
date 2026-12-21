@@ -12,8 +12,9 @@ The compiler (`fluxc`) has its own:
 - type checker with generic monomorphization and compile-time function evaluation
 - ownership, move, drop, and lexical borrow checker
 - typed SSA intermediate representation (IR)
-- optimizer passes (constant folding, algebraic simplification, mem2reg, DCE with dead-phi cleanup, CSE, inlining, LICM, loop-versioning bounds-check elimination, CFG cleanup, IR verifier)
-- LLVM IR emitter for CPU code
+- optimizer passes (constant folding and algebraic simplification, SCCP, GVN/CSE, DCE with dead-phi cleanup, alias-conservative DSE, CFG simplification and branch threading, cast/peephole elimination, strength reduction, mem2reg, inlining, constant-argument function specialisation, dead-function removal, LICM, loop-versioning bounds-check elimination, IR verifier)
+- LLVM IR emitter for CPU code with deterministic extern ordering, internal/nounwind definitions, `allocsize` allocator attributes and target-native tuning with fallback
+- incremental native-build cache in the driver (keyed by exact optimised LLVM IR, runtime archive, host triple, opt level and GPU mode)
 - Metal Shading Language (MSL) emitter for GPU kernels
 - command-line driver
 - C runtime and Objective-C Metal bridge
@@ -36,12 +37,14 @@ FLUX is **not** a wrapper around Rust, a Rust transpiler, or a modified Rust com
 | Concurrency and parallel execution (Part 4) | Auto-parallel canonical loops, `par_sum`, `par_scale`, `par_fill`, `par_add`, `par_matmul`, bounded `i64` channels, cancellation, pool shutdown/restart, runtime completion events; see below |
 | GPU kernels (`gpu fn`), `gpu.alloc::<T>`, `gpu.launch`, `gpu.launch_threads`, `gpu.read`, `gpu.write`, `gpu.sync`, `gpu.available`, `gpu.thread_id`, `gpu.local_id`, `gpu.group_id`, `gpu.group_size`, `gpu.barrier`, `gpu.threadgroup::<T>(len)`, `gpu.last_gpu_ns` | Implemented and tested on the real Apple M3 GPU via Metal; elements `f32` and `i32` only; host read/write/fill bounds, alloc overflow, explicit launch grid/group and stale handles are checked |
 | GPU codegen and runtime optimisations | Part 3: MSL guard batching/CSE and lexical bounds-fact elimination, threadgroup shared memory, explicit/automatic threadgroup sizing, reused compute encoder, runtime-filled hidden lengths, pipeline caching, bounded buffer cache; measured against native Metal, C, C++ and Rust below |
+| Compiler optimisation (Part 5) | Sparse conditional constant propagation, dominator-scoped GVN/CSE, DSE, CFG simplification/branch threading, LICM, strength reduction, redundant cast elimination, constant-argument specialisation, dead-function removal, dead stripping, native target tuning (`-mcpu=native`/`-march=native` at `--opt >= 2`, with fallback), and incremental build cache; see below |
+| Incremental native builds | Whole-program build cache enabled by default in the system temp `fluxc-cache` directory; set `FLUXC_CACHE_DIR` to change it or to an empty string to disable it. Frontend and optimizer still run; repeated native builds skip clang codegen and linking |
 | Benchmarks against Rust, C, C++ and native Metal | Implemented; measured results below |
 | Enums, `match`, traits/interfaces, closures, user-defined methods/`impl`, modules/imports, standard library I/O and process arguments, debug info | **Not implemented** |
 | Non-lexical lifetimes (NLL), returning references, references in fields/arrays/`Vec` | **Not implemented** (rejected with diagnostics) |
 | GPU `f64`, atomics, simdgroups, textures, kernel helper calls, automatic kernel fusion, MSL compiler CLI, CUDA/Vulkan/ROCm | **Not implemented** (`f64` is rejected because Metal does not support `double`; part 3 provides explicit `gpu.launch_threads`, threadgroup memory and barriers) |
 | Bounds-check elimination | Implemented for innermost loops whose index range fits a stable length: a preheader guard selects a check-free fast loop, and the original checked loop stays as the fallback; general range analysis is still limited |
-| Loop vectorization | No custom SIMD pass in `fluxc`; field-based `Vec` lowering plus `nocapture`/`noalias` runtime declarations let LLVM auto-vectorize hot loops |
+| Loop vectorization | No custom SIMD pass in `fluxc`; LLVM auto-vectorization emits NEON on Apple Silicon (verified by a codegen regression test) and uses AVX2/AVX-512 on x86 hosts where supported through the native target flags. Field-based `Vec` lowering, `nocapture`/`noalias` runtime declarations and `allocsize` attributes supply alignment and aliasing facts |
 | Linux/x86-64 support | Code paths exist, but only arm64 macOS was built and tested |
 
 ## Quick start
@@ -58,16 +61,18 @@ cargo build --release
 CLI:
 
 ```text
-fluxc check <file.flux> [--opt 0|1|2]
-fluxc build <file.flux> [-o <output>] [--opt 0|1|2] [--emit-llvm] [--emit-msl] [--stats]
-fluxc run <file.flux> [--opt 0|1|2] [--stats] [-- <program args...>]
+fluxc check <file.flux> [--opt 0|1|2|3]
+fluxc build <file.flux> [-o <output>] [--opt 0|1|2|3] [--emit-llvm] [--emit-msl] [--stats]
+fluxc run <file.flux> [--opt 0|1|2|3] [--stats] [-- <program args...>]
 fluxc version
 ```
+
+`--opt 0` skips FLUX passes and uses `clang -O0`; levels 1, 2 (default) and 3 run the FLUX optimizer pipeline and use the matching `clang -O1`, `-O2` and `-O3`. Levels 2 and 3 also specialise constant-argument functions, remove unused functions, inline small functions, run LICM and pass a host-native target flag to clang (with automatic fallback to the baseline target). Repeated `build` calls reuse the incremental cache in `FLUXC_CACHE_DIR` (default: system temp `fluxc-cache`); an empty value disables the cache.
 
 Run the tests and benchmarks:
 
 ```sh
-python3 tests/run.py        # examples, opt0-vs-opt2, runtime and compile-fail safety tests
+python3 tests/run.py        # examples, opt0/1/2/3 differentials, optimizer regressions, SIMD codegen, cache, runtime and compile-fail tests
 python3 benchmarks/run.py   # builds and times FLUX, Rust, C, C++ CPU versions
 python3 benchmarks/concurrency/run.py --rebuild  # Part 4 concurrency suite: FLUX, C, C++, Rust
 python3 benchmarks/gpu/run.py --trials 3   # GPU suite: FLUX, native Metal, C, C++, Rust
@@ -109,7 +114,7 @@ See [examples/](examples/) for working programs, including [`gpu_add.flux`](exam
 
 ## Benchmarks (measured on this machine)
 
-Machine: Apple M3, 8 GB unified memory, 8 CPU cores (4P + 4E), 10-core GPU, macOS 27.2.0 (Darwin 27.2.0), `rustc 1.100.1`, Apple `clang 21.0.0`. FLUX and Rust were built with `-O2`-class optimization; C/C++ with `clang -O2`. The original CPU/memory suite is in `benchmarks/results/latest.json` (Part 1 at `part1.json`, pre-Part-2 baseline at `part2_baseline.json`); the Part 4 concurrency suite is in `benchmarks/results/concurrency_part4.json`, with pre-change baseline at `part4_baseline.json` and old-vs-new runtime scheduler comparison at `concurrency_part4_scheduler_baseline.json`. Each timing is the median of 5 or 7 process runs after one warm-up; all variants print the same verified output. Memory figures come from a macOS interposer over process-wide `malloc`/`realloc` and libc `memcpy`/`memmove` and include startup allocations (about 55 for a CPU-only program). Full data, definitions and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Machine: Apple M3, 8 GB unified memory, 8 CPU cores (4P + 4E), 10-core GPU, macOS 27.2.0 (Darwin 27.2.0), `rustc 1.100.1`, Apple `clang 21.0.0`. FLUX and Rust were built with `-O2`-class optimization; C/C++ with `clang -O2`. The original CPU/memory suite is in `benchmarks/results/latest.json` (latest Part 5 run in `part5.json`, pre-Part-5 baseline in `part5_baseline.json`, interleaved old-vs-new codegen comparison in `part5_ab.json`; Part 1 at `part1.json`, pre-Part-2 baseline at `part2_baseline.json`); the Part 4 concurrency suite is in `benchmarks/results/concurrency_part4.json`, with pre-change baseline at `part4_baseline.json` and old-vs-new runtime scheduler comparison at `concurrency_part4_scheduler_baseline.json`. Each timing is the median of 5 or 7 process runs after one warm-up; all variants print the same verified output. Memory figures come from a macOS interposer over process-wide `malloc`/`realloc` and libc `memcpy`/`memmove` and include startup allocations (about 55 for a CPU-only program). Full data, definitions and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 Median wall time (lower is better):
 
@@ -191,7 +196,28 @@ Part 4 concurrency suite (`python3 benchmarks/concurrency/run.py --rebuild`, med
 | `producer_consumer` 2P/2C, 100k items each | 15.49 | 14.32 | 18.78 | 16.05 | 17.41 (4t) → 15.49 ms | 243% |
 | `memory` 4M f64 × 8 passes | 11.54 | 8.30 | 8.88 | 8.14 | 17.60 → 11.54 ms (1.52×) | 341% |
 
-Small workloads at 8 threads are startup-bound (FLUX 2.36–2.99 ms; nested 2.51 ms vs 127–150 ms for per-node OS threads). Same-source old-runtime (`7ac6f0c`) → Part 4 runtime medians: `nested` 3.97 → 3.52 ms (1.13×), `steal` 4.38 → 2.84 ms (1.54×), sequential spawn/join `spawn_many` 60.07 → 22.86 ms at 8 threads (2.63×) and 52.44 → 7.21 ms at 1 thread (7.27×), `par_sum` 7.98 → 7.98 ms (tie within noise). FLUX is at parity on matrix, faster than C/C++/Rust on nested and stealing and competitive on producer-consumer, while array, reduce and memory loops remain 15–42% slower than the best C/Rust loop because each separate parallel region pays job dispatch and join cost; context switches are far lower on nested (84 vs 13,540–14,955) and steal (71 vs 2,439–2,707). No claim is made that FLUX wins all workloads. `python3 tests/run.py` reports **119 PASS, 0 failures**, including the 10-mode runtime safety harness under normal, ThreadSanitizer and ASan/UBSan builds, concurrency compile-fail/runtime-fail tests, reference-parameter auto-par tests and existing GPU checks. `spawn` still takes only Copy scalar arguments and channels carry only `i64` values; owned cross-thread ownership transfer is not implemented.
+Small workloads at 8 threads are startup-bound (FLUX 2.36–2.99 ms; nested 2.51 ms vs 127–150 ms for per-node OS threads). Same-source old-runtime (`7ac6f0c`) → Part 4 runtime medians: `nested` 3.97 → 3.52 ms (1.13×), `steal` 4.38 → 2.84 ms (1.54×), sequential spawn/join `spawn_many` 60.07 → 22.86 ms at 8 threads (2.63×) and 52.44 → 7.21 ms at 1 thread (7.27×), `par_sum` 7.98 → 7.98 ms (tie within noise). FLUX is at parity on matrix, faster than C/C++/Rust on nested and stealing and competitive on producer-consumer, while array, reduce and memory loops remain 15–42% slower than the best C/Rust loop because each separate parallel region pays job dispatch and join cost; context switches are far lower on nested (84 vs 13,540–14,955) and steal (71 vs 2,439–2,707). No claim is made that FLUX wins all workloads. The Part 4 suite reported **119 PASS, 0 failures**, including the 10-mode runtime safety harness under normal, ThreadSanitizer and ASan/UBSan builds, concurrency compile-fail/runtime-fail tests, reference-parameter auto-par tests and existing GPU checks; the Part 5 suite below reports 146 PASS, 0 failures. `spawn` still takes only Copy scalar arguments and channels carry only `i64` values; owned cross-thread ownership transfer is not implemented.
+
+### Part 5 compiler optimisation pass (December 21, 2026)
+
+The optimizer now runs sparse conditional constant propagation (SCCP), dominator-scoped structural-hash GVN/CSE, alias-conservative dead-store elimination (DSE), CFG simplification with trampolines removed (preserving loop preheaders), redundant-branch threading, redundant cast elimination, power-of-two strength reduction (`mul`/unsigned `div`/`rem` to `shl`/`shr`/`and`), clearer PHI cleanup, LICM over all blocks of natural loops, constant-argument function specialisation, reachability-based dead-function removal, and the existing mem2reg, inlining and loop-versioning BCE passes. The LLVM backend now emits non-`main` functions as `internal nounwind`, sorts extern declarations for deterministic IR, adds `allocsize` attributes to the allocator runtime declarations and uses shifted GEPs for power-of-two `AddrIndex` strides. The driver maps `--opt 0..3` to matching `clang -O0..-O3`, uses `-mcpu=native` (aarch64) or `-march=native` (x86-64) at levels 2–3 with a retry without native on failure, links with `-Wl,-dead_strip` (macOS) or `-Wl,--gc-sections` (Linux), and caches native executables keyed by the exact optimised LLVM IR, runtime archive, host triple, opt level and GPU mode. `--stats` reports each pass's work; new regression programs cover SCCP, GVN/CSE, DSE, LICM/strength reduction, specialisation/dead functions, loop-parameter safety, CFG/casts, nested generics/borrowing, SIMD codegen and cache determinism.
+
+Final CPU suite (`benchmarks/run.py`, same machine; `poly` added; medians in ms):
+
+| Workload | FLUX before | FLUX | Rust | C | C++ |
+|---|---:|---:|---:|---:|---:|
+| `fib` | 99.93 | 99.80 | 99.33 | 103.27 | 105.14 |
+| `sieve` | 16.65 | 17.55 | 17.84 | 16.19 | 17.68 |
+| `matmul` | 7.01 | 6.80 | 7.07 | 6.60 | 6.59 |
+| `array_sum` | 6.77 | 6.73 | 7.11 | 6.68 | 6.29 |
+| `mem_stream` | 31.76 | 31.37 | 36.27 | 29.09 | 40.17 |
+| `par_sum` | 8.14 | 8.55 | 8.87 | 8.87 | 8.62 |
+| `vec_grow` | 7.57 | 8.21 | 13.57 | 7.92 | 13.37 |
+| `str_build` | 4.99 | 5.78 | 4.75 | 4.85 | 4.83 |
+| `alloc_churn` | 13.12 | 13.21 | 11.97 | 11.89 | 12.95 |
+| `poly` | — | 31.51 | 31.30 | 31.15 | 32.10 |
+
+Runtime stays at parity within the suite's 10–30% run-to-run variance; do not read the small differences as a speedup. The deterministic compiler gains are larger: dead stripping cuts CPU-only FLUX binaries from about 75 KB to 34–35 KB (53 KB for `par_sum`, which uses the task runtime), disassembled text instructions from 5,652–5,929 to 44–1,334, with 52 SIMD instructions in `array_sum`, 32 in `mem_stream`, 28 in `matmul`, 26 in `sieve` and 18 in `par_sum`. Cold compile time stays 40–52 ms with about 39 MB peak compiler RSS (clang plus fluxc, unchanged from baseline); a warm cached build takes 4–6 ms (one 21 ms outlier) and 3–4 MB peak RSS. In an interleaved before/after A/B run (`part5_ab.json`, stored pre-Part-5 IR vs new IR/flags), runtime changes were between −7.2% and +2.0% with most workloads within ±1–4%, confirming parity rather than a broad kernel speedup. Tests pass with **146 PASS, 0 failures**, including `--opt 0/1/2/3` differentials across all examples and new optimizer programs, Metal/GPU tests and the SIMD codegen check. Full methods, caveats and per-workload compiler metrics are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); architecture details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Repository layout
 
@@ -199,7 +225,7 @@ Small workloads at 8 threads are startup-bound (FLUX 2.36–2.99 ms; nested 2.51
 src/            fluxc compiler (lexer, parser, sema, borrow, IR, opt, LLVM and MSL emitters, driver)
 runtime/        C runtime (flux_rt.c) and Objective-C Metal bridge (flux_metal.m)
 examples/       working FLUX programs
-tests/          example runner, opt0-vs-opt2 checks, runtime-fail/GPU tests, compile-fail safety tests
+tests/          example runner, opt0-vs-opt3 differentials, optimizer/SIMD/cache regressions, runtime-fail/GPU tests, compile-fail safety tests
 benchmarks/     FLUX/Rust/C/C++ CPU benchmark sources/results; benchmarks/concurrency/ has the Part 4 concurrency suite; benchmarks/gpu/ has the Part 3 GPU suite (FLUX, native Metal, C, C++, Rust)
 docs/           language, architecture, GPU, benchmarks, and roadmap documentation
 ```

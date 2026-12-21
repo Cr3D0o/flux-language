@@ -1,6 +1,6 @@
 # FLUX Benchmarks
 
-All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the original CPU/memory suite is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json), with snapshots at [part1.json](../benchmarks/results/part1.json) and the pre-optimisation baseline [part2_baseline.json](../benchmarks/results/part2_baseline.json). Part 4 concurrency measurements are in [concurrency_part4.json](../benchmarks/results/concurrency_part4.json), the pre-change baseline in [part4_baseline.json](../benchmarks/results/part4_baseline.json), and the same-source old-vs-new runtime scheduler comparison in [concurrency_part4_scheduler_baseline.json](../benchmarks/results/concurrency_part4_scheduler_baseline.json). GPU measurements are in [gpu_memory.json](../benchmarks/results/gpu_memory.json), the Part 3 cross-language GPU suite in [gpu_part3.json](../benchmarks/results/gpu_part3.json), and the Part 2 vs Part 3 probe comparison in [gpu_part3_baseline_probes.json](../benchmarks/results/gpu_part3_baseline_probes.json). Re-run with:
+All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the original CPU/memory suite is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json), with snapshots at [part1.json](../benchmarks/results/part1.json), the pre-optimisation baseline [part2_baseline.json](../benchmarks/results/part2_baseline.json), the Part 5 baseline [part5_baseline.json](../benchmarks/results/part5_baseline.json), the final Part 5 run [part5.json](../benchmarks/results/part5.json), and the interleaved old-vs-new codegen comparison [part5_ab.json](../benchmarks/results/part5_ab.json). Part 4 concurrency measurements are in [concurrency_part4.json](../benchmarks/results/concurrency_part4.json), the pre-change baseline in [part4_baseline.json](../benchmarks/results/part4_baseline.json), and the same-source old-vs-new runtime scheduler comparison in [concurrency_part4_scheduler_baseline.json](../benchmarks/results/concurrency_part4_scheduler_baseline.json). GPU measurements are in [gpu_memory.json](../benchmarks/results/gpu_memory.json), the Part 3 cross-language GPU suite in [gpu_part3.json](../benchmarks/results/gpu_part3.json), and the Part 2 vs Part 3 probe comparison in [gpu_part3_baseline_probes.json](../benchmarks/results/gpu_part3_baseline_probes.json). Re-run with:
 
 ```sh
 cargo build --release
@@ -18,8 +18,8 @@ python3 benchmarks/gpu/run.py --trials 3
 | Machine | Apple M3 MacBook Pro, 8 GB unified memory, 8 CPU cores (4 performance + 4 efficiency), 10-core GPU |
 | OS | macOS 27.2.0, Darwin 27.2.0 arm64 (T8122), Metal 4 framework |
 | Compilers | `fluxc 0.1.0` (release, this repo), `rustc 1.100.1`, Apple `clang 21.0.0`, Apple `clang++ 21.0.0` |
-| Optimization | FLUX: own `--opt 2` pipeline + `clang -O2`; Rust: `rustc -O`; C: `clang -O2 -lm`; C++: `clang++ -O2 -std=c++17 -lm` |
-| Date | December 20, 2026 |
+| Optimization | FLUX: own `--opt 2` pipeline + `clang -O2 -mcpu=native` (fallback without native if needed) + `-Wl,-dead_strip`; Rust: `rustc -O`; C: `clang -O2 -lm`; C++: `clang++ -O2 -std=c++17 -lm` |
+| Date | December 21, 2026 |
 
 The machine was not isolated: other desktop processes, power management, and thermal state add noise. Each benchmark runs one warm-up execution, then records the full process wall-clock time for 5 runs (`fib`, `matmul`, `array_sum`, `mem_stream`, `vec_grow`, `str_build`) or 7 runs (`sieve`, `par_sum`, `alloc_churn`); the table reports the median. Every variant must print the same verified output; a mismatch fails the run after timing. Peak RSS is measured for one execution with `/usr/bin/time -l` (reported below in MB = 10^6 bytes). Compile time is one measured build of source to native binary, including driver process startup and linking; it excludes the one-time `cargo build --release` of the compiler itself. On macOS, a separate one-shot run under the interposer `benchmarks/mem_track.c` records process-wide allocation and copy counts; the interposer is not present in timing runs.
 
@@ -36,6 +36,7 @@ CPU utilisation is measured around each timed run with `resource.getrusage(resou
 - **vec_grow**: push 4,000,000 `i64` values into a growable vector (FLUX `Vec<T>`, Rust `Vec<T>`, C `realloc`-grown array, C++ `std::vector<i64>`) starting with no reserved capacity; each value is `3*i + 1`. Prints the sum `23999998000000` and length `4000000`. Tests capacity doubling, growth copies, peak memory, and reuse of the old buffer.
 - **str_build**: start with an empty `String`/`std::string` and append the 8-byte text `abcdefgh` 200,000 times (1,600,000 bytes total). Prints the length `1600000`. Tests string growth and the extra copy on each append.
 - **alloc_churn**: 500,000 iterations, each creating an 8-element `i64` vector with capacity 8, filling `v[j] = k + j`, reading `v[0] + v[7]`, and dropping the vector. Prints `250003000000`. Tests repeated heap allocation/free without growth.
+- **poly**: 12,000,000 iterations of a deterministic integer mixing loop (`t = (x*1103515245 + 12345) & 2147483647; u = t >> 7; v = t ^ u; x = (v*31 + t) & 4294967295; s = (s + x) & 1073741823`, starting from `x = 1, s = 0`). Prints `608869274`. Exercises scalar arithmetic, bit operations, inlining and constant-argument specialisation.
 
 FLUX/Rust/C++ variants use their language's safe/indexed vector API (`Vec<T>` / `std::vector::operator[]`, which does not check in C++); C uses raw `malloc` arrays. FLUX `Vec` indexing and Rust slice/Vec indexing include bounds checks; C and C++ do not.
 
@@ -429,11 +430,54 @@ The sequential spawn/join win comes from inline task blocks plus the TLS job cac
 5. **GPU preparation, not a rewrite.** `__flux_completion_new/signal/wait/free` and lock-free task-state/join primitives are in the runtime as the base for future non-blocking GPU tasks and CPU/GPU dependency waits; they are not wired to Metal or exposed in FLUX syntax yet. The Metal backend is unchanged and all existing GPU tests pass.
 6. **Measured gaps (not hidden).** FLUX `array` is 37% slower than C, `reduce` 19% slower than C and 15% slower than Rust, `memory` 39% slower than C and 42% slower than Rust at 8 threads. Main cause: each source-level parallel region (8 map loops, 16 reductions, 8 scalar maps) launches and joins a fresh set of runtime tasks; C/Rust reuse their thread loops per pass and have lower dispatch/join overhead. FLUX `steal` uses only 128% CPU at 8 threads yet has the lowest wall time (3.21 ms) because the 1,024 short tasks finish in ~3 ms; C/C++/Rust average 479–526% CPU but wall is 8.7–12.1 ms because they create and join one OS thread per child task. `producer_consumer` is 1.08× slower than C and faster than C++/Rust; `matrix` is within noise of C/Rust. Full test suite result for Part 4: **119 PASS, 0 failures** (`tests/run.py`), including existing GPU feature/guard/safety/reuse tests; no GPU regression was observed. Owned cross-thread transfer (non-Copy spawn arguments/results or channels) is not implemented; spawn remains Copy-scalar-only and channels carry only `i64`.
 
+## Part 5 compiler optimisation (final run, December 21, 2026)
+
+The Part 5 pass targets the FLUX optimizer, LLVM emission, host tuning and compilation pipeline without changing safety rules. `benchmarks/run.py` now also records disassembled text/SIMD/load-store instruction counts, cold and warm compiler peak RSS, repeated-build compile time, and the `poly` scalar workload. The FLUX cache is fresh per benchmark run; `compile_s` is a cold build (cache miss), `repeat_compile_s` is an immediate second build of the same source, `compiler_peak_rss_bytes` runs `/usr/bin/time -l` with `FLUXC_CACHE_DIR` set empty so clang's codegen/link memory is included, and `repeat_compiler_peak_rss_bytes` measures the cache-hit build. Baseline values come from `part5_baseline.json`, measured before Part 5 with the same time/RSS/codegen method (without the cache fields or `poly`). Codegen counts are heuristic disassembly counts and include linked runtime code that survived link-time stripping, so compare FLUX before/after with the same method; C/Rust link different runtime/system libraries.
+
+### Final cross-language wall time (median ms, lower is better)
+
+| Workload | FLUX before | FLUX | Rust | C | C++ |
+|---|---:|---:|---:|---:|---:|
+| `fib` | 99.93 | 99.80 | 99.33 | 103.27 | 105.14 |
+| `sieve` | 16.65 | 17.55 | 17.84 | 16.19 | 17.68 |
+| `matmul` | 7.01 | 6.80 | 7.07 | 6.60 | 6.59 |
+| `array_sum` | 6.77 | 6.73 | 7.11 | 6.68 | 6.29 |
+| `mem_stream` | 31.76 | 31.37 | 36.27 | 29.09 | 40.17 |
+| `par_sum` | 8.14 | 8.55 | 8.87 | 8.87 | 8.62 |
+| `vec_grow` | 7.57 | 8.21 | 13.57 | 7.92 | 13.37 |
+| `str_build` | 4.99 | 5.78 | 4.75 | 4.85 | 4.83 |
+| `alloc_churn` | 13.12 | 13.21 | 11.97 | 11.89 | 12.95 |
+| `poly` | — | 31.51 | 31.30 | 31.15 | 32.10 |
+
+### Generated code, binary size and compile metrics (FLUX)
+
+| Workload | Bytes before | Bytes after | Insns before | Insns after | SIMD | Load/store | Cold compile ms | Warm compile ms | Cold RSS MB | Warm RSS MB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fib` | 75,040 | 33,696 | 5,652 | 50 | 0 | 16 | 44 | 4 | 38.8 | 3.0 |
+| `sieve` | 75,064 | 34,824 | 5,808 | 381 | 26 | 72 | 48 | 5 | 39.2 | 3.8 |
+| `matmul` | 75,000 | 34,776 | 5,929 | 502 | 28 | 111 | 52 | 6 | 39.0 | 4.1 |
+| `array_sum` | 75,000 | 33,720 | 5,725 | 123 | 52 | 20 | 44 | 4 | 39.1 | 3.5 |
+| `mem_stream` | 75,048 | 34,792 | 5,910 | 483 | 32 | 101 | 50 | 21 | 39.3 | 4.1 |
+| `par_sum` | 75,496 | 53,304 | 5,920 | 1,334 | 18 | 313 | 46 | 4 | 38.9 | 3.8 |
+| `vec_grow` | 75,000 | 34,552 | 5,667 | 204 | 0 | 52 | 41 | 5 | 39.0 | 3.3 |
+| `str_build` | 75,000 | 34,376 | 5,649 | 141 | 0 | 49 | 40 | 4 | 39.0 | 3.1 |
+| `alloc_churn` | 75,048 | 34,792 | 5,686 | 259 | 0 | 63 | 43 | 5 | 38.9 | 3.4 |
+| `poly` | — | 33,688 | — | 44 | 0 | 12 | 41 | 5 | 39.1 | 3.1 |
+
+**Deterministic results.** Dead stripping and internal linkage shrink CPU-only binaries by about 54% (75 KB to 34–35 KB; `par_sum` is 53 KB because it uses task-runtime entry points that cannot be stripped), and disassembled instruction text drops from about 5,700–5,900 instructions to 44–1,334. The `array_sum` kernel uses 52 NEON/SIMD instructions, `mem_stream` 32, `matmul` 28, `sieve` 26 and `par_sum` 18; scalar workloads (`fib`, `vec_grow`, `str_build`, `alloc_churn`, `poly`) have no SIMD instructions. Cold compile time is 40–52 ms, basically unchanged from baseline (43–56 ms), and cold peak RSS stays about 39 MB because clang still runs. Warm cache hits take 4–6 ms (the `mem_stream` 21 ms entry is an outlier in this run) and only 3–4 MB peak RSS, roughly 10× faster and 10× lower memory for repeated identical builds.
+
+**Runtime is parity, not a broad speedup.** The full-suite differences above are inside the 10–30% process-run variance documented below (for example, FLUX `str_build` is 5.78 ms here vs 4.99 ms before, while the interleaved A/B below is −7.2%). `part5_ab.json` contains an alternating-process comparison of the stored pre-Part-5 IR compiled with the old flags against new IR with new flags (`new_vs_base_percent`: fib −0.5%, sieve −1.2%, matmul 0.0%, array_sum +2.0%, mem_stream −0.1%, vec_grow −1.4%, str_build −7.2%, alloc_churn −4.0%, par_sum −2.5%; `poly` is new). An earlier alternating run varied within roughly ±5% on most workloads, so we claim no stable kernel speedup. Host-native target flags (`-mcpu=native`/`-march=native`) plus dead stripping do reduce binary size and tend to trim startup overhead; `--opt 3` is available for aggressive LLVM `-O3` but is not the default because controlled runs were mixed (it helped `fib` and hurt `sieve`).
+
+**Vectorisation and loop handling.** FLUX does not have a custom SIMD pass: LLVM's auto-vectorizer uses established alignment/aliasing facts (`Vec` field lowering, `noalias` allocator returns, `nocapture` arguments, `allocsize`) and native NEON/AVX2/AVX-512 target features to vectorise eligible loops. The new `optim_vector.flux` regression confirms release codegen contains vector instructions on this Apple Silicon host and produces the same result as `-O0`; x86 AVX2/AVX-512 paths are emitted through `-march=native` but were not run on this arm64 machine. FLUX's own loop passes contribute LICM, strength reduction, loop-versioning BCE, redundant-branch threading and shifted GEP address calculations; general unrolling, induction-variable simplification, loop unswitching/interchange where legal and vectorisation are delegated to LLVM `-O2`/`-O3`. No custom loop interchange or fusion pass was added, and alignment/aliasing safety is unchanged: proven bounds checks still use a guard plus original checked fallback.
+
+Full regression result: **146 PASS, 0 failures** (`tests/run.py`), including `--opt 0/1/2/3` differentials across all examples, new optimizer/hash/cache/deterministic-IR/SIMD regressions, the 10-mode concurrency runtime harness under normal/TSan/ASan/UBSan, and all Metal/GPU tests. No GPU codegen or Metal runtime changes were made in Part 5.
+
 ## Reproducibility notes
 
 - The CPU runner raises an error if any language prints a different result for a benchmark; the Part 3 GPU runner verifies expected checksums for every implementation and both matmul variants.
 - Part 3 GPU benchmarks were run with `python3 benchmarks/gpu/run.py --trials 3`; the CPU/memory suite used the separate `benchmarks/run.py` runner and its own `-O2` conventions. The Part 3 CPU harnesses use `clang -O3`/`rustc -O`, not the CPU suite's earlier `clang -O2`; compare throughput within the Part 3 run.
-- `--opt 0` disables FLUX's own passes and compiles with `clang -O0`; corpora here use the default `--opt 2` (FLUX passes + `clang -O2`).
+- `--opt 0` disables FLUX's own passes and compiles with `clang -O0`; `--opt 1`, `2` and `3` map to `clang -O1`, `-O2` and `-O3`. Corpora here use the default `--opt 2` (FLUX passes + `clang -O2` + native host target flags at levels 2–3).
+- Part 5 compiler RSS is `/usr/bin/time -l` maximum RSS of the driver plus its clang child; cold values disable the incremental cache (`FLUXC_CACHE_DIR=""`), warm values hit the cache and skip clang. `benchmarks/results/part5.json`/`part5_ab.json` hold the raw Part 5 numbers; codegen counts are heuristic disassembly counts and can change with linker dead stripping or target flags.
 - The M3 has heterogeneous cores; macOS schedules the single-threaded benchmark processes on performance cores when possible, but this is not pinned. Run-to-run variance is large on millisecond-scale process runs (10–30% on absolute times between the last two runs); compare languages within one run. The large improvements on `sieve`/`matmul` over the old baseline are far above that variance. FLUX-vs-Rust differences of a few percent should be read as parity, not a stable lead or gap; `matmul` varied from ~1% to 16% between runs.
 - These benchmarks are small microbenchmarks chosen to compare language implementations on identical algorithms. They do not cover all workloads (huge heaps, I/O, startup-heavy applications, long-running multithreaded scaling). Memory-copy volume is libc-call volume: inlined copies are invisible to the interposer, and `realloc` movement can appear in both `realloc_moved_bytes` and `copied_bytes` when libc calls the interposed `memmove`. Only `copied_bytes` is reported as `copy_bytes_total`; use `part2_baseline.json` vs `latest.json` for the same methodology.
 - The macOS memory interposer requires `DYLD_INSERT_LIBRARIES`; builds are not run under it for timing, so timing and memory numbers are separate runs. Peak RSS uses `/usr/bin/time -l` (`ru_maxrss`), which reports resident pages including shared library/Metal startup memory. The GPU cache's 64 MB cap is a fixed policy, not a tuned optimum across all hardware; it was chosen to bound retention while keeping the measured 4 MB repeated-allocation case reused.

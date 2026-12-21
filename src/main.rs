@@ -8,8 +8,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn usage() -> ! {
     eprintln!(
         "fluxc {VERSION} - FLUX systems programming language compiler\n\n\
-USAGE:\n  fluxc check <file.flux> [--opt 0|1|2]\n  fluxc build <file.flux> [-o <output>] [--opt 0|1|2] [--emit-llvm] [--emit-msl] [--stats]\n  fluxc run <file.flux> [--opt 0|1|2] [--stats] [-- <program args...>]\n  fluxc version\n\n\
-OPTIONS:\n  --opt N        FLUX optimization pipeline level (default 2; 0 disables)\n  --emit-llvm    Print generated LLVM IR to stdout before linking\n  --emit-msl     Print generated Metal Shading Language to stdout\n  --stats        Print optimizer statistics to stderr\n  -o <path>      Output binary path for build (default: a.out)\n"
+USAGE:\n  fluxc check <file.flux> [--opt 0|1|2|3]\n  fluxc build <file.flux> [-o <output>] [--opt 0|1|2|3] [--emit-llvm] [--emit-msl] [--stats]\n  fluxc run <file.flux> [--opt 0|1|2|3] [--stats] [-- <program args...>]\n  fluxc version\n\n\
+OPTIONS:\n  --opt N        FLUX optimization pipeline level (default 2; 0 disables, 3 enables aggressive LLVM loops)\n  --emit-llvm    Print generated LLVM IR to stdout before linking\n  --emit-msl     Print generated Metal Shading Language to stdout\n  --stats        Print optimizer statistics to stderr\n  -o <path>      Output binary path for build (default: a.out)\n"
     );
     std::process::exit(2);
 }
@@ -19,8 +19,9 @@ fn parse_opt(v: &str) -> u32 {
         "0" => 0,
         "1" => 1,
         "2" => 2,
+        "3" => 3,
         _ => {
-            eprintln!("error: --opt expects 0, 1, or 2 (got '{v}')");
+            eprintln!("error: --opt expects 0, 1, 2, or 3 (got '{v}')");
             std::process::exit(2);
         }
     }

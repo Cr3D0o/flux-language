@@ -160,12 +160,25 @@ impl Ctx {
                 if let Operand::Const(Const::Int(i)) = index {
                     let off = (*i as i64).wrapping_mul(*stride as i64);
                     let _ = writeln!(o, "  %v{dst} = getelementptr i8, ptr {}, i64 {}", base_s, off);
+                } else if *stride == 0 {
+                    let _ = writeln!(o, "  %v{dst} = getelementptr i8, ptr {}, i64 0", base_s);
                 } else {
-                    let n = self.tmp;
-                    self.tmp += 1;
-                    let tmp = format!("%t{n}");
-                    let _ = writeln!(o, "  {} = mul i64 {}, {}", tmp, idx_s, *stride as i64);
-                    let _ = writeln!(o, "  %v{dst} = getelementptr i8, ptr {}, i64 {}", base_s, tmp);
+                    let scale_expr = if *stride == 1 {
+                        idx_s
+                    } else if stride.is_power_of_two() {
+                        let n = self.tmp;
+                        self.tmp += 1;
+                        let tmp = format!("%t{n}");
+                        let _ = writeln!(o, "  {} = shl i64 {}, {}", tmp, idx_s, stride.trailing_zeros());
+                        tmp
+                    } else {
+                        let n = self.tmp;
+                        self.tmp += 1;
+                        let tmp = format!("%t{n}");
+                        let _ = writeln!(o, "  {} = mul i64 {}, {}", tmp, idx_s, *stride as i64);
+                        tmp
+                    };
+                    let _ = writeln!(o, "  %v{dst} = getelementptr i8, ptr {}, i64 {}", base_s, scale_expr);
                 }
             }
             Inst::Call { dst, callee, args, ret } => {
@@ -289,7 +302,12 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
     let _ = writeln!(o, "target triple = \"{}\"", triple);
     let _ = writeln!(o);
     let _ = writeln!(o, "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)");
-    for e in module.externs.values() {
+    // Sort declarations so emitted IR is deterministic across runs. Hash map
+    // iteration order otherwise changes the text and defeats cached builds.
+    let mut extern_names: Vec<&String> = module.externs.keys().collect();
+    extern_names.sort();
+    for name in extern_names {
+        let e = &module.externs[name];
         // llvm.memcpy is already declared above; do not duplicate it.
         if e.name.starts_with("llvm.") {
             continue;
@@ -321,7 +339,15 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
                     attrs.push_str(" cold");
                 }
                 attrs.push_str(" nounwind");
-                let _ = writeln!(o, "declare {} @{}({}){}", ret, e.name, ps.join(", "), attrs);
+                // Fresh allocation sizes let LLVM reason about object bounds and
+                // remove dead allocations without assuming a general allocator.
+                let alloc_attr = match e.name.as_str() {
+                    "__flux_alloc" => " allocsize(0)",
+                    "__flux_vec_alloc" => " allocsize(0, 1)",
+                    "__flux_realloc" => " allocsize(2)",
+                    _ => "",
+                };
+                let _ = writeln!(o, "declare {} @{}({}){}{}", ret, e.name, ps.join(", "), attrs, alloc_attr);
             }
             None => {
                 let _ = writeln!(o, "{}", plain_sig(&e.params, e.ret));
@@ -343,7 +369,8 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
     for f in &module.functions {
         ctx.tmp = 0;
         let params: Vec<String> = f.params.iter().map(|p| format!("{} %v{}", ty_name(p.ty), p.val)).collect();
-        let _ = writeln!(ctx.out, "define {} @{}({}) {{", ty_name(f.ret), f.name, params.join(", "));
+        let linkage = if f.name == "main" { "" } else { "internal " };
+        let _ = writeln!(ctx.out, "define {}{} @{}({}) nounwind {{", linkage, ty_name(f.ret), f.name, params.join(", "));
         for b in &f.blocks {
             let _ = writeln!(ctx.out, "b{}:", b.id);
             for inst in &b.insts {

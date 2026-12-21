@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run FLUX example programs and compile-fail safety tests."""
 import os
+import platform
+import re
 import stat
 import subprocess
 import sys
@@ -33,18 +35,16 @@ EXAMPLES = {
     "vec_nested_grow.flux": "20\n1980",
 }
 
-DIFF_EXAMPLES = [
-    "basics.flux",
-    "inline_loop.flux",
-    "owned_array.flux",
-    "vec_push_alias.flux",
-    "nested_owned.flux",
-    "generics.flux",
-    "bce_loop.flux",
-    "bce_offsets.flux",
-    "vec_growth.flux",
-    "string_growth.flux",
-    "vec_nested_grow.flux",
+DIFF_EXAMPLES = list(EXAMPLES.keys()) + [
+    "optim_sccp.flux",
+    "optim_dse.flux",
+    "optim_gvn.flux",
+    "optim_licm_strength.flux",
+    "optim_specialize.flux",
+    "optim_loop_param.flux",
+    "optim_nested_generics_borrow.flux",
+    "optim_cfg_casts.flux",
+    "optim_vector.flux",
 ]
 
 
@@ -64,17 +64,99 @@ def main():
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:500])
-    # Optimizer differential checks: --opt 0, --opt 1 and --opt 2 must agree exactly.
+    # Optimizer differential checks: every optimization level (debug -O0
+    # through aggressive -O3) must produce the same result.
     for name in DIFF_EXAMPLES:
+        path = (ROOT / "examples" / name) if (ROOT / "examples" / name).exists() else (ROOT / "tests" / "runtime" / name)
         outs = {}
-        for opt in ("0", "1", "2"):
-            r = run([str(FLUXC), "run", str(ROOT / "examples" / name), "--opt", opt])
+        for opt in ("0", "1", "2", "3"):
+            r = run([str(FLUXC), "run", str(path), "--opt", opt])
             outs[opt] = (r.returncode, r.stdout.strip())
         ok = len(set(outs.values())) == 1 and outs["0"][0] == 0
-        print(f"{'PASS' if ok else 'FAIL'} opt0-vs-opt1-vs-opt2 {name}")
+        print(f"{'PASS' if ok else 'FAIL'} opt0-vs-opt1-vs-opt2-vs-opt3 {name}")
         if not ok:
             failures += 1
             print("  ", outs)
+    # Optimizer regression checks: each pass must run, keep exact results, and
+    # report its work through --stats.
+    optimizer_cases = (
+        ("optim_sccp.flux", "12", ("SCCP constants propagated:",)),
+        ("optim_dse.flux", "63", ("dead stores removed:", "GVN/CSE:")),
+        ("optim_gvn.flux", "81\n29", ("GVN/CSE:",)),
+        ("optim_licm_strength.flux", "37131", ("LICM hoisted instructions:", "strength reduction:")),
+        ("optim_specialize.flux", "395", ("functions specialised:", "unused functions removed:", "specialised call sites:")),
+        ("optim_loop_param.flux", "511388\n627243\n0", ()),
+        ("optim_nested_generics_borrow.flux", "32\n0\n-2\n2", ("CFG simplifications:", "GVN/CSE:", "inlined calls:")),
+        ("optim_cfg_casts.flux", "33", ("CFG simplifications:", "redundant casts removed:", "functions specialised:")),
+    )
+    for name, expected, needed_stats in optimizer_cases:
+        path = ROOT / "tests" / "runtime" / name
+        r = run([str(FLUXC), "run", str(path), "--opt", "2", "--stats"])
+        ok = r.returncode == 0 and r.stdout.strip() == expected and all(k in r.stderr for k in needed_stats)
+        print(f"{'PASS' if ok else 'FAIL'} optimizer regression {name}")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+    # Release codegen must vectorise a simple numeric reduction loop on hosts
+    # with SIMD support, while keeping the same result as -O0.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        exe = td / "vector_bin"
+        r = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "optim_vector.flux"), "--opt", "2", "-o", str(exe)])
+        rr = run([str(exe)]) if r.returncode == 0 else None
+        dis = None
+        if exe.exists():
+            if sys.platform == "darwin":
+                dis = run(["otool", "-tV", str(exe)])
+            else:
+                dis = run(["objdump", "-d", str(exe)])
+        vec_count = 0
+        if dis is not None and dis.returncode == 0:
+            pat = re.compile(r"\b(v\d+|q\d+|add\.2d|fadd\.2d|xmm\d+|ymm\d+|zmm\d+|vpadd|paddq)\b")
+            vec_count = sum(1 for line in dis.stdout.splitlines() if pat.search(line))
+        arch = platform.machine().lower()
+        simd_host = arch in ("arm64", "aarch64", "x86_64", "amd64")
+        have_disasm = dis is not None and dis.returncode == 0
+        ok = (
+            r.returncode == 0 and rr is not None and rr.returncode == 0
+            and rr.stdout.strip() == "98176"
+            and (not simd_host or not have_disasm or vec_count > 0)
+        )
+        print(f"{'PASS' if ok else 'FAIL'} SIMD vector codegen (vector instructions: {vec_count})")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", getattr(rr, 'stdout', None), "stderr:", r.stderr[:500])
+    # Incremental build cache: identical builds reuse the cached binary, and a
+    # source change must miss the cache and produce the new result.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        cache_src = td / "cached.flux"
+        cache_env = dict(os.environ)
+        cache_env["FLUXC_CACHE_DIR"] = str(td / "cache")
+        cache_src.write_text("fn main() -> i32 { println(41); return 0; }\n")
+        b1 = run([str(FLUXC), "build", str(cache_src), "-o", str(td / "one")], env=cache_env)
+        b2 = run([str(FLUXC), "build", str(cache_src), "-o", str(td / "two")], env=cache_env)
+        r1 = run([str(td / "one")]) if b1.returncode == 0 else None
+        r2 = run([str(td / "two")]) if b2.returncode == 0 else None
+        entries = list((td / "cache").glob("*.bin")) if (td / "cache").exists() else []
+        cache_src.write_text("fn main() -> i32 { println(42); return 0; }\n")
+        b3 = run([str(FLUXC), "build", str(cache_src), "-o", str(td / "three")], env=cache_env)
+        r3 = run([str(td / "three")]) if b3.returncode == 0 else None
+        entries3 = list((td / "cache").glob("*.bin")) if (td / "cache").exists() else []
+        ir1 = run([str(FLUXC), "build", str(cache_src), "--emit-llvm", "-o", str(td / "ir_a")], env=cache_env)
+        ir2 = run([str(FLUXC), "build", str(cache_src), "--emit-llvm", "-o", str(td / "ir_b")], env=cache_env)
+        ok = (
+            b1.returncode == 0 and b2.returncode == 0 and b3.returncode == 0
+            and r1 is not None and r1.stdout.strip() == "41"
+            and r2 is not None and r2.stdout.strip() == "41"
+            and r3 is not None and r3.stdout.strip() == "42"
+            and len(entries) == 1 and len(entries3) == 2
+            and ir1.returncode == 0 and ir2.returncode == 0 and ir1.stdout == ir2.stdout
+        )
+        print(f"{'PASS' if ok else 'FAIL'} incremental build cache, invalidation and deterministic IR")
+        if not ok:
+            failures += 1
+            print("  builds:", [b1.returncode, b2.returncode, b3.returncode], "outputs:", [getattr(r, 'stdout', None) for r in (r1, r2, r3)], "cache:", len(entries), len(entries3), "\n  stderr:", b1.stderr[:400], b2.stderr[:400], b3.stderr[:400])
     # CPU-only runtime checks.
     runtime_expected = (
         ("nested_spawn.flux", "42"),

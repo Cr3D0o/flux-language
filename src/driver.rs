@@ -66,22 +66,53 @@ fn temp_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn link_llvm_to_binary(llvm_ir: &str, out: &Path, opt_level: u32, uses_gpu: bool) -> Result<(), String> {
-    let dir = temp_dir()?;
-    let ir_path = dir.join("program.ll");
-    let rt_path = dir.join("libfluxrt.a");
-    fs::write(&ir_path, llvm_ir).map_err(|e| format!("cannot write LLVM IR: {e}"))?;
-    fs::write(&rt_path, RUNTIME_ARCHIVE).map_err(|e| format!("cannot write FLUX runtime archive: {e}"))?;
+fn host_codegen_flags(opt_level: u32) -> Option<&'static str> {
+    // Use the local CPU only for release optimization. Debug and -O1 builds
+    // stay on the baseline target for fast, portable code generation.
+    if opt_level < 2 {
+        return None;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some("-mcpu=native")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some("-march=native")
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        None
+    }
+}
 
+fn link_with_flags(
+    ir_path: &Path,
+    rt_path: &Path,
+    out: &Path,
+    opt_level: u32,
+    uses_gpu: bool,
+    native_target: bool,
+) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("clang");
-    cmd.arg(format!("-O{}", if opt_level == 0 { 0 } else { 2 }));
+    // LLVM optimization tiers are respected instead of mapping every release
+    // level to -O2. Level 3 also enables the backend's aggressive loop
+    // unrolling/vectorisation cost model.
+    cmd.arg(format!("-O{}", opt_level.min(3)));
     cmd.arg("-Wno-override-module");
-    cmd.arg(&ir_path);
-    cmd.arg(&rt_path);
+    if native_target {
+        if let Some(flag) = host_codegen_flags(opt_level) {
+            cmd.arg(flag);
+        }
+    }
+    cmd.arg(ir_path);
+    cmd.arg(rt_path);
     cmd.arg("-o");
     cmd.arg(out);
     #[cfg(target_os = "macos")]
     {
+        // Drop runtime archive functions that the program never references.
+        cmd.arg("-Wl,-dead_strip");
         // Only link the Objective-C/Metal frameworks when the program actually
         // declares GPU kernels. CPU-only FLUX binaries then depend only on
         // libSystem, which keeps startup and resident memory small.
@@ -91,9 +122,26 @@ fn link_llvm_to_binary(llvm_ir: &str, out: &Path, opt_level: u32, uses_gpu: bool
     }
     #[cfg(not(target_os = "macos"))]
     {
+        cmd.arg("-Wl,--gc-sections");
         cmd.args(["-lm", "-lpthread"]);
     }
-    let output = cmd.output().map_err(|e| format!("failed to start clang: {e}"))?;
+    cmd.output().map_err(|e| format!("failed to start clang: {e}"))
+}
+
+fn link_llvm_to_binary(llvm_ir: &str, out: &Path, opt_level: u32, uses_gpu: bool) -> Result<(), String> {
+    let dir = temp_dir()?;
+    let ir_path = dir.join("program.ll");
+    let rt_path = dir.join("libfluxrt.a");
+    fs::write(&ir_path, llvm_ir).map_err(|e| format!("cannot write LLVM IR: {e}"))?;
+    fs::write(&rt_path, RUNTIME_ARCHIVE).map_err(|e| format!("cannot write FLUX runtime archive: {e}"))?;
+
+    let mut output = link_with_flags(&ir_path, &rt_path, out, opt_level, uses_gpu, true)?;
+    if !output.status.success() && host_codegen_flags(opt_level).is_some() {
+        // Cross-compilation or an unusual host clang may reject native CPU
+        // detection. Fall back to the baseline target, never failing a valid
+        // program because of an optional tuning flag.
+        output = link_with_flags(&ir_path, &rt_path, out, opt_level, uses_gpu, false)?;
+    }
     let _ = fs::remove_dir_all(&dir);
     if !output.status.success() {
         return Err(format!(
@@ -114,6 +162,76 @@ pub struct BuildFlags {
     pub emit_msl: bool,
     pub stats: bool,
     pub quiet: bool,
+}
+
+// Incremental native-build cache. The key covers the exact optimised LLVM IR,
+// runtime archive, host triple, optimization level and GPU-link choice, so a
+// cached executable is never reused for a different compiler output. The
+// front-end and optimizer still run, but repeated builds skip clang codegen
+// and linking.
+fn fnv_update(state: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *state ^= b as u64;
+        *state = state.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn fnv_field(state: &mut u64, tag: &str, bytes: &[u8]) {
+    fnv_update(state, tag.as_bytes());
+    fnv_update(state, &(bytes.len() as u64).to_le_bytes());
+    fnv_update(state, bytes);
+}
+
+fn build_cache_key(llvm: &str, opt_level: u32, uses_gpu: bool) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    fnv_field(&mut h, "flux-link-v1", b"");
+    fnv_field(&mut h, "llvm", llvm.as_bytes());
+    fnv_field(&mut h, "runtime", RUNTIME_ARCHIVE);
+    fnv_field(&mut h, "triple", host_triple().as_bytes());
+    fnv_field(&mut h, "opt", &opt_level.to_le_bytes());
+    fnv_field(&mut h, "gpu", &[uses_gpu as u8]);
+    h
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    match std::env::var_os("FLUXC_CACHE_DIR") {
+        Some(v) if v.is_empty() => None,
+        Some(v) => Some(PathBuf::from(v)),
+        None => Some(std::env::temp_dir().join("fluxc-cache")),
+    }
+}
+
+fn try_cache_copy(key: u64, out: &Path) -> bool {
+    let Some(dir) = cache_dir() else { return false };
+    let cached = dir.join(format!("{key:016x}.bin"));
+    if !cached.is_file() {
+        return false;
+    }
+    match fs::metadata(&cached) {
+        Ok(m) if m.len() > 0 => {}
+        _ => return false,
+    }
+    fs::copy(&cached, out).is_ok()
+}
+
+fn store_cache(key: u64, out: &Path) {
+    let Some(dir) = cache_dir() else { return };
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let cached = dir.join(format!("{key:016x}.bin"));
+    let tmp = dir.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    if fs::copy(out, &tmp).is_ok() {
+        // rename is atomic on the same filesystem. If another process wrote
+        // the same entry first, keep that complete file and drop our temp.
+        if fs::rename(&tmp, &cached).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
 }
 
 pub fn build_file(path: &Path, out: &Path, flags: &BuildFlags) -> Result<(), String> {
@@ -141,7 +259,11 @@ pub fn build_file(path: &Path, out: &Path, flags: &BuildFlags) -> Result<(), Str
         eprintln!("  functions emitted: {}", output.function_count);
     }
     let uses_gpu = output.msl.is_some() || output.llvm.contains("__flux_gpu_");
-    link_llvm_to_binary(&output.llvm, out, flags.opt_level, uses_gpu)?;
+    let cache_key = build_cache_key(&output.llvm, flags.opt_level, uses_gpu);
+    if !try_cache_copy(cache_key, out) {
+        link_llvm_to_binary(&output.llvm, out, flags.opt_level, uses_gpu)?;
+        store_cache(cache_key, out);
+    }
     if !flags.quiet {
         eprintln!("built {} (FLUX opt {}, {} functions)", out.display(), flags.opt_level, output.function_count);
     }

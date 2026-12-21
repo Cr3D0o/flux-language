@@ -33,25 +33,6 @@ fn preds_succs(func: &IrFunction) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
     (pred, succ)
 }
 
-fn rpo(func: &IrFunction) -> Vec<usize> {
-    let n = func.blocks.len();
-    let mut seen = vec![false; n];
-    let mut post = Vec::new();
-    fn dfs(b: usize, func: &IrFunction, seen: &mut [bool], post: &mut Vec<usize>) {
-        if b >= func.blocks.len() || seen[b] {
-            return;
-        }
-        seen[b] = true;
-        for s in successors(&func.blocks[b].term) {
-            dfs(s, func, seen, post);
-        }
-        post.push(b);
-    }
-    dfs(0, func, &mut seen, &mut post);
-    post.reverse();
-    post
-}
-
 fn dominators(func: &IrFunction) -> Vec<HashSet<usize>> {
     let n = func.blocks.len();
     let (preds, _) = preds_succs(func);
@@ -288,6 +269,15 @@ fn fold_bin(op: BinOp, a: &Operand, b: &Operand, ty: IrTy) -> Option<Operand> {
             };
             Some(Operand::Const(Const::Int(r)))
         }
+        (Operand::Const(Const::Bool(x)), Operand::Const(Const::Bool(y))) => {
+            let r = match op {
+                BinOp::And => *x && *y,
+                BinOp::Or => *x || *y,
+                BinOp::Xor => *x ^ *y,
+                _ => return None,
+            };
+            Some(Operand::Const(Const::Bool(r)))
+        }
         (Operand::Const(Const::Float(x)), Operand::Const(Const::Float(y))) => {
             let r = match op {
                 BinOp::FAdd => x + y,
@@ -301,6 +291,28 @@ fn fold_bin(op: BinOp, a: &Operand, b: &Operand, ty: IrTy) -> Option<Operand> {
             Some(Operand::Const(Const::Float(r)))
         }
         _ => {
+            if ty == IrTy::Bool {
+                let ax = if let Operand::Const(Const::Bool(v)) = a { Some(*v) } else { None };
+                let bx = if let Operand::Const(Const::Bool(v)) = b { Some(*v) } else { None };
+                match op {
+                    BinOp::And => {
+                        if ax == Some(false) || bx == Some(false) { return Some(Operand::Const(Const::Bool(false))); }
+                        if ax == Some(true) { return Some(b.clone()); }
+                        if bx == Some(true) { return Some(a.clone()); }
+                    }
+                    BinOp::Or => {
+                        if ax == Some(true) || bx == Some(true) { return Some(Operand::Const(Const::Bool(true))); }
+                        if ax == Some(false) { return Some(b.clone()); }
+                        if bx == Some(false) { return Some(a.clone()); }
+                    }
+                    BinOp::Xor => {
+                        if ax == Some(false) { return Some(b.clone()); }
+                        if bx == Some(false) { return Some(a.clone()); }
+                    }
+                    _ => {}
+                }
+                return None;
+            }
             // Algebraic identities. These preserve integer wrapping semantics.
             if !ty.is_int() {
                 if let Operand::Const(Const::Float(f)) = b {
@@ -320,6 +332,7 @@ fn fold_bin(op: BinOp, a: &Operand, b: &Operand, ty: IrTy) -> Option<Operand> {
                 Operand::Const(Const::Int(v)) => Some(norm_int(*v, ty)),
                 _ => None,
             };
+            let same_int = a == b && matches!(a, Operand::Val(_));
             match op {
                 BinOp::Add => {
                     if bx == Some(0) { return Some(a.clone()); }
@@ -327,6 +340,7 @@ fn fold_bin(op: BinOp, a: &Operand, b: &Operand, ty: IrTy) -> Option<Operand> {
                 }
                 BinOp::Sub => {
                     if bx == Some(0) { return Some(a.clone()); }
+                    if same_int { return Some(Operand::int(0)); }
                 }
                 BinOp::Mul => {
                     if bx == Some(1) { return Some(a.clone()); }
@@ -336,19 +350,25 @@ fn fold_bin(op: BinOp, a: &Operand, b: &Operand, ty: IrTy) -> Option<Operand> {
                 BinOp::DivS | BinOp::DivU => {
                     if bx == Some(1) { return Some(a.clone()); }
                 }
+                BinOp::RemS | BinOp::RemU => {
+                    if bx == Some(1) { return Some(Operand::int(0)); }
+                }
                 BinOp::And => {
                     if bx == Some(0) || ax == Some(0) { return Some(Operand::int(0)); }
                     if bx == Some(-1) { return Some(a.clone()); }
                     if ax == Some(-1) { return Some(b.clone()); }
+                    if same_int { return Some(a.clone()); }
                 }
                 BinOp::Or => {
                     if bx == Some(0) { return Some(a.clone()); }
                     if ax == Some(0) { return Some(b.clone()); }
                     if bx == Some(-1) || ax == Some(-1) { return Some(Operand::int(-1)); }
+                    if same_int { return Some(a.clone()); }
                 }
                 BinOp::Xor => {
                     if bx == Some(0) { return Some(a.clone()); }
                     if ax == Some(0) { return Some(b.clone()); }
+                    if same_int { return Some(Operand::int(0)); }
                 }
                 BinOp::Shl | BinOp::ShrS | BinOp::ShrU => {
                     if bx == Some(0) { return Some(a.clone()); }
@@ -400,15 +420,17 @@ fn fold_cmp(op: CmpOp, a: &Operand, b: &Operand, ty: IrTy) -> Option<Operand> {
             Some(Operand::Const(Const::Bool(r)))
         }
         _ => {
-            if matches!(op, CmpOp::Eq | CmpOp::Ne | CmpOp::LeS | CmpOp::GeS | CmpOp::LeU | CmpOp::GeU | CmpOp::FEq) {
+            // Floating-point self comparisons depend on NaN and signed zero,
+            // so only integer and boolean identities are folded here.
+            if !ty.is_float() {
                 if let (Operand::Val(x), Operand::Val(y)) = (a, b) {
                     if x == y {
-                        let r = matches!(op, CmpOp::Eq | CmpOp::LeS | CmpOp::GeS | CmpOp::LeU | CmpOp::GeU | CmpOp::FEq);
-                        // Floating-point x == x is false for NaN, so do not fold
-                        // self comparisons for floats.
-                        if !ty.is_float() || !matches!(op, CmpOp::FEq) {
-                            return Some(Operand::Const(Const::Bool(r)));
-                        }
+                        let r = match op {
+                            CmpOp::Eq | CmpOp::LeS | CmpOp::GeS | CmpOp::LeU | CmpOp::GeU => true,
+                            CmpOp::Ne | CmpOp::LtS | CmpOp::GtS | CmpOp::LtU | CmpOp::GtU => false,
+                            _ => return None,
+                        };
+                        return Some(Operand::Const(Const::Bool(r)));
                     }
                 }
             }
@@ -428,6 +450,9 @@ fn fold_un(op: UnOp, a: &Operand, ty: IrTy) -> Option<Operand> {
 }
 
 fn fold_cast(op: CastOp, a: &Operand, from: IrTy, to: IrTy) -> Option<Operand> {
+    if from == to {
+        return Some(a.clone());
+    }
     match (op, a) {
         (CastOp::Trunc, Operand::Const(Const::Int(x))) => Some(Operand::Const(Const::Int(norm_int(*x, to)))),
         (CastOp::ZExt, Operand::Const(Const::Bool(b))) => Some(Operand::Const(Const::Int(if *b { 1 } else { 0 }))),
@@ -477,6 +502,9 @@ fn fold_cast(op: CastOp, a: &Operand, from: IrTy, to: IrTy) -> Option<Operand> {
 }
 
 fn fold_bitcast(a: &Operand, from: IrTy, to: IrTy) -> Option<Operand> {
+    if from == to {
+        return Some(a.clone());
+    }
     match (a, from, to) {
         (Operand::Const(Const::Float(f)), IrTy::F32, IrTy::I32) => Some(Operand::Const(Const::Int(norm_int((*f as f32).to_bits() as i128, IrTy::I32)))),
         (Operand::Const(Const::Int(x)), IrTy::I32, IrTy::F32) => Some(Operand::Const(Const::Float(f32::from_bits(*x as u32) as f64))),
@@ -569,11 +597,14 @@ fn migrate_phi_incoming(func: &mut IrFunction) -> bool {
         while i < func.blocks[bi].insts.len() {
             let replacement: Option<(Val, Operand)> = match &func.blocks[bi].insts[i] {
                 Inst::Phi { dst, incoming, .. } if !incoming.is_empty() => {
-                    let first = incoming[0].0.clone();
-                    if incoming.iter().all(|(o, _)| *o == first) && first != Operand::Val(*dst) {
-                        Some((*dst, first))
-                    } else {
-                        None
+                    let mut non_self = incoming
+                        .iter()
+                        .map(|(o, _)| o)
+                        .filter(|o| **o != Operand::Val(*dst));
+                    let first = non_self.next().cloned();
+                    match first {
+                        Some(first) if non_self.all(|o| *o == first) => Some((*dst, first)),
+                        _ => None,
                     }
                 }
                 _ => None,
@@ -967,69 +998,138 @@ fn rename_block(
 }
 
 // ---------------------------------------------------------------------------
-// Common subexpression elimination (dominator-aware)
+// Global value numbering with dominator-scoped expression tables. Values are
+// hashed structurally instead of formatting temporary strings for every
+// expression, which keeps the pass fast on large functions.
 // ---------------------------------------------------------------------------
 
-fn operand_key(o: &Operand) -> String {
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+enum VOp {
+    Val(Val),
+    Int(i128),
+    Float(u64),
+    Bool(bool),
+    Null,
+    Undef,
+    Func(String),
+    Global(String),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum VKey {
+    Bin(BinOp, IrTy, VOp, VOp),
+    Un(UnOp, IrTy, VOp),
+    Cmp(CmpOp, IrTy, VOp, VOp),
+    Cast(CastOp, IrTy, IrTy, VOp),
+    BitCast(IrTy, IrTy, VOp),
+    Addr(VOp, u64),
+    AddrIndex(VOp, VOp, u64),
+}
+
+fn vop(o: &Operand) -> VOp {
     match o {
-        Operand::Val(v) => format!("#{v}"),
-        Operand::Const(Const::Int(i)) => format!("i{i}"),
-        Operand::Const(Const::Float(f)) => format!("f{:016x}", f.to_bits()),
-        Operand::Const(Const::Bool(b)) => format!("b{b}"),
-        Operand::Const(Const::Null) => "null".into(),
-        Operand::Const(Const::Undef) => "undef".into(),
-        Operand::Const(Const::FuncPtr(s)) => format!("fn:{s}"),
-        Operand::Const(Const::GlobalPtr(s)) => format!("g:{s}"),
+        Operand::Val(v) => VOp::Val(*v),
+        Operand::Const(Const::Int(i)) => VOp::Int(*i),
+        Operand::Const(Const::Float(f)) => VOp::Float(f.to_bits()),
+        Operand::Const(Const::Bool(b)) => VOp::Bool(*b),
+        Operand::Const(Const::Null) => VOp::Null,
+        Operand::Const(Const::Undef) => VOp::Undef,
+        Operand::Const(Const::FuncPtr(s)) => VOp::Func(s.clone()),
+        Operand::Const(Const::GlobalPtr(s)) => VOp::Global(s.clone()),
     }
 }
 
-fn cse_key(inst: &Inst) -> Option<String> {
-    let k = match inst {
+fn cse_key(inst: &Inst) -> Option<VKey> {
+    Some(match inst {
         Inst::Bin { op, lhs, rhs, ty, .. } => {
-            let (a, b) = (operand_key(lhs), operand_key(rhs));
+            let (mut a, mut b) = (vop(lhs), vop(rhs));
             let commutative = matches!(op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::FAdd | BinOp::FMul);
-            let (a, b) = if commutative && a > b { (b, a) } else { (a, b) };
-            format!("bin {op:?} {ty:?} {a} {b}")
-        }
-        Inst::Un { op, val, ty, .. } => format!("un {op:?} {ty:?} {}", operand_key(val)),
-        Inst::Cmp { op, lhs, rhs, ty, .. } => {
-            let (mut a, mut b) = (operand_key(lhs), operand_key(rhs));
-            if matches!(op, CmpOp::Eq | CmpOp::Ne | CmpOp::FEq | CmpOp::FNe) && a > b {
+            if commutative && a > b {
                 std::mem::swap(&mut a, &mut b);
             }
-            format!("cmp {op:?} {ty:?} {a} {b}")
+            VKey::Bin(*op, *ty, a, b)
         }
-        Inst::Cast { op, val, from, to, .. } => format!("cast {op:?} {from:?} {to:?} {}", operand_key(val)),
-        Inst::BitCast { val, from, to, .. } => format!("bitcast {from:?} {to:?} {}", operand_key(val)),
-        Inst::Addr { base, offset, .. } => format!("addr {} {offset}", operand_key(base)),
-        Inst::AddrIndex { base, index, stride, .. } => {
-            format!("addridx {} {} {stride}", operand_key(base), operand_key(index))
+        Inst::Un { op, val, ty, .. } => VKey::Un(*op, *ty, vop(val)),
+        Inst::Cmp { op, lhs, rhs, ty, .. } => {
+            let (mut a, mut b) = (vop(lhs), vop(rhs));
+            let mut norm = *op;
+            match norm {
+                CmpOp::GtS => { norm = CmpOp::LtS; std::mem::swap(&mut a, &mut b); }
+                CmpOp::GeS => { norm = CmpOp::LeS; std::mem::swap(&mut a, &mut b); }
+                CmpOp::GtU => { norm = CmpOp::LtU; std::mem::swap(&mut a, &mut b); }
+                CmpOp::GeU => { norm = CmpOp::LeU; std::mem::swap(&mut a, &mut b); }
+                CmpOp::FGt => { norm = CmpOp::FLt; std::mem::swap(&mut a, &mut b); }
+                CmpOp::FGe => { norm = CmpOp::FLe; std::mem::swap(&mut a, &mut b); }
+                CmpOp::Eq | CmpOp::Ne | CmpOp::FEq | CmpOp::FNe if a > b => std::mem::swap(&mut a, &mut b),
+                _ => {}
+            }
+            VKey::Cmp(norm, *ty, a, b)
         }
+        Inst::Cast { op, val, from, to, .. } => VKey::Cast(*op, *from, *to, vop(val)),
+        Inst::BitCast { val, from, to, .. } => VKey::BitCast(*from, *to, vop(val)),
+        Inst::Addr { base, offset, .. } => VKey::Addr(vop(base), *offset),
+        Inst::AddrIndex { base, index, stride, .. } => VKey::AddrIndex(vop(base), vop(index), *stride),
         _ => return None,
-    };
-    Some(k)
+    })
+}
+
+fn gvn_dfs(
+    b: usize,
+    children: &[Vec<usize>],
+    func: &IrFunction,
+    table: &mut HashMap<VKey, Val>,
+    replacements: &mut Vec<(Val, Operand)>,
+    remove: &mut Vec<(usize, usize)>,
+) {
+    let mut inserted: Vec<VKey> = Vec::new();
+    for (ii, inst) in func.blocks[b].insts.iter().enumerate() {
+        let Some(dst) = inst.defined() else { continue };
+        let Some(key) = cse_key(inst) else { continue };
+        if let Some(prev) = table.get(&key) {
+            if *prev != dst {
+                replacements.push((dst, Operand::Val(*prev)));
+                remove.push((b, ii));
+            }
+        } else {
+            table.insert(key.clone(), dst);
+            inserted.push(key);
+        }
+    }
+    for &ch in &children[b] {
+        gvn_dfs(ch, children, func, table, replacements, remove);
+    }
+    for k in inserted {
+        table.remove(&k);
+    }
 }
 
 pub fn cse(func: &mut IrFunction) -> u64 {
-    let order = rpo(func);
+    let n = func.blocks.len();
+    if n == 0 {
+        return 0;
+    }
+    prune_unreachable(func);
+    let n = func.blocks.len();
     let dom = dominators(func);
-    let mut table: HashMap<String, (Val, usize)> = HashMap::new();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in 1..n {
+        if dom[b].is_empty() {
+            continue;
+        }
+        let mut idom = 0usize;
+        let mut best = 0usize;
+        for &d in &dom[b] {
+            if d != b && dom[d].len() >= best {
+                best = dom[d].len();
+                idom = d;
+            }
+        }
+        children[idom].push(b);
+    }
+    let mut table: HashMap<VKey, Val> = HashMap::new();
     let mut replacements: Vec<(Val, Operand)> = Vec::new();
     let mut remove: Vec<(usize, usize)> = Vec::new();
-    for &b in &order {
-        for (ii, inst) in func.blocks[b].insts.iter().enumerate() {
-            let Some(dst) = inst.defined() else { continue };
-            let Some(key) = cse_key(inst) else { continue };
-            if let Some((prev_val, prev_block)) = table.get(&key) {
-                if *prev_val != dst && dom[b].contains(prev_block) {
-                    replacements.push((dst, Operand::Val(*prev_val)));
-                    remove.push((b, ii));
-                    continue;
-                }
-            }
-            table.insert(key, (dst, b));
-        }
-    }
+    gvn_dfs(0, &children, func, &mut table, &mut replacements, &mut remove);
     let count = remove.len() as u64;
     if count == 0 {
         return 0;
@@ -1280,6 +1380,9 @@ pub fn licm(func: &mut IrFunction) -> u64 {
         if latches.is_empty() {
             continue;
         }
+        if !loop_blocks.iter().all(|b| dom[*b].contains(&header)) {
+            continue;
+        }
         // Collect values defined inside the loop.
         let mut defined_in_loop: HashSet<Val> = HashSet::new();
         for &lb in &loop_blocks {
@@ -1291,40 +1394,56 @@ pub fn licm(func: &mut IrFunction) -> u64 {
         }
         let mut hoist_set: HashSet<Val> = HashSet::new();
         let mut to_hoist: Vec<Inst> = Vec::new();
-        // Only instructions in the header are hoisted; they execute on every
-        // iteration. This avoids adding work on cold loop paths.
-        let mut keep = Vec::new();
-        let insts = std::mem::take(&mut func.blocks[header].insts);
-        for inst in insts {
-            let movable = match &inst {
-                Inst::Bin { op, lhs, rhs, .. } => {
-                    !matches!(op, BinOp::DivS | BinOp::DivU | BinOp::RemS | BinOp::RemU)
-                        && operand_invariant(lhs, &defined_in_loop, &hoist_set)
-                        && operand_invariant(rhs, &defined_in_loop, &hoist_set)
+        // Hoist pure, speculatable instructions from any loop block. A pure
+        // operation cannot trap, so moving it to the preheader is safe even
+        // when the original block is conditional or the loop runs zero times.
+        // Division/remainder and float-to-int casts are excluded because they
+        // can trap or produce poison on a path that did not execute before.
+        loop {
+            let mut progress = false;
+            for &lb in &loop_blocks {
+                let insts = std::mem::take(&mut func.blocks[lb].insts);
+                let mut keep = Vec::with_capacity(insts.len());
+                for inst in insts {
+                    let movable = match &inst {
+                        Inst::Bin { op, lhs, rhs, .. } => {
+                            !matches!(op, BinOp::DivS | BinOp::DivU | BinOp::RemS | BinOp::RemU)
+                                && operand_invariant(lhs, &defined_in_loop, &hoist_set)
+                                && operand_invariant(rhs, &defined_in_loop, &hoist_set)
+                        }
+                        Inst::Un { val, .. } => operand_invariant(val, &defined_in_loop, &hoist_set),
+                        Inst::Cmp { lhs, rhs, .. } => {
+                            operand_invariant(lhs, &defined_in_loop, &hoist_set)
+                                && operand_invariant(rhs, &defined_in_loop, &hoist_set)
+                        }
+                        Inst::Cast { op, val, .. } => {
+                            !matches!(op, CastOp::FPToSI | CastOp::FPToUI)
+                                && operand_invariant(val, &defined_in_loop, &hoist_set)
+                        }
+                        Inst::BitCast { val, .. } => operand_invariant(val, &defined_in_loop, &hoist_set),
+                        Inst::Addr { base, .. } => operand_invariant(base, &defined_in_loop, &hoist_set),
+                        Inst::AddrIndex { base, index, .. } => {
+                            operand_invariant(base, &defined_in_loop, &hoist_set)
+                                && operand_invariant(index, &defined_in_loop, &hoist_set)
+                        }
+                        _ => false,
+                    };
+                    if movable {
+                        if let Some(d) = inst.defined() {
+                            hoist_set.insert(d);
+                        }
+                        to_hoist.push(inst);
+                        progress = true;
+                    } else {
+                        keep.push(inst);
+                    }
                 }
-                Inst::Un { val, .. } => operand_invariant(val, &defined_in_loop, &hoist_set),
-                Inst::Cmp { lhs, rhs, .. } => {
-                    operand_invariant(lhs, &defined_in_loop, &hoist_set)
-                        && operand_invariant(rhs, &defined_in_loop, &hoist_set)
-                }
-                Inst::Cast { val, .. } | Inst::BitCast { val, .. } => operand_invariant(val, &defined_in_loop, &hoist_set),
-                Inst::Addr { base, .. } => operand_invariant(base, &defined_in_loop, &hoist_set),
-                Inst::AddrIndex { base, index, .. } => {
-                    operand_invariant(base, &defined_in_loop, &hoist_set)
-                        && operand_invariant(index, &defined_in_loop, &hoist_set)
-                }
-                _ => false,
-            };
-            if movable {
-                if let Some(d) = inst.defined() {
-                    hoist_set.insert(d);
-                }
-                to_hoist.push(inst);
-            } else {
-                keep.push(inst);
+                func.blocks[lb].insts = keep;
+            }
+            if !progress {
+                break;
             }
         }
-        func.blocks[header].insts = keep;
         if !to_hoist.is_empty() {
             hoisted += to_hoist.len() as u64;
             let pre_insts = &mut func.blocks[pre].insts;
@@ -1973,6 +2092,894 @@ pub fn bce_loops(func: &mut IrFunction) -> u64 {
 // Structural IR verifier
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Strength reduction and redundant cast/copy elimination
+// ---------------------------------------------------------------------------
+
+fn pow2_log(op: &Operand, ty: IrTy) -> Option<u32> {
+    if let Operand::Const(Const::Int(v)) = op {
+        if *v > 0 {
+            let u = *v as u128;
+            if u.is_power_of_two() {
+                let l = u.trailing_zeros();
+                if l > 0 && l < int_bits(ty) {
+                    return Some(l);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn strength_reduce(func: &mut IrFunction) -> u64 {
+    let mut count = 0u64;
+    for b in &mut func.blocks {
+        for inst in &mut b.insts {
+            let change: Option<(BinOp, Operand, Operand)> = match inst {
+                Inst::Bin { op, lhs, rhs, ty, .. } if ty.is_int() => match op {
+                    BinOp::Mul => {
+                        if let Some(l) = pow2_log(rhs, *ty) {
+                            Some((BinOp::Shl, lhs.clone(), Operand::int(l as i128)))
+                        } else if let Some(l) = pow2_log(lhs, *ty) {
+                            Some((BinOp::Shl, rhs.clone(), Operand::int(l as i128)))
+                        } else {
+                            None
+                        }
+                    }
+                    BinOp::DivU => pow2_log(rhs, *ty).map(|l| {
+                        (BinOp::ShrU, lhs.clone(), Operand::int(l as i128))
+                    }),
+                    BinOp::RemU => pow2_log(rhs, *ty).map(|l| {
+                        let bits = int_bits(*ty);
+                        let mask = if bits == 32 { (1u64 << l) - 1 } else { ((1u128 << l) - 1) as u64 };
+                        (BinOp::And, lhs.clone(), Operand::int(norm_int(mask as i128, *ty)))
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((new_op, new_lhs, new_rhs)) = change {
+                if let Inst::Bin { op, lhs, rhs, .. } = inst {
+                    *op = new_op;
+                    *lhs = new_lhs;
+                    *rhs = new_rhs;
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+pub fn eliminate_redundant_casts(func: &mut IrFunction) -> u64 {
+    let mut total = 0u64;
+    for _ in 0..32 {
+        let defs = defs_map(func);
+        let mut replacements: Vec<(Val, Operand)> = Vec::new();
+        let mut removes: Vec<(usize, usize)> = Vec::new();
+        let mut modifies: Vec<(usize, usize, Inst)> = Vec::new();
+        for (bi, b) in func.blocks.iter().enumerate() {
+            for (ii, inst) in b.insts.iter().enumerate() {
+                match inst {
+                    Inst::Cast { dst, op, val: Operand::Val(v), from, to } => {
+                        if let Some(&(db, di)) = defs.get(v) {
+                            if let Inst::Cast { dst: _, op: inner_op, val: inner, from: in_from, to: in_to } = &func.blocks[db].insts[di] {
+                                if in_to == from {
+                                    match (op, inner_op) {
+                                        (CastOp::Trunc, CastOp::ZExt)
+                                        | (CastOp::Trunc, CastOp::SExt)
+                                            if in_from == to => {
+                                                replacements.push((*dst, inner.clone()));
+                                                removes.push((bi, ii));
+                                            }
+                                        (CastOp::ZExt, CastOp::ZExt)
+                                            if to.bits() > from.bits() && from.bits() > in_from.bits() => {
+                                                modifies.push((bi, ii, Inst::Cast { dst: *dst, op: CastOp::ZExt, val: inner.clone(), from: *in_from, to: *to }));
+                                            }
+                                        (CastOp::SExt, CastOp::SExt)
+                                            if to.bits() > from.bits() && from.bits() > in_from.bits() => {
+                                                modifies.push((bi, ii, Inst::Cast { dst: *dst, op: CastOp::SExt, val: inner.clone(), from: *in_from, to: *to }));
+                                            }
+                                        (CastOp::Trunc, CastOp::Trunc)
+                                            if in_from.bits() > from.bits() && from.bits() > to.bits() => {
+                                                modifies.push((bi, ii, Inst::Cast { dst: *dst, op: CastOp::Trunc, val: inner.clone(), from: *in_from, to: *to }));
+                                            }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Inst::BitCast { dst, val: Operand::Val(v), from, to } => {
+                        if let Some(&(db, di)) = defs.get(v) {
+                            if let Inst::BitCast { dst: _, val: inner, from: in_from, to: in_to } = &func.blocks[db].insts[di] {
+                                if in_to == from && in_from.bits() == to.bits() {
+                                    if in_from == to {
+                                        replacements.push((*dst, inner.clone()));
+                                        removes.push((bi, ii));
+                                    } else {
+                                        modifies.push((bi, ii, Inst::BitCast { dst: *dst, val: inner.clone(), from: *in_from, to: *to }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if replacements.is_empty() && removes.is_empty() && modifies.is_empty() {
+            break;
+        }
+        for (bi, ii, new_inst) in modifies {
+            func.blocks[bi].insts[ii] = new_inst;
+        }
+        for (old, new) in &replacements {
+            replace_uses(func, *old, new, None);
+        }
+        removes.sort_unstable();
+        removes.dedup();
+        for (bi, ii) in removes.iter().rev() {
+            func.blocks[*bi].insts.remove(*ii);
+        }
+        total += (removes.len() + replacements.len()) as u64;
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Sparse conditional constant propagation (SCCP)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Lat {
+    Top,
+    Const(Operand),
+    Bottom,
+}
+
+fn lat_meet(a: Lat, b: Lat) -> Lat {
+    match (a, b) {
+        (Lat::Bottom, _) | (_, Lat::Bottom) => Lat::Bottom,
+        (Lat::Top, x) | (x, Lat::Top) => x,
+        (Lat::Const(x), Lat::Const(y)) if x == y => Lat::Const(x),
+        (Lat::Const(_), Lat::Const(_)) => Lat::Bottom,
+    }
+}
+
+pub fn sccp(func: &mut IrFunction) -> u64 {
+    let n = func.blocks.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut lat: HashMap<Val, Lat> = HashMap::new();
+    let mut use_blocks: HashMap<Val, Vec<usize>> = HashMap::new();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for inst in &b.insts {
+            if let Some(d) = inst.defined() {
+                lat.insert(d, Lat::Top);
+            }
+            inst.for_each_use(|v| {
+                let e = use_blocks.entry(v).or_default();
+                if !e.contains(&bi) {
+                    e.push(bi);
+                }
+            });
+        }
+        b.term.for_each_use(|v| {
+            let e = use_blocks.entry(v).or_default();
+            if !e.contains(&bi) {
+                e.push(bi);
+            }
+        });
+    }
+    // Parameters are runtime-defined values, not undefined lattice entries:
+    // mark them overdefined so loop-carried phis cannot become constants.
+    for p in &func.params {
+        lat.insert(p.val, Lat::Bottom);
+    }
+    let mut executable = vec![false; n];
+    let mut exec_edges: HashSet<(usize, usize)> = HashSet::new();
+    let mut in_queue = vec![false; n];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    executable[0] = true;
+    in_queue[0] = true;
+    queue.push_back(0);
+    let mut steps = 0usize;
+    let mut changed_values: HashMap<usize, Vec<Val>> = HashMap::new();
+    while let Some(b) = queue.pop_front() {
+        in_queue[b] = false;
+        steps += 1;
+        if steps > 200_000 {
+            break;
+        }
+        changed_values.entry(b).or_default().clear();
+        let inst_count = func.blocks[b].insts.len();
+        for ii in 0..inst_count {
+            let inst = func.blocks[b].insts[ii].clone();
+            let Some(dst) = inst.defined() else { continue };
+            let new_lat = if let Inst::Phi { incoming, .. } = &inst {
+                let mut acc: Option<Lat> = None;
+                for (op, pb) in incoming {
+                    let pb = *pb as usize;
+                    if pb >= n || !exec_edges.contains(&(pb, b)) {
+                        continue;
+                    }
+                    let item = match op {
+                        Operand::Const(_) => Lat::Const(op.clone()),
+                        Operand::Val(v) => lat.get(v).cloned().unwrap_or(Lat::Top),
+                    };
+                    acc = Some(match acc {
+                        None => item,
+                        Some(prev) => lat_meet(prev, item),
+                    });
+                }
+                acc.unwrap_or(Lat::Top)
+            } else {
+                let mut subst = inst.clone();
+                subst.map_uses(|o| {
+                    if let Operand::Val(v) = o {
+                        if let Some(Lat::Const(c)) = lat.get(v) {
+                            *o = c.clone();
+                        }
+                    }
+                });
+                let folded = match &inst {
+                    Inst::Bin { .. } | Inst::Un { .. } | Inst::Cmp { .. } | Inst::Cast { .. } | Inst::BitCast { .. } => {
+                        fold_inst(&subst).and_then(|(_, o)| match o {
+                            Operand::Const(c) => Some(Lat::Const(Operand::Const(c))),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(l) = folded {
+                    l
+                } else if !matches!(inst, Inst::Bin { .. } | Inst::Un { .. } | Inst::Cmp { .. } | Inst::Cast { .. } | Inst::BitCast { .. } | Inst::Addr { .. } | Inst::AddrIndex { .. }) {
+                    Lat::Bottom
+                } else {
+                    let mut any_top = false;
+                    let mut any_bottom = false;
+                    inst.for_each_use(|v| match lat.get(&v) {
+                        Some(Lat::Top) | None => any_top = true,
+                        Some(Lat::Bottom) => any_bottom = true,
+                        Some(Lat::Const(_)) => {}
+                    });
+                    if any_bottom {
+                        Lat::Bottom
+                    } else if any_top {
+                        Lat::Top
+                    } else {
+                        Lat::Bottom
+                    }
+                }
+            };
+            let old = lat.get(&dst).cloned().unwrap_or(Lat::Top);
+            if new_lat != old {
+                lat.insert(dst, new_lat);
+                changed_values.entry(b).or_default().push(dst);
+            }
+        }
+        // Requeue users of changed values, including the current block.
+        let mut requeue: Vec<usize> = Vec::new();
+        if let Some(vals) = changed_values.get(&b) {
+            for v in vals {
+                if let Some(us) = use_blocks.get(v) {
+                    for &ub in us {
+                        if !requeue.contains(&ub) {
+                            requeue.push(ub);
+                        }
+                    }
+                }
+            }
+        }
+        let push_block = |target: usize, exec: &mut Vec<bool>, in_q: &mut Vec<bool>, q: &mut VecDeque<usize>| {
+            if target < exec.len() && !in_q[target] {
+                in_q[target] = true;
+                q.push_back(target);
+            }
+        };
+        let edge_and_push = |from: usize, to: usize, edges: &mut HashSet<(usize, usize)>, exec: &mut Vec<bool>, in_q: &mut Vec<bool>, q: &mut VecDeque<usize>, changed: &mut bool| {
+            if to >= exec.len() {
+                return;
+            }
+            let inserted = edges.insert((from, to));
+            let new_block = !exec[to];
+            exec[to] = true;
+            if inserted || new_block {
+                *changed = true;
+                if !in_q[to] {
+                    in_q[to] = true;
+                    q.push_back(to);
+                }
+            }
+        };
+        let mut edge_changed = false;
+        match func.blocks[b].term.clone() {
+            Term::Br(t) => {
+                edge_and_push(b, t as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue, &mut edge_changed);
+            }
+            Term::CondBr { cond, t, f } => {
+                let known = match &cond {
+                    Operand::Const(Const::Bool(v)) => Some(*v),
+                    Operand::Val(v) => match lat.get(v) {
+                        Some(Lat::Const(Operand::Const(Const::Bool(bv)))) => Some(*bv),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match known {
+                    Some(true) => edge_and_push(b, t as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue, &mut edge_changed),
+                    Some(false) => edge_and_push(b, f as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue, &mut edge_changed),
+                    None => {
+                        edge_and_push(b, t as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue, &mut edge_changed);
+                        edge_and_push(b, f as usize, &mut exec_edges, &mut executable, &mut in_queue, &mut queue, &mut edge_changed);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let _ = edge_changed;
+        for ub in requeue {
+            push_block(ub, &mut executable, &mut in_queue, &mut queue);
+        }
+    }
+    // Apply the final constant lattice to all uses.
+    let mut applied = 0u64;
+    let mut repl: Vec<(Val, Operand)> = lat
+        .iter()
+        .filter_map(|(v, l)| match l {
+            Lat::Const(c) => Some((*v, c.clone())),
+            _ => None,
+        })
+        .collect();
+    repl.sort_by_key(|(v, _)| *v);
+    for (old, c) in repl {
+        for b in &mut func.blocks {
+            for inst in &mut b.insts {
+                inst.map_uses(|o| {
+                    if *o == Operand::Val(old) {
+                        *o = c.clone();
+                        applied += 1;
+                    }
+                });
+            }
+            b.term.map_uses(|o| {
+                if *o == Operand::Val(old) {
+                    *o = c.clone();
+                    applied += 1;
+                }
+            });
+        }
+    }
+    applied
+}
+
+// ---------------------------------------------------------------------------
+// Dead store elimination (local, alias-conservative)
+// ---------------------------------------------------------------------------
+
+fn ty_store_bytes(ty: IrTy) -> u64 {
+    ((ty.bits() as u64) + 7) / 8
+}
+
+fn access_span(func: &IrFunction, defs: &HashMap<Val, (usize, usize)>, ptr: &Operand, ty: IrTy) -> Option<(Val, u64, u64)> {
+    let (root, off) = trace_alloca_offset(func, defs, ptr)?;
+    Some((root, off, ty_store_bytes(ty)))
+}
+
+fn spans_may_alias(a: Option<(Val, u64, u64)>, b: Option<(Val, u64, u64)>) -> bool {
+    match (a, b) {
+        (Some((r1, o1, s1)), Some((r2, o2, s2))) => {
+            r1 == r2 && o1 < o2.saturating_add(s2) && o2 < o1.saturating_add(s1)
+        }
+        _ => true,
+    }
+}
+
+pub fn dse(func: &mut IrFunction) -> u64 {
+    let defs = defs_map(func);
+    let mut non_escape: HashMap<Val, bool> = HashMap::new();
+    let mut dead: Vec<(usize, usize)> = Vec::new();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        let mut pending: Vec<(usize, Option<(Val, u64, u64)>, Operand, IrTy)> = Vec::new();
+        for (ii, inst) in b.insts.iter().enumerate() {
+            match inst {
+                Inst::Load { ptr, ty, .. } => {
+                    let load_span = access_span(func, &defs, ptr, *ty);
+                    pending.retain(|(_, sp, _, _)| !spans_may_alias(*sp, load_span));
+                }
+                Inst::Store { ptr, val, ty } => {
+                    let _ = val;
+                    let new_span = access_span(func, &defs, ptr, *ty);
+                    let new_bytes = ty_store_bytes(*ty);
+                    pending.retain(|(idx, old_span, old_ptr, old_ty)| {
+                        let old_bytes = ty_store_bytes(*old_ty);
+                        let full_overwrite = match (*old_span, new_span) {
+                            (Some((r1, o1, s1)), Some((r2, o2, s2))) => {
+                                r1 == r2 && o1 >= o2 && o1.saturating_add(s1) <= o2.saturating_add(s2)
+                            }
+                            _ => old_ptr == ptr && new_bytes >= old_bytes,
+                        };
+                        if full_overwrite {
+                            dead.push((bi, *idx));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    pending.push((ii, new_span, ptr.clone(), *ty));
+                }
+                Inst::Call { .. } => {
+                    pending.retain(|(_, sp, _, _)| {
+                        if let Some((root, _, _)) = sp {
+                            *non_escape.entry(*root).or_insert_with(|| alloca_is_non_escaping(func, *root))
+                        } else {
+                            false
+                        }
+                    });
+                }
+                Inst::Memcpy { src, size, .. } => {
+                    let src_span = trace_alloca_offset(func, &defs, src).map(|(root, off)| (root, off, *size));
+                    pending.retain(|(_, sp, _, _)| !spans_may_alias(*sp, src_span));
+                }
+                _ => {}
+            }
+        }
+    }
+    dead.sort_unstable();
+    dead.dedup();
+    let count = dead.len() as u64;
+    for (bi, ii) in dead.into_iter().rev() {
+        func.blocks[bi].insts.remove(ii);
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Control-flow simplification: block merging and empty-block threading
+// ---------------------------------------------------------------------------
+
+pub fn simplify_cfg(func: &mut IrFunction) -> u64 {
+    let mut total = 0u64;
+    for _ in 0..4096 {
+        prune_unreachable(func);
+        let n = func.blocks.len();
+        if n <= 1 {
+            break;
+        }
+        let (preds, _) = preds_succs(func);
+        let dom = dominators(func);
+        let mut changed = false;
+        for b in 1..n {
+            if preds[b].len() != 1 {
+                continue;
+            }
+            let p = preds[b][0];
+            if p == b || p >= n {
+                continue;
+            }
+            if !matches!(func.blocks[p].term, Term::Br(t) if t as usize == b) {
+                continue;
+            }
+            let phi_dsts: HashSet<Val> = func.blocks[b]
+                .insts
+                .iter()
+                .filter_map(|inst| match inst {
+                    Inst::Phi { dst, .. } => Some(*dst),
+                    _ => None,
+                })
+                .collect();
+            let mut repls: Vec<(Val, Operand)> = Vec::new();
+            let mut ok = true;
+            for inst in &func.blocks[b].insts {
+                if let Inst::Phi { dst, incoming, .. } = inst {
+                    let Some((op, _)) = incoming.iter().find(|(_, pb)| *pb as usize == p) else {
+                        ok = false;
+                        break;
+                    };
+                    if *op == Operand::Val(*dst) {
+                        ok = false;
+                        break;
+                    }
+                    if let Operand::Val(v) = op {
+                        if phi_dsts.contains(v) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    repls.push((*dst, op.clone()));
+                }
+            }
+            if !ok {
+                continue;
+            }
+            for (old, new) in &repls {
+                replace_uses(func, *old, new, None);
+            }
+            let mut moved = Vec::new();
+            for inst in std::mem::take(&mut func.blocks[b].insts) {
+                if !matches!(inst, Inst::Phi { .. }) {
+                    moved.push(inst);
+                }
+            }
+            let new_term = std::mem::replace(&mut func.blocks[b].term, Term::Unreachable);
+            for blk in &mut func.blocks {
+                for inst in &mut blk.insts {
+                    if let Inst::Phi { incoming, .. } = inst {
+                        for (_, pb) in incoming.iter_mut() {
+                            if *pb as usize == b {
+                                *pb = p as BlockId;
+                            }
+                        }
+                    }
+                }
+            }
+            func.blocks[p].insts.extend(moved);
+            func.blocks[p].term = new_term;
+            total += 1;
+            changed = true;
+            break;
+        }
+        if changed {
+            continue;
+        }
+        for b in 1..n {
+            if !func.blocks[b].insts.is_empty() {
+                continue;
+            }
+            let t = match func.blocks[b].term {
+                Term::Br(t) if t as usize != b => t as usize,
+                _ => continue,
+            };
+            if t >= n {
+                continue;
+            }
+            // Keep dedicated preheader blocks for loop headers. LICM and
+            // bounds-check versioning place guards and invariants in them.
+            if preds[t].iter().any(|q| *q != b && dom[*q].contains(&t)) {
+                continue;
+            }
+            let mut unique_preds = preds[b].clone();
+            unique_preds.sort_unstable();
+            unique_preds.dedup();
+            if unique_preds.is_empty() || unique_preds.len() != preds[b].len() {
+                continue;
+            }
+            if unique_preds.iter().any(|p| preds[t].contains(p)) {
+                continue;
+            }
+            for &p in &unique_preds {
+                match &mut func.blocks[p].term {
+                    Term::Br(x) if *x as usize == b => *x = t as u32,
+                    Term::CondBr { t: tt, f: ff, .. } => {
+                        if *tt as usize == b {
+                            *tt = t as u32;
+                        }
+                        if *ff as usize == b {
+                            *ff = t as u32;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for blk in 0..n {
+                for inst in &mut func.blocks[blk].insts {
+                    if let Inst::Phi { incoming, .. } = inst {
+                        if let Some(pos) = incoming.iter().position(|(_, pb)| *pb as usize == b) {
+                            let (val, _) = incoming[pos].clone();
+                            incoming.remove(pos);
+                            for &p in &unique_preds {
+                                incoming.push((val.clone(), p as u32));
+                            }
+                        }
+                    }
+                }
+            }
+            func.blocks[b].term = Term::Unreachable;
+            total += 1;
+            changed = true;
+            break;
+        }
+        if !changed {
+            break;
+        }
+    }
+    total
+}
+
+// Thread branch facts through single-predecessor edges. When a block is the
+// true or false target of a conditional branch, a repeated test of the same
+// boolean value has a known outcome on that edge.
+pub fn fold_redundant_branches(func: &mut IrFunction) -> u64 {
+    let mut total = 0u64;
+    for _ in 0..64 {
+        prune_unreachable(func);
+        let (preds, _) = preds_succs(func);
+        let mut changed = false;
+        for b in 1..func.blocks.len() {
+            if preds[b].len() != 1 {
+                continue;
+            }
+            let p = preds[b][0];
+            if p == b {
+                continue;
+            }
+            let (cv, truth) = match &func.blocks[p].term {
+                Term::CondBr { cond: Operand::Val(cv), t, f } if t != f => {
+                    if *t as usize == b {
+                        (*cv, true)
+                    } else if *f as usize == b {
+                        (*cv, false)
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            let replacement = match &func.blocks[b].term {
+                Term::CondBr { cond: Operand::Val(c2), t, f } if *c2 == cv && t != f => {
+                    Some(if truth { *t } else { *f })
+                }
+                _ => None,
+            };
+            if let Some(t) = replacement {
+                func.blocks[b].term = Term::Br(t);
+                total += 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Function specialisation on constant arguments
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SpecVal {
+    Int(i128),
+    Bool(bool),
+    Float(u64),
+}
+
+fn spec_key_arg(op: &Operand) -> Option<SpecVal> {
+    match op {
+        Operand::Const(Const::Int(v)) => Some(SpecVal::Int(*v)),
+        Operand::Const(Const::Bool(v)) => Some(SpecVal::Bool(*v)),
+        Operand::Const(Const::Float(v)) => Some(SpecVal::Float(v.to_bits())),
+        _ => None,
+    }
+}
+
+pub fn specialize_module(module: &mut IrModule, budget: usize) -> (u64, u64) {
+    let originals: Vec<IrFunction> = module.functions.clone();
+    let names: HashSet<String> = originals.iter().map(|f| f.name.clone()).collect();
+    let callable: HashMap<String, IrFunction> = originals
+        .iter()
+        .filter(|f| {
+            if f.name == "main" || f.name.starts_with("__flux") {
+                return false;
+            }
+            let insts: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+            if f.params.is_empty() || f.params.len() > 8 || f.blocks.len() > 16 || insts > 96 {
+                return false;
+            }
+            !f.blocks.iter().any(|b| b.insts.iter().any(|inst| matches!(inst, Inst::Call { callee, .. } if *callee == f.name)))
+        })
+        .map(|f| (f.name.clone(), f.clone()))
+        .collect();
+    let mut patterns: HashMap<(String, Vec<Option<SpecVal>>), (String, Vec<Option<Const>>, Vec<usize>)> = HashMap::new();
+    let mut per_callee: HashMap<String, usize> = HashMap::new();
+    let mut clones: Vec<IrFunction> = Vec::new();
+    for f in originals.iter() {
+        for b in f.blocks.iter() {
+            for inst in &b.insts {
+                if let Inst::Call { callee, args, .. } = inst {
+                    let Some(callee_fn) = callable.get(callee) else { continue };
+                    if args.len() != callee_fn.params.len() {
+                        continue;
+                    }
+                    let mut pattern: Vec<Option<SpecVal>> = Vec::with_capacity(args.len());
+                    let mut consts: Vec<Option<Const>> = Vec::with_capacity(args.len());
+                    let mut any = false;
+                    for a in args {
+                        match spec_key_arg(a) {
+                            Some(k) => {
+                                any = true;
+                                pattern.push(Some(k));
+                                if let Operand::Const(c) = a {
+                                    consts.push(Some(c.clone()));
+                                } else {
+                                    consts.push(None);
+                                }
+                            }
+                            None => {
+                                pattern.push(None);
+                                consts.push(None);
+                            }
+                        }
+                    }
+                    if !any {
+                        continue;
+                    }
+                    let key = (callee.clone(), pattern);
+                    if patterns.contains_key(&key) {
+                        continue;
+                    }
+                    if clones.len() >= budget || *per_callee.get(callee).unwrap_or(&0) >= 4 {
+                        continue;
+                    }
+                    let drop_idx: Vec<usize> = consts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| if c.is_some() { Some(i) } else { None })
+                        .collect();
+                    if drop_idx.is_empty() {
+                        continue;
+                    }
+                    let mut n = 0u32;
+                    let new_name = loop {
+                        let cand = format!("__flux_spec_{n}_{}", callee);
+                        if !names.contains(&cand) && !clones.iter().any(|f| f.name == cand) {
+                            break cand;
+                        }
+                        n += 1;
+                    };
+                    let mut clone = callee_fn.clone();
+                    let mut new_params = Vec::new();
+                    for (pi, p) in callee_fn.params.iter().enumerate() {
+                        if let Some(Some(c)) = consts.get(pi) {
+                            replace_uses(&mut clone, p.val, &Operand::Const(c.clone()), None);
+                        } else {
+                            new_params.push(p.clone());
+                        }
+                    }
+                    clone.params = new_params;
+                    clone.name = new_name.clone();
+                    *per_callee.entry(callee.clone()).or_insert(0) += 1;
+                    patterns.insert(key, (new_name, consts, drop_idx));
+                    clones.push(clone);
+                }
+            }
+        }
+    }
+    let mut applied = 0u64;
+    // Apply call-site rewrites by scanning the original functions. Cloned
+    // functions keep their original call sites so recursion cannot grow.
+    for f in module.functions.iter_mut().take(originals.len()) {
+        for b in &mut f.blocks {
+            for inst in &mut b.insts {
+                if let Inst::Call { callee, args, .. } = inst {
+                    if !callable.contains_key(callee) || args.len() != callable[callee].params.len() {
+                        continue;
+                    }
+                    let mut pattern: Vec<Option<SpecVal>> = Vec::with_capacity(args.len());
+                    let mut any = false;
+                    for a in args.iter() {
+                        match spec_key_arg(a) {
+                            Some(k) => {
+                                any = true;
+                                pattern.push(Some(k));
+                            }
+                            None => pattern.push(None),
+                        }
+                    }
+                    if !any {
+                        continue;
+                    }
+                    if let Some((new_name, _, drop_idx)) = patterns.get(&(callee.clone(), pattern)) {
+                        *callee = new_name.clone();
+                        let mut kept = Vec::with_capacity(args.len());
+                        for (ai, a) in args.iter().enumerate() {
+                            if !drop_idx.contains(&ai) {
+                                kept.push(a.clone());
+                            }
+                        }
+                        *args = kept;
+                        applied += 1;
+                    }
+                }
+            }
+        }
+    }
+    let clone_count = clones.len() as u64;
+    module.functions.extend(clones);
+    (clone_count, applied)
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time dead function elimination
+// ---------------------------------------------------------------------------
+
+fn scan_operand_ref(op: &Operand, out: &mut Vec<String>) {
+    if let Operand::Const(Const::FuncPtr(n)) | Operand::Const(Const::GlobalPtr(n)) = op {
+        out.push(n.clone());
+    }
+}
+
+fn scan_inst_refs(inst: &Inst, out: &mut Vec<String>) {
+    match inst {
+        Inst::Alloca { .. } => {}
+        Inst::Load { ptr, .. } => scan_operand_ref(ptr, out),
+        Inst::Store { ptr, val, .. } => {
+            scan_operand_ref(ptr, out);
+            scan_operand_ref(val, out);
+        }
+        Inst::Bin { lhs, rhs, .. } => {
+            scan_operand_ref(lhs, out);
+            scan_operand_ref(rhs, out);
+        }
+        Inst::Un { val, .. } | Inst::Cast { val, .. } | Inst::BitCast { val, .. } => scan_operand_ref(val, out),
+        Inst::Cmp { lhs, rhs, .. } => {
+            scan_operand_ref(lhs, out);
+            scan_operand_ref(rhs, out);
+        }
+        Inst::Addr { base, .. } => scan_operand_ref(base, out),
+        Inst::AddrIndex { base, index, .. } => {
+            scan_operand_ref(base, out);
+            scan_operand_ref(index, out);
+        }
+        Inst::Call { callee, args, .. } => {
+            out.push(callee.clone());
+            for a in args {
+                scan_operand_ref(a, out);
+            }
+        }
+        Inst::Memcpy { dst, src, .. } => {
+            scan_operand_ref(dst, out);
+            scan_operand_ref(src, out);
+        }
+        Inst::Phi { incoming, .. } => {
+            for (o, _) in incoming {
+                scan_operand_ref(o, out);
+            }
+        }
+    }
+}
+
+pub fn remove_unused_functions(module: &mut IrModule) -> u64 {
+    if module.functions.len() <= 1 || !module.functions.iter().any(|f| f.name == "main") {
+        return 0;
+    }
+    let known: HashSet<String> = module.functions.iter().map(|f| f.name.clone()).collect();
+    let mut used: HashSet<String> = HashSet::from(["main".to_string()]);
+    loop {
+        let mut refs: Vec<String> = Vec::new();
+        for f in &module.functions {
+            if !used.contains(&f.name) {
+                continue;
+            }
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    scan_inst_refs(inst, &mut refs);
+                }
+                match &b.term {
+                    Term::CondBr { cond, .. } => scan_operand_ref(cond, &mut refs),
+                    Term::Return(Some(v)) => scan_operand_ref(v, &mut refs),
+                    _ => {}
+                }
+            }
+        }
+        let mut changed = false;
+        for r in refs {
+            if known.contains(&r) && used.insert(r) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let before = module.functions.len();
+    module.functions.retain(|f| used.contains(&f.name));
+    (before - module.functions.len()) as u64
+}
+
 pub fn check_module(module: &IrModule) -> Result<(), String> {
     let known: HashSet<&str> = module
         .functions
@@ -2050,28 +3057,51 @@ pub fn optimize_module(module: &mut IrModule, level: u32) {
         return;
     }
     let mut stats: Vec<(String, u64)> = Vec::new();
+    if level >= 2 {
+        bump(&mut stats, "unused functions removed", remove_unused_functions(module));
+    }
     for f in &mut module.functions {
         prune_unreachable(f);
         bump(&mut stats, "constant folding", simplify(f));
+        bump(&mut stats, "CFG simplifications", simplify_cfg(f));
+        bump(&mut stats, "redundant branches removed", fold_redundant_branches(f));
         prune_unreachable(f);
         bump(&mut stats, "dead code elimination", dce(f));
         bump(&mut stats, "mem2reg (allocas promoted)", mem2reg(f));
         bump(&mut stats, "constant folding", simplify(f));
+        bump(&mut stats, "strength reduction", strength_reduce(f));
+        bump(&mut stats, "redundant casts removed", eliminate_redundant_casts(f));
+        prune_unreachable(f);
+        bump(&mut stats, "SCCP constants propagated", sccp(f));
+        prune_unreachable(f);
+        bump(&mut stats, "constant folding", simplify(f));
+        bump(&mut stats, "CFG simplifications", simplify_cfg(f));
+        bump(&mut stats, "redundant branches removed", fold_redundant_branches(f));
         prune_unreachable(f);
         bump(&mut stats, "dead code elimination", dce(f));
-        bump(&mut stats, "CSE", cse(f));
+        bump(&mut stats, "GVN/CSE", cse(f));
+        bump(&mut stats, "dead stores removed", dse(f));
+        bump(&mut stats, "redundant casts removed", eliminate_redundant_casts(f));
         bump(&mut stats, "dead code elimination", dce(f));
         prune_unreachable(f);
     }
     if level >= 2 {
+        let (specs, calls) = specialize_module(module, 32);
+        bump(&mut stats, "functions specialised", specs);
+        bump(&mut stats, "specialised call sites", calls);
         bump(&mut stats, "inlined calls", inline_module(module, 512));
     }
     for f in &mut module.functions {
         prune_unreachable(f);
         bump(&mut stats, "constant folding", simplify(f));
+        bump(&mut stats, "CFG simplifications", simplify_cfg(f));
+        bump(&mut stats, "redundant branches removed", fold_redundant_branches(f));
         prune_unreachable(f);
         bump(&mut stats, "dead code elimination", dce(f));
-        bump(&mut stats, "CSE", cse(f));
+        bump(&mut stats, "strength reduction", strength_reduce(f));
+        bump(&mut stats, "redundant casts removed", eliminate_redundant_casts(f));
+        bump(&mut stats, "GVN/CSE", cse(f));
+        bump(&mut stats, "dead stores removed", dse(f));
         bump(&mut stats, "dead code elimination", dce(f));
         if level >= 2 {
             bump(&mut stats, "LICM hoisted instructions", licm(f));
@@ -2080,9 +3110,16 @@ pub fn optimize_module(module: &mut IrModule, level: u32) {
             bump(&mut stats, "bounds checks removed in loop fast paths", bce_loops(f));
         }
         bump(&mut stats, "constant folding", simplify(f));
+        bump(&mut stats, "CFG simplifications", simplify_cfg(f));
+        bump(&mut stats, "redundant branches removed", fold_redundant_branches(f));
         prune_unreachable(f);
+        bump(&mut stats, "SCCP constants propagated", sccp(f));
+        bump(&mut stats, "constant folding", simplify(f));
         bump(&mut stats, "dead code elimination", dce(f));
         prune_unreachable(f);
+    }
+    if level >= 2 {
+        bump(&mut stats, "unused functions removed", remove_unused_functions(module));
     }
     module.opt_stats = stats;
 }

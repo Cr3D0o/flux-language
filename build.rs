@@ -16,9 +16,13 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     let c_obj = out.join("flux_rt.o");
-    run(Command::new("clang")
-        .args(["-O3", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-c"])
-        .arg(rt.join("flux_rt.c"))
+    let mut rt_cmd = Command::new("clang");
+    rt_cmd.args(["-O3", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-c"]);
+    if target_os != "macos" {
+        rt_cmd.args(["-ffunction-sections", "-fdata-sections"]);
+    }
+    rt_cmd.arg(rt.join("flux_rt.c"));
+    run(rt_cmd
         .arg("-o")
         .arg(&c_obj)
         .arg("-pthread"));
