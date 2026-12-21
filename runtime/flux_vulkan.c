@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 // ---------------------------------------------------------------------------
 // Minimal Vulkan 1.1 ABI declarations (no Vulkan SDK headers are required).
@@ -107,10 +108,13 @@ typedef uint64_t VkQueryPool;
 #define VK_FENCE_CREATE_SIGNALED_BIT 0x1u
 #define VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT 0x1u
 #define VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT 0x800u
+#define VK_PIPELINE_STAGE_TRANSFER_BIT 0x1000u
 #define VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT 0x2000u
 #define VK_PIPELINE_STAGE_HOST_BIT 0x4000u
 #define VK_ACCESS_SHADER_READ_BIT 0x20u
 #define VK_ACCESS_SHADER_WRITE_BIT 0x40u
+#define VK_ACCESS_TRANSFER_READ_BIT 0x800u
+#define VK_ACCESS_TRANSFER_WRITE_BIT 0x1000u
 #define VK_ACCESS_HOST_WRITE_BIT 0x4000u
 #define VK_QUERY_TYPE_TIMESTAMP 2u
 #define VK_QUERY_RESULT_64_BIT 0x1u
@@ -785,6 +789,9 @@ static VkPhysicalDeviceMemoryProperties g_memprops[VULKAN_MAX_DEVICES];
 static uint32_t g_compute_family[VULKAN_MAX_DEVICES];
 static uint32_t g_timestamp_bits[VULKAN_MAX_DEVICES];
 static uint32_t g_subgroup_size[VULKAN_MAX_DEVICES];
+static uint32_t g_subgroup_ops[VULKAN_MAX_DEVICES];
+static VkShaderStageFlags g_subgroup_stages[VULKAN_MAX_DEVICES];
+static int g_subgroup_props_known[VULKAN_MAX_DEVICES];
 static int64_t g_device_count = 0;
 static int64_t g_selected = 0;
 
@@ -842,8 +849,8 @@ static void vulkan_fail(const char *fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     fprintf(stderr, "FLUX GPU error: %s\n", msg);
-    fflush(stderr);
-    exit(1);
+    fflush(NULL);
+    _exit(1);
 }
 
 static uint64_t now_ns(void) {
@@ -1068,6 +1075,9 @@ static int ensure_probe_locked(void) {
         free(qf);
         if (fam < 0) continue;
         uint32_t subgroup = 32;
+        uint32_t subgroup_ops = 0;
+        VkShaderStageFlags subgroup_stages = 0;
+        int subgroup_known = 0;
         if (g_vk.vkGetPhysicalDeviceProperties2) {
             VkPhysicalDeviceSubgroupProperties sp;
             memset(&sp, 0, sizeof(sp));
@@ -1078,6 +1088,9 @@ static int ensure_probe_locked(void) {
             p2.pNext = &sp;
             g_vk.vkGetPhysicalDeviceProperties2(all[i], &p2);
             if (sp.subgroupSize > 0) subgroup = sp.subgroupSize;
+            subgroup_ops = sp.supportedOperations;
+            subgroup_stages = sp.supportedStages;
+            subgroup_known = 1;
         }
         g_phys[count] = all[i];
         g_props[count] = props;
@@ -1086,6 +1099,9 @@ static int ensure_probe_locked(void) {
         g_compute_family[count] = (uint32_t)fam;
         g_timestamp_bits[count] = ts_bits;
         g_subgroup_size[count] = subgroup;
+        g_subgroup_ops[count] = subgroup_ops;
+        g_subgroup_stages[count] = subgroup_stages;
+        g_subgroup_props_known[count] = subgroup_known;
         count++;
     }
     free(all);
@@ -1341,6 +1357,7 @@ static int ensure_context_locked(void) {
 
     const char *exts[4];
     uint32_t next_ext = 0;
+    int has_m4 = 0;
     if (g_vk.vkEnumerateDeviceExtensionProperties) {
         uint32_t n = 0;
         if (g_vk.vkEnumerateDeviceExtensionProperties(pd, NULL, &n, NULL) == VK_SUCCESS && n > 0 && n < 4096) {
@@ -1348,18 +1365,27 @@ static int ensure_context_locked(void) {
             if (ep) {
                 uint32_t got = n;
                 if (g_vk.vkEnumerateDeviceExtensionProperties(pd, NULL, &got, ep) == VK_SUCCESS) {
-                    int has_m4 = 0, has_port = 0;
+                    int has_port = 0;
                     for (uint32_t i = 0; i < got; i++) {
                         if (strcmp(ep[i].extensionName, "VK_KHR_maintenance4") == 0) has_m4 = 1;
                         if (strcmp(ep[i].extensionName, "VK_KHR_portability_subset") == 0) has_port = 1;
                     }
-                    if (has_m4) exts[next_ext++] = "VK_KHR_maintenance4";
                     if (has_port) exts[next_ext++] = "VK_KHR_portability_subset";
                 }
                 free(ep);
             }
         }
     }
+    // SPIR-V LocalSizeId workgroup dimensions require Vulkan 1.3 or
+    // VK_KHR_maintenance4 on the device. This runtime enables the extension
+    // explicitly, so fail clearly instead of creating a pipeline that the
+    // driver would reject.
+    if (!has_m4) {
+        snprintf(g_probe_err, sizeof(g_probe_err),
+                 "Vulkan device does not support VK_KHR_maintenance4 (required for LocalSizeId workgroup sizes)");
+        return 0;
+    }
+    exts[next_ext++] = "VK_KHR_maintenance4";
 
     float priority = 1.0f;
     VkDeviceQueueCreateInfo qci;
@@ -1518,7 +1544,8 @@ static VkPipeline get_pipeline_locked(int kernel_id, uint32_t group_x) {
 // ---------------------------------------------------------------------------
 
 static int parse_spirv_metadata(const uint32_t *w, size_t nwords, int expected_count,
-                                KernelMeta *meta, char *err, size_t err_size) {
+                                KernelMeta *meta, char *err, size_t err_size,
+                                int *out_needs_subgroup, int *out_needs_shuffle) {
     if (nwords < 5 || w[0] != 0x07230203u) {
         snprintf(err, err_size, "invalid SPIR-V module header");
         return 0;
@@ -1526,6 +1553,7 @@ static int parse_spirv_metadata(const uint32_t *w, size_t nwords, int expected_c
     SpecDecoration *decos = NULL;
     int ndecos = 0, cap_decos = 0;
     int found = 0;
+    int needs_subgroup = 0, needs_shuffle = 0;
     for (size_t i = 5; i < nwords; ) {
         uint32_t ins = w[i];
         uint32_t wc = ins >> 16;
@@ -1571,6 +1599,10 @@ static int parse_spirv_metadata(const uint32_t *w, size_t nwords, int expected_c
                 meta[idx].entry_fn = fn;
                 found++;
             }
+        }
+        if (op == 17 && wc >= 2) { // OpCapability
+            if (w[i + 1] == 61) needs_subgroup = 1; // GroupNonUniform
+            if (w[i + 1] == 65) needs_shuffle = 1;  // GroupNonUniformShuffle
         }
         i += wc;
     }
@@ -1666,6 +1698,8 @@ static int parse_spirv_metadata(const uint32_t *w, size_t nwords, int expected_c
         }
     }
     free(decos);
+    if (out_needs_subgroup) *out_needs_subgroup = needs_subgroup;
+    if (out_needs_shuffle) *out_needs_shuffle = needs_shuffle;
     return 1;
 fail:
     free(decos);
@@ -1715,7 +1749,8 @@ static uint64_t read_batch_timing_locked(VulkanBatch *b) {
             if (ns > 0.0) gpu_ns = (uint64_t)(ns + 0.5);
         }
     }
-    if (gpu_ns == 0 && b->cpu_elapsed_ns > 0) gpu_ns = b->cpu_elapsed_ns;
+    // Host elapsed time is not a GPU timestamp; report 0 when the device or
+    // driver cannot provide timestamp queries.
     return gpu_ns;
 }
 
@@ -1818,13 +1853,17 @@ static VulkanBatch *new_batch_locked(void) {
     r = g_vk.vkBeginCommandBuffer(b->cmd, &bi);
     if (r != VK_SUCCESS) vulkan_fail("Vulkan command buffer begin failed (code %d)", r);
     b->cpu_start_ns = now_ns();
-    // Make host writes to argument buffers visible to compute dispatches.
+    // Make host writes, staging/fill transfers and earlier shader writes
+    // visible to compute dispatches in this batch.
     VkMemoryBarrier hb;
     memset(&hb, 0, sizeof(hb));
     hb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    hb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-    hb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    g_vk.vkCmdPipelineBarrier(b->cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+    hb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    hb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    g_vk.vkCmdPipelineBarrier(b->cmd,
+                              VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                               1, &hb, 0, NULL, 0, NULL);
     if (b->ts_enabled) {
         g_vk.vkCmdResetQueryPool(b->cmd, b->query, 0, 2);
@@ -2000,6 +2039,41 @@ static void vulkan_init_text(const char *source, int count) {
     vulkan_fail("Vulkan backend expects SPIR-V binary kernels (use __flux_gpu_init_binary)");
 }
 
+// Validation hooks run when generated code registers kernels, before the
+// deferred backend context is created at the first launch.
+static void vulkan_validate_text_init(const char *source, int count) {
+    (void)source; (void)count;
+    vulkan_fail("Vulkan backend expects SPIR-V binary kernels (use __flux_gpu_init_binary)");
+}
+
+static void vulkan_validate_binary_init(const uint8_t *data, uint64_t len, int count) {
+    if (!data || len == 0 || (len % 4) != 0 || count < 0) {
+        vulkan_fail("invalid Vulkan SPIR-V kernel binary");
+    }
+    if (count > VULKAN_MAX_KERNELS) {
+        vulkan_fail("Vulkan kernel count exceeds runtime limit");
+    }
+    size_t nwords = (size_t)(len / 4);
+    uint32_t *words = (uint32_t *)malloc((size_t)len);
+    if (!words) vulkan_fail("out of host memory for Vulkan SPIR-V module");
+    memcpy(words, data, (size_t)len);
+    KernelMeta *meta = (KernelMeta *)calloc((size_t)(count > 0 ? count : 1), sizeof(KernelMeta));
+    if (!meta) {
+        free(words);
+        vulkan_fail("out of host memory for Vulkan kernel table");
+    }
+    char err[256];
+    err[0] = '\0';
+    int needs_subgroup = 0, needs_shuffle = 0;
+    int ok = parse_spirv_metadata(words, nwords, count, meta, err, sizeof(err),
+                                  &needs_subgroup, &needs_shuffle);
+    free(meta);
+    free(words);
+    if (!ok) {
+        vulkan_fail("Vulkan SPIR-V validation failed: %s", err[0] ? err : "invalid module");
+    }
+}
+
 static void vulkan_init_binary(const uint8_t *data, uint64_t len, int count) {
     if (!data || len == 0 || (len % 4) != 0 || count < 0) {
         vulkan_fail("invalid Vulkan SPIR-V kernel binary");
@@ -2043,12 +2117,33 @@ static void vulkan_init_binary(const uint8_t *data, uint64_t len, int count) {
     }
     char err[256];
     err[0] = '\0';
-    if (!parse_spirv_metadata(words, nwords, count, meta, err, sizeof(err))) {
+    int needs_subgroup = 0, needs_shuffle = 0;
+    if (!parse_spirv_metadata(words, nwords, count, meta, err, sizeof(err),
+                              &needs_subgroup, &needs_shuffle)) {
         free(meta);
         free(words);
         pthread_mutex_unlock(&g_lock);
         vulkan_fail("Vulkan SPIR-V validation failed: %s", err[0] ? err : "invalid module");
         return;
+    }
+    if (g_subgroup_props_known[g_selected] && (needs_subgroup || needs_shuffle)) {
+        uint32_t sop = g_subgroup_ops[g_selected];
+        VkShaderStageFlags stages = g_subgroup_stages[g_selected];
+        const char *subgroup_err = NULL;
+        if (!(stages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+            subgroup_err = "Vulkan device does not support subgroup operations in compute shaders";
+        } else if (needs_subgroup && !(sop & 0x1u)) {
+            subgroup_err = "Vulkan device does not support basic subgroup operations";
+        } else if (needs_shuffle && !(sop & 0x10u)) {
+            subgroup_err = "Vulkan device does not support subgroup shuffle operations";
+        }
+        if (subgroup_err) {
+            free(meta);
+            free(words);
+            pthread_mutex_unlock(&g_lock);
+            vulkan_fail("Vulkan backend unavailable: %s", subgroup_err);
+            return;
+        }
     }
     VkShaderModuleCreateInfo smci;
     memset(&smci, 0, sizeof(smci));
@@ -2215,6 +2310,13 @@ static void staging_write_copy_locked(VkBuffer dst, uint64_t dst_offset, const v
     create_staging_locked((VkDeviceSize)bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sbuf, &smem, &smap);
     memcpy(smap, data, bytes);
     scratch_begin_locked();
+    VkMemoryBarrier hb;
+    memset(&hb, 0, sizeof(hb));
+    hb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    hb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    hb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    g_vk.vkCmdPipelineBarrier(g_scratch_cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 1, &hb, 0, NULL, 0, NULL);
     VkBufferCopy region;
     region.srcOffset = 0;
     region.dstOffset = (VkDeviceSize)dst_offset;
@@ -2231,6 +2333,15 @@ static void staging_read_copy_locked(VkBuffer src, uint64_t src_offset, void *da
     void *smap = NULL;
     create_staging_locked((VkDeviceSize)bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &sbuf, &smem, &smap);
     scratch_begin_locked();
+    VkMemoryBarrier rb;
+    memset(&rb, 0, sizeof(rb));
+    rb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    rb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    rb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    g_vk.vkCmdPipelineBarrier(g_scratch_cmd,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                  VK_PIPELINE_STAGE_HOST_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &rb, 0, NULL, 0, NULL);
     VkBufferCopy region;
     region.srcOffset = (VkDeviceSize)src_offset;
     region.dstOffset = 0;
@@ -2545,7 +2656,7 @@ static void vulkan_launch(int kernel_id, const long *handles, int nbufs,
     for (int i = 0; i < nbufs; i++) {
         infos[i].buffer = bufs[i]->buffer;
         infos[i].offset = 0;
-        infos[i].range = bufs[i]->alloc_size;
+        infos[i].range = bufs[i]->bytes > 0 ? bufs[i]->bytes : 1;
         writes[nwrites].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[nwrites].dstSet = set;
         writes[nwrites].dstBinding = (uint32_t)i;
@@ -2866,5 +2977,7 @@ const FluxGpuBackendOps flux_gpu_backend_vulkan_ops = {
     .last_gpu_ns = vulkan_last_gpu_ns,
     .bytes = vulkan_bytes,
     .cleanup = vulkan_cleanup,
+    .validate_init_text = vulkan_validate_text_init,
+    .validate_init_binary = vulkan_validate_binary_init,
     .sched_ops = NULL,
 };

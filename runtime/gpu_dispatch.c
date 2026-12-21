@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifdef __APPLE__
 extern const FluxGpuBackendOps flux_gpu_backend_metal_ops;
@@ -68,8 +69,8 @@ static void dispatch_fail(const char *fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     fprintf(stderr, "FLUX GPU error: %s\n", msg);
-    fflush(stderr);
-    exit(1);
+    fflush(NULL);
+    _exit(1);
 }
 
 static const FluxGpuBackendOps *require_ops(const char *what) {
@@ -79,9 +80,74 @@ static const FluxGpuBackendOps *require_ops(const char *what) {
     return g_ops;
 }
 
+// Generated programs register their kernels before main starts. Keep that
+// request pending until the first launch so device selection in main can still
+// pick the device used to create the backend context and compile kernels.
+static int g_kernels_ready = 0;
+static int g_pending_kind = 0; // 1 = text source, 2 = binary module
+static int g_pending_count = 0;
+static char *g_pending_text = NULL;
+static unsigned char *g_pending_binary = NULL;
+static uint64_t g_pending_len = 0;
+
+static void clear_pending_init(void) {
+    free(g_pending_text);
+    free(g_pending_binary);
+    g_pending_text = NULL;
+    g_pending_binary = NULL;
+    g_pending_kind = 0;
+    g_pending_count = 0;
+    g_pending_len = 0;
+}
+
+static void schedule_text_init(const char *source, int count) {
+    if (!source) dispatch_fail("invalid GPU kernel source");
+    size_t n = strlen(source) + 1;
+    char *copy = (char *)malloc(n);
+    if (!copy) dispatch_fail("out of host memory for GPU kernel source");
+    memcpy(copy, source, n);
+    clear_pending_init();
+    g_pending_kind = 1;
+    g_pending_text = copy;
+    g_pending_count = count;
+    g_kernels_ready = 0;
+}
+
+static void schedule_binary_init(const unsigned char *data, uint64_t len, int count) {
+    if (!data && len > 0) dispatch_fail("invalid GPU kernel binary");
+    size_t n = len > 0 ? (size_t)len : 1;
+    unsigned char *copy = (unsigned char *)malloc(n);
+    if (!copy) dispatch_fail("out of host memory for GPU kernel binary");
+    if (len > 0) memcpy(copy, data, (size_t)len);
+    clear_pending_init();
+    g_pending_kind = 2;
+    g_pending_binary = copy;
+    g_pending_len = len;
+    g_pending_count = count;
+    g_kernels_ready = 0;
+}
+
+static void ensure_kernels_ready(void) {
+    if (g_kernels_ready || g_pending_kind == 0) return;
+    const FluxGpuBackendOps *ops = require_ops("kernel initialization");
+    if (g_pending_kind == 1) {
+        if (!ops->init_text) dispatch_fail("%s backend does not support text kernels", ops->name);
+        ops->init_text(g_pending_text, g_pending_count);
+    } else {
+        if (!ops->init_binary) dispatch_fail("%s backend does not support binary kernels", ops->name);
+        ops->init_binary(g_pending_binary, g_pending_len, g_pending_count);
+    }
+    clear_pending_init();
+    g_kernels_ready = 1;
+}
+
 void __flux_gpu_set_backend(int kind) {
     if (kind < FLUX_GPU_BACKEND_METAL || kind > FLUX_GPU_BACKEND_ROCM) {
         dispatch_fail("invalid GPU backend id %d", kind);
+    }
+    if (kind != g_backend_kind) {
+        clear_pending_init();
+        g_kernels_ready = 0;
     }
     g_backend_kind = kind;
     g_ops = ops_for_kind(kind);
@@ -95,14 +161,16 @@ void __flux_gpu_init_text(int kind, const char *source, int count) {
     __flux_gpu_set_backend(kind);
     const FluxGpuBackendOps *ops = require_ops("kernel initialization");
     if (!ops->init_text) dispatch_fail("%s backend does not support text kernels", ops->name);
-    ops->init_text(source, count);
+    if (ops->validate_init_text) ops->validate_init_text(source, count);
+    schedule_text_init(source, count);
 }
 
 void __flux_gpu_init_binary(int kind, const unsigned char *data, uint64_t len, int count) {
     __flux_gpu_set_backend(kind);
     const FluxGpuBackendOps *ops = require_ops("binary kernel initialization");
     if (!ops->init_binary) dispatch_fail("%s backend does not support binary kernels", ops->name);
-    ops->init_binary(data, len, count);
+    if (ops->validate_init_binary) ops->validate_init_binary(data, len, count);
+    schedule_binary_init(data, len, count);
 }
 
 // Legacy entry point used by runtime tests and older generated executables.
@@ -110,7 +178,8 @@ void __flux_gpu_init_binary(int kind, const unsigned char *data, uint64_t len, i
 void __flux_gpu_init(const char *source, int count) {
     const FluxGpuBackendOps *ops = require_ops("kernel initialization");
     if (!ops->init_text) dispatch_fail("%s backend does not support text kernels", ops->name);
-    ops->init_text(source, count);
+    if (ops->validate_init_text) ops->validate_init_text(source, count);
+    schedule_text_init(source, count);
 }
 
 long __flux_gpu_available(void) {
@@ -213,6 +282,7 @@ void __flux_gpu_launch(int kernel_id, const long *handles, int nbufs,
                        const uint64_t *slots, int nslots, long grid, long group) {
     const FluxGpuBackendOps *ops = require_ops("kernel launch");
     if (!ops->launch) dispatch_fail("%s backend does not support kernel launch", ops->name);
+    ensure_kernels_ready();
     ops->launch(kernel_id, handles, nbufs, slots, nslots, grid, group);
 }
 
@@ -268,8 +338,8 @@ static const FluxSchedOps *sched_ops(void) {
 static void sched_unavailable(const char *what) {
     fprintf(stderr, "FLUX scheduler error: %s is not available for the %s backend\n",
             what, backend_name(g_backend_kind));
-    fflush(stderr);
-    exit(1);
+    fflush(NULL);
+    _exit(1);
 }
 
 void __flux_sched_add_f32(long out_h, long a_h, long b_h) {
@@ -328,8 +398,8 @@ void __flux_sched_set_mode(int32_t mode) {
     if (s && s->set_mode) { s->set_mode(mode); return; }
     if (mode < 0 || mode > 3) {
         fprintf(stderr, "FLUX scheduler error: sched.set_mode expects 0 (auto), 1 (cpu), 2 (gpu), or 3 (hybrid)\n");
-        fflush(stderr);
-        exit(1);
+        fflush(NULL);
+        _exit(1);
     }
     g_fallback_mode = mode;
 }

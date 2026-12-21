@@ -113,6 +113,8 @@ typedef struct FluxGpuBackendOps {
     int64_t (*last_gpu_ns)(void);
     uint64_t (*bytes)(long handle);
     void (*cleanup)(void);
+    void (*validate_init_text)(const char *source, int count);
+    void (*validate_init_binary)(const uint8_t *data, uint64_t len, int count);
     const FluxSchedOps *sched_ops;
 } FluxGpuBackendOps;
 

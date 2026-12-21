@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef int hipError_t;
 typedef int hipDevice_t;
@@ -174,8 +175,8 @@ static void rocm_fail(const char *fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     fprintf(stderr, "FLUX GPU error: %s\n", msg);
-    fflush(stderr);
-    exit(1);
+    fflush(NULL);
+    _exit(1);
 }
 
 static int load_sym(void *lib, const char *name, void *dst, size_t size) {

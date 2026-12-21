@@ -734,11 +734,7 @@ impl<'a> KernelGen<'a> {
             let z = self.b.zero_for(ty);
             let is_zero = self.result(OP_I_EQUAL, self.b.type_bool, &[divisor, z]);
             self.guard_if(is_zero);
-        } else if matches!(ty, Ty::F32) {
-            let z = self.b.const_f32_bits(0);
-            let is_zero = self.result(OP_F_ORD_EQUAL, self.b.type_bool, &[divisor, z]);
-            self.guard_if(is_zero);
-        } else {
+        } else if !matches!(ty, Ty::F32) {
             return Err(err("unsupported division type in Vulkan kernel", span));
         }
         Ok(())

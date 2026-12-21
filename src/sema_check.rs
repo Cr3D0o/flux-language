@@ -933,6 +933,9 @@ impl Checker {
                 if rt != lt {
                     return Err(CompileError::new(format!("arithmetic operands must have the same type, found {} and {}", display_ty(&lt), display_ty(&rt)), span));
                 }
+                if ctx.in_kernel && op == Rem && matches!(lt, Ty::F32) {
+                    return Err(CompileError::new("float remainder ('%') is not supported in gpu functions", span));
+                }
                 Ok(lt)
             }
             BitAnd | BitOr | BitXor => {
@@ -987,6 +990,9 @@ impl Checker {
         };
         if !ok {
             return Err(CompileError::new(format!("compound assignment is not valid for type {}", display_ty(lty)), span));
+        }
+        if ctx.in_kernel && op == AssignOp::RemAssign && matches!(lty, Ty::F32) {
+            return Err(CompileError::new("float remainder ('%') is not supported in gpu functions", span));
         }
         let rty = self.check_expr(rhs, Some(lty), false, ctx)?;
         if rty != *lty {

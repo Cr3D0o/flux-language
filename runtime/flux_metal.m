@@ -301,14 +301,16 @@ static void flux_gpu_fail(NSString *msg) {
     fprintf(stderr, "FLUX GPU error: %s\n", msg.UTF8String);
     fflush(stderr);
     // A broken Metal pipeline or command buffer invalidates all later GPU
-    // work. Stop the process instead of returning zeroed buffers.
-    exit(1);
+    // work. Stop the process instead of returning zeroed buffers. Skip atexit
+    // handlers and destructors that would try to lock state held by the caller.
+    fflush(NULL);
+    _exit(1);
 }
 
 static void flux_sched_fail(NSString *msg) {
     fprintf(stderr, "FLUX scheduler error: %s\n", msg.UTF8String);
-    fflush(stderr);
-    exit(1);
+    fflush(NULL);
+    _exit(1);
 }
 
 static uint64_t cb_gpu_ns(id<MTLCommandBuffer> cb) {

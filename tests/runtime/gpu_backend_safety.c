@@ -104,6 +104,46 @@ int main(int argc, char **argv) {
         printf("gpu-vulkan-caps-ok\n");
         return 0;
     }
+    if (strcmp(mode, "vk_select_after_init") == 0) {
+        // Kernel registration is validated immediately, but backend context
+        // creation is deferred until the first launch, so device selection can
+        // still run between registration and buffer allocation/launch.
+        if (!init_vulkan_from_file(spv)) return 2;
+        if (!check(__flux_gpu_select_device(0) == 1, "select Vulkan device after kernel init")) return 1;
+        long h = __flux_gpu_alloc(4, 4);
+        if (h <= 0) return 2;
+        launch_kernel(h, 4, 4);
+        __flux_gpu_sync();
+        for (int i = 0; i < 4; i++) {
+            if (!check(__flux_gpu_read_i32(h, (uint64_t)i) == 42, "deferred kernel init launch result")) return 1;
+        }
+        __flux_gpu_free(h);
+        printf("gpu-vulkan-select-after-init-ok\n");
+        return 0;
+    }
+    if (strcmp(mode, "cuda_deferred_unavailable") == 0) {
+        // Without a CUDA driver, registering text kernels must not fail before
+        // the program can query devices or select one; initialization runs at
+        // the first launch instead.
+        __flux_gpu_set_backend(2);
+        __flux_gpu_init_text(2, "__global__ void flux_kernel_0(void) {}", 1);
+        int64_t n = __flux_gpu_device_count();
+        int64_t idx = __flux_gpu_device_index();
+        if (!check(n == 0 && idx == -1, "CUDA remains unavailable after deferred kernel init")) return 1;
+        if (!check(__flux_gpu_select_device(0) == 0, "CUDA device selection rejected without hardware")) return 1;
+        printf("gpu-cuda-deferred-init-ok\n");
+        return 0;
+    }
+    if (strcmp(mode, "rocm_deferred_unavailable") == 0) {
+        __flux_gpu_set_backend(4);
+        __flux_gpu_init_text(4, "__global__ void flux_kernel_0(void) {}", 1);
+        int64_t n = __flux_gpu_device_count();
+        int64_t idx = __flux_gpu_device_index();
+        if (!check(n == 0 && idx == -1, "ROCm remains unavailable after deferred kernel init")) return 1;
+        if (!check(__flux_gpu_select_device(0) == 0, "ROCm device selection rejected without hardware")) return 1;
+        printf("gpu-rocm-deferred-init-ok\n");
+        return 0;
+    }
     if (strcmp(mode, "vk_invalid_free") == 0) {
         if (!init_vulkan_from_file(spv)) return 2;
         long h = __flux_gpu_alloc(16, 4);

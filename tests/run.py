@@ -719,6 +719,7 @@ def main():
              "true\ntrue\ntrue\ntrue\ntrue\n0\n5\n8\ntrue\ntrue\n1\ntrue\n10\ntrue\n2\ntrue\n5\n262144\ntrue\n6\n65536\ntrue\n64\n4096\ntrue\ntrue\ntrue\ntrue\n6\n512\nfalse\nfalse\n-1\ntrue\n1\nfalse\n3\ntrue\n0\n5\ntrue\ntrue\n10\ntrue\ntrue\n10\ntrue\ntrue\ntrue\n0"),
             ("tests/runtime/sched_cpu_only.flux", {"FLUX_DISABLE_GPU": "1"},
              "nogpu\nfalse\ntrue\ntrue\n5\n0\n5\n0\n4\n0\n6\n0\n32\n0\n131072\n0\ntrue\n0\n5\n0\n0\n0\ntrue\n0"),
+            ("tests/runtime/gpu_float_div.flux", None, "true\ntrue\ntrue"),
         )
         for rel, extra_env, expected in gpu_tests:
             env = None
@@ -767,6 +768,7 @@ def main():
         ("tests/runtime/gpu_kernel_features.flux", expected_features),
         ("tests/runtime/gpu_async_futures.flux", expected_async),
         ("tests/runtime/gpu_div_guard_order.flux", expected_div),
+        ("tests/runtime/gpu_float_div.flux", "true\ntrue\ntrue"),
         ("tests/runtime/gpu_reuse.flux", "1560"),
     )
     with tempfile.TemporaryDirectory() as td:
@@ -837,8 +839,11 @@ def main():
                 else:
                     for mode, expected_out in (
                         ("vk_backend_queries", "gpu-vulkan-caps-ok"),
+                        ("vk_select_after_init", "gpu-vulkan-select-after-init-ok"),
                         ("vk_launch_valid", "gpu-vulkan-launch-safety-ok"),
                         ("vk_future_safety", "gpu-vulkan-future-safety-ok"),
+                        ("cuda_deferred_unavailable", "gpu-cuda-deferred-init-ok"),
+                        ("rocm_deferred_unavailable", "gpu-rocm-deferred-init-ok"),
                     ):
                         rr = run([str(vk_safety), mode, str(spv)], env=clean)
                         ok = rr.returncode == 0 and rr.stdout.strip() == expected_out

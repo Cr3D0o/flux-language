@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -151,8 +152,8 @@ static void cuda_fail(const char *fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     fprintf(stderr, "FLUX GPU error: %s\n", msg);
-    fflush(stderr);
-    exit(1);
+    fflush(NULL);
+    _exit(1);
 }
 
 static int load_sym(void *lib, const char *name, void *dst, size_t size) {
@@ -468,6 +469,7 @@ static int cuda_caps(FluxGpuCaps *out) {
     out->selected_device = g_selected;
     out->unified_memory = 0;
     int v = 0;
+    if (g_cu.cuDeviceGetAttribute(&v, 18, dev) == 0) out->unified_memory = v != 0;
     if (g_cu.cuDeviceGetAttribute(&v, 1, dev) == 0) out->max_threads_per_group = v;
     if (g_cu.cuDeviceGetAttribute(&v, 8, dev) == 0) out->max_shared_bytes = v;
     if (g_cu.cuDeviceGetAttribute(&v, 10, dev) == 0) out->subgroup_size = v;
