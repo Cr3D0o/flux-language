@@ -8,13 +8,75 @@ use fluxc::driver::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn usage() -> ! {
-    eprintln!(
+fn usage_text() -> String {
+    format!(
         "fluxc {VERSION} - FLUX systems programming language compiler\n\n\
-USAGE:\n  fluxc check <file.flux> [--opt 0|1|2|3] [--gpu-backend auto|metal|cuda|vulkan|rocm]\n  fluxc build <file.flux> [-o <output>] [--opt 0|1|2|3] [--gpu-backend <name>] [--emit-llvm] [--emit-msl] [--emit-cuda] [--emit-hip] [--emit-spirv <path>] [--stats] [--profile] [--profile-use <profile.json>]\n  fluxc run <file.flux> [--opt 0|1|2|3] [--gpu-backend <name>] [--stats] [--profile] [--profile-out <raw.json>] [--profile-use <profile.json>] [-- <program args...>]\n  fluxc profile <file.flux> [--out <raw.json>] [--format text|json] [--report-out <report.json>] [--compare <baseline.json>] [--profile-use <profile.json>] [--opt N] [--gpu-backend <name>] [-- <program args...>]\n  fluxc report <profile.json> [--format text|json] [--compare <baseline.json>] [--out <report>]\n  fluxc version\n\n\
+USAGE:\n  fluxc check <file.flux> [--opt 0|1|2|3] [--gpu-backend auto|metal|cuda|vulkan|rocm]\n  fluxc build <file.flux> [-o <output>] [--opt 0|1|2|3] [--gpu-backend <name>] [--emit-llvm] [--emit-msl] [--emit-cuda] [--emit-hip] [--emit-spirv <path>] [--stats] [--profile] [--profile-use <profile.json>]\n  fluxc run <file.flux> [--opt 0|1|2|3] [--gpu-backend <name>] [--stats] [--profile] [--profile-out <raw.json>] [--profile-use <profile.json>] [-- <program args...>]\n  fluxc profile <file.flux> [--out <raw.json>] [--format text|json] [--report-out <report.json>] [--compare <baseline.json>] [--profile-use <profile.json>] [--opt N] [--gpu-backend <name>] [-- <program args...>]\n  fluxc report <profile.json> [--format text|json] [--compare <baseline.json>] [--out <report>]\n  fluxc doctor\n  fluxc version\n  fluxc help\n\n\
 OPTIONS:\n  --opt N        FLUX optimization pipeline level (default 2; 0 disables, 3 enables aggressive LLVM loops)\n  --gpu-backend  GPU backend: auto (default), metal, cuda, vulkan, or rocm; env FLUX_GPU_BACKEND is the fallback\n  --emit-llvm    Print generated LLVM IR to stdout before linking\n  --emit-msl     Print generated Metal Shading Language to stdout\n  --emit-cuda    Print generated CUDA C++ kernel source to stdout\n  --emit-hip     Print generated HIP C++ kernel source to stdout\n  --emit-spirv   Write the generated SPIR-V module to the given path\n  --stats        Print optimizer statistics to stderr\n  --profile      Build/run with opt-in profiling instrumentation (never enabled by default)\n  --profile-out  Raw JSON profile path for run --profile (default: temporary file, report to stderr)\n  --profile-use  JSON profile for profile-guided optimisation (PGO); validated before use\n  --out          (profile) write raw profile JSON to this path; (report) write the rendered report\n  --format       Report format: text (default) or json\n  --compare      Baseline raw profile for before/after comparison\n  --report-out   Write the analysed report to a file instead of stdout\n  -o <path>      Output binary path for build (default: a.out)\n"
-    );
+    )
+}
+
+fn usage() -> ! {
+    eprint!("{}", usage_text());
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    print!("{}", usage_text());
+    std::process::exit(0);
+}
+
+fn find_on_path(tool: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let cand = dir.join(tool);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn doctor() -> ExitCode {
+    println!("fluxc {VERSION} doctor");
+    println!("  host target: {}", fluxc::driver::host_triple());
+    let mut ok = true;
+    match find_on_path("clang") {
+        Some(path) => {
+            let version = std::process::Command::new(&path)
+                .arg("--version")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|s| s.to_string()))
+                .unwrap_or_else(|| "version unavailable".into());
+            println!("  clang: {} ({version})", path.display());
+        }
+        None => {
+            eprintln!("  clang: MISSING (install clang/Xcode command line tools)");
+            ok = false;
+        }
+    }
+    match find_on_path("ar") {
+        Some(path) => println!("  ar: {}", path.display()),
+        None => {
+            eprintln!("  ar: MISSING (required to build the FLUX runtime archive)");
+            ok = false;
+        }
+    }
+    let backend = fluxc::driver::resolve_backend(None)
+        .map(|b| b.name().to_string())
+        .unwrap_or_else(|e| format!("unavailable ({e})"));
+    println!("  default GPU backend: {backend} (hardware availability is probed at run time)");
+    if std::env::var_os("FLUXC_CACHE_DIR").map(|v| v.is_empty()).unwrap_or(false) {
+        println!("  build cache: disabled (FLUXC_CACHE_DIR is empty)");
+    }
+    if ok {
+        println!("status: ready");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("status: missing required build tools");
+        ExitCode::from(1)
+    }
 }
 
 fn parse_opt(v: &str) -> u32 {
@@ -41,7 +103,8 @@ fn main() -> ExitCode {
         usage();
     }
     match args[0].as_str() {
-        "-h" | "--help" | "help" => usage(),
+        "-h" | "--help" | "help" => help(),
+        "doctor" => doctor(),
         "-V" | "--version" | "version" => {
             println!("fluxc {VERSION}");
             ExitCode::SUCCESS
@@ -87,7 +150,12 @@ fn main() -> ExitCode {
             }
             match check_file_with_backend(&file, opt, backend.as_deref()) {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(_) => ExitCode::from(1),
+                Err(e) => {
+                    if e != "check failed" {
+                        eprintln!("error: {e}");
+                    }
+                    ExitCode::from(1)
+                }
             }
         }
         "build" => {

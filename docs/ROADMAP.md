@@ -1,6 +1,6 @@
 # FLUX Roadmap
 
-## Stage 0 — Working foundation (done, v0.1.0)
+## Stage 0 — Working foundation (done, v0.2.0)
 
 - Independent frontend: lexer, parser, AST, type checker, monomorphization, comptime evaluation, borrow checker.
 - Own typed SSA IR, optimizer passes, structural IR verifier, LLVM IR emitter, Metal Shading Language emitter.
@@ -9,7 +9,9 @@
 - Working GPU kernels (`f32`, `i32`) on the Apple M3, verified results and bandwidth measurement.
 - Cross-language benchmark suite and committed raw results; honest README, language, architecture, GPU, and benchmark docs.
 
-## Stage 1 — Performance: match or beat Rust on the measured loops without weakening safety (in progress; CPU, memory, GPU, concurrency, compiler-optimisation, scheduling, standard-library and profiling passes done)
+## Stage 1 — Performance: match or beat Rust on the measured loops without weakening safety (in progress; CPU, memory, GPU, concurrency, compiler-optimisation, scheduling, standard-library, profiling and final audit/game-benchmark release passes done)
+
+**Part 10 final audit (v0.2.0):** added `fluxc doctor`, stdout help exit 0, warning-free release build, stable-sort tail `memcpy`, install script/Makefile, game-engine CPU and Metal GPU benchmarks, and release/audit docs. Final verification is 307 PASS, 0 failures on Apple M3 macOS arm64; game and final benchmark results and losses are in [FINAL_BENCHMARKS.md](FINAL_BENCHMARKS.md). Remaining Stage 1 gaps are honest and measurable: native Metal beats FLUX on image/matmul/GPU sprite render, C/C++ still wins several stdlib/game kernels, CUDA/ROCm have no hardware verification here, and Linux/macOS x86-64 remain untested. Next priorities are GPU codegen (bounds/range facts and vectorized loads), closure of CPU stdlib gaps (hashmap/deque/sort), and native-platform CI before any 1.0 claim.
 
 The December 2026 CPU pass closed most of the measured gap without removing memory-safety checks:
 

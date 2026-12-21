@@ -122,6 +122,8 @@ The optimizer's stats (`constant folding`, `SCCP constants propagated`, `GVN/CSE
 
 ## Driver and linking (`src/driver.rs`, `src/main.rs`)
 
+Release 0.2.0 adds `fluxc doctor` in `src/main.rs` (host target, `clang`/`ar` discovery and version, default GPU backend, readiness exit status) and sends help text to stdout with exit 0; unknown commands still write usage to stderr and exit 2. The driver, build-cache keys, LLVM emission and runtime linking are otherwise unchanged from Part 9.
+
 - `fluxc check`: parse, type check, generate the selected GPU backend artifact (syntax/codegen checks only in the compiler), lower, optimize, verify. Prints `ok: <file> (N functions, K GPU kernels)`. Accepts `--gpu-backend`.
 - `fluxc build`: same then emit LLVM IR and link with clang. `--emit-llvm` prints IR to stdout; `--emit-msl`/`--emit-cuda`/`--emit-hip` print backend source; `--emit-spirv <path>` writes the SPIR-V binary; `--gpu-backend auto|metal|cuda|vulkan|rocm` (or `FLUX_GPU_BACKEND`) selects the backend (`auto`: Metal on macOS, Vulkan elsewhere); emit flags infer the backend when no explicit backend is given and reject conflicts/mismatches. `--stats` prints optimizer stats to stderr.
 - `fluxc run`: builds in a temporary directory, runs the binary with arguments after `--` (the runtime exposes no args yet), forwards exit status, and removes the temp directory.
@@ -160,7 +162,7 @@ The C profiler keeps thread-local call stacks, atomic function/site counters, a 
 
 `src/profile.rs` implements a dependency-free JSON parser, raw-profile parser, analysis/recommendation engine with evidence maps, before/after comparison, text/JSON renderers, and `PgoData`. `src/opt.rs` consumes `PgoData` for hot/cold-aware specialisation, hot-first inlining and extra hot-loop passes; `src/llvm.rs` emits hot/cold attributes, hot-first function order, LLVM `branch_weights` metadata, a scheduler preference call, and profiler instrumentation. The IR verifier checks every optimized module; `--profile-use` rejects malformed, missing, unsupported or empty profiles before compilation and tests check normal/PGO output equality.
 
-## What is deliberately simple in v0.1
+## What is deliberately simple in v0.2
 
 - LLVM IR strings are constructed with `format!`/`writeln!` rather than LLVM C API.
 - The optimizer is not a full SSA construction framework. mem2reg handles entry-block scalar allocas only; bounds-check elimination has a targeted innermost-loop versioning pass with limited induction (`iv` or `iv + invariant`) and length analysis, not a general scalar-evolution or cross-object alias analysis. DSE is local to tracked allocas, not general heap alias analysis. Loop vectorization is left to LLVM using `noalias` allocator attributes and `nocapture` runtime declarations; native tuning is host-only and x86-64 paths are not tested on this machine. No custom loop interchange/fusion pass exists.

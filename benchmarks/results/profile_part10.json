@@ -1,0 +1,358 @@
+{
+  "schema": "flux-part9-bench-v1",
+  "generated_utc": "2026-12-21T23:08:50+00:00",
+  "platform": {
+    "system": "Darwin",
+    "release": "27.2.0",
+    "machine": "arm64",
+    "python": "3.9.6",
+    "commit": "2447134"
+  },
+  "method": {
+    "workload": "benchmarks/profile/workload.flux (hot branch loop, Vec growth churn, array copies)",
+    "normal_repeats": 7,
+    "profile_repeats": 3,
+    "pgo_repeats": 7,
+    "runtime_timing": "Python perf_counter around complete process, median after 1 warmup",
+    "rss": "/usr/bin/time peak RSS where available; self-reported getrusage peak for profiled runs"
+  },
+  "workloads": {
+    "small": {
+      "params": {
+        "N": 150000,
+        "N2": 75000,
+        "CHURN": 40,
+        "LEN": 50,
+        "COPY": 500
+      },
+      "build_s": {
+        "normal": 0.058,
+        "profile": 0.056
+      },
+      "checksum": "2751881515",
+      "profile_json_bytes": 5894,
+      "branch_repeatable": true,
+      "branch_events": 471124,
+      "runtime_ms": {
+        "normal_median": 10.309,
+        "instrumented_no_output_median": 11.24,
+        "profiled_with_output_median": 9.043,
+        "normal_runs": [
+          14.049,
+          11.223,
+          11.531,
+          10.309,
+          8.445,
+          8.262,
+          7.914
+        ],
+        "profiled_runs": [
+          9.662,
+          9.043,
+          8.167
+        ]
+      },
+      "overhead_pct": {
+        "instrumentation_no_output": 9.04,
+        "profile_run_with_raw_json": -12.27
+      },
+      "memory": {
+        "normal_peak_rss_bytes": 1753088,
+        "profiled_peak_rss_bytes_self": 1818624,
+        "profiled_peak_rss_bytes_external": 1835008,
+        "overhead_bytes": 65536,
+        "overhead_pct": 3.74
+      },
+      "accuracy": {
+        "function_count": 5,
+        "top_function": "__flux_spec_0_flux_hot_work",
+        "top_self_share": 0.6617,
+        "hot_work_self_share": 0.9891,
+        "main_total_over_wall": 0.9993,
+        "self_reported_vs_external_rss_error_pct": 0.89,
+        "branch_repeatable": true,
+        "alloc_calls": 40,
+        "alloc_bytes": 39680,
+        "peak_live_bytes": 512,
+        "memcpy_bytes": 256960,
+        "pass": true
+      },
+      "pgo": {
+        "build_s": 0.058,
+        "stats": {
+          "PGO profile loaded (function records)": 5,
+          "PGO hot functions": 2,
+          "PGO branch sites with weights": 10,
+          "PGO workload specialisation clones": 4,
+          "PGO hot-loop functions": 3,
+          "PGO hot-loop passes": 9,
+          "PGO branch weights emitted": 10,
+          "PGO code layout hints": 2
+        },
+        "ir_branch_weight_metadata": 10,
+        "ir_hot_attrs": 2,
+        "ir_cold_attrs": 1,
+        "runtime_ms": 8.96,
+        "runtime_runs": [
+          13.369,
+          11.482,
+          10.077,
+          8.96,
+          8.932,
+          8.003,
+          7.721
+        ],
+        "output_matches_normal": true,
+        "speedup_pct": 13.08
+      },
+      "reporting": {
+        "report_json_ms_median": 3.119,
+        "report_text_ms_median": 3.152,
+        "recommendation_count": 6,
+        "recommendation_ids": [
+          "slow-function-__flux_spec_0_flux_hot_work",
+          "slow-function-__flux_spec_1_flux_hot_work",
+          "hot-loop-__flux_spec_0_flux_hot_work",
+          "hot-loop-__flux_spec_1_flux_hot_work",
+          "allocation-reallocation",
+          "copy-volume"
+        ]
+      },
+      "total_bench_s": 1.27
+    },
+    "medium": {
+      "params": {
+        "N": 600000,
+        "N2": 300000,
+        "CHURN": 100,
+        "LEN": 90,
+        "COPY": 2000
+      },
+      "build_s": {
+        "normal": 0.057,
+        "profile": 0.061
+      },
+      "checksum": "1151540345",
+      "profile_json_bytes": 5929,
+      "branch_repeatable": true,
+      "branch_events": 1886304,
+      "runtime_ms": {
+        "normal_median": 23.739,
+        "instrumented_no_output_median": 26.182,
+        "profiled_with_output_median": 25.183,
+        "normal_runs": [
+          29.246,
+          26.605,
+          23.574,
+          24.451,
+          23.537,
+          23.739,
+          23.267
+        ],
+        "profiled_runs": [
+          26.086,
+          24.243,
+          25.183
+        ]
+      },
+      "overhead_pct": {
+        "instrumentation_no_output": 10.29,
+        "profile_run_with_raw_json": 6.08
+      },
+      "memory": {
+        "normal_peak_rss_bytes": 1785856,
+        "profiled_peak_rss_bytes_self": 1851392,
+        "profiled_peak_rss_bytes_external": 1867776,
+        "overhead_bytes": 65536,
+        "overhead_pct": 3.67
+      },
+      "accuracy": {
+        "function_count": 5,
+        "top_function": "__flux_spec_0_flux_hot_work",
+        "top_self_share": 0.6584,
+        "hot_work_self_share": 0.9897,
+        "main_total_over_wall": 0.9996,
+        "self_reported_vs_external_rss_error_pct": 0.88,
+        "branch_repeatable": true,
+        "alloc_calls": 100,
+        "alloc_bytes": 201600,
+        "peak_live_bytes": 1024,
+        "memcpy_bytes": 1026400,
+        "pass": true
+      },
+      "pgo": {
+        "build_s": 0.057,
+        "stats": {
+          "PGO profile loaded (function records)": 5,
+          "PGO hot functions": 2,
+          "PGO branch sites with weights": 10,
+          "PGO workload specialisation clones": 4,
+          "PGO hot-loop functions": 3,
+          "PGO hot-loop passes": 9,
+          "PGO branch weights emitted": 10,
+          "PGO code layout hints": 2
+        },
+        "ir_branch_weight_metadata": 10,
+        "ir_hot_attrs": 2,
+        "ir_cold_attrs": 1,
+        "runtime_ms": 24.143,
+        "runtime_runs": [
+          29.159,
+          26.064,
+          23.452,
+          24.143,
+          23.42,
+          24.442,
+          23.652
+        ],
+        "output_matches_normal": true,
+        "speedup_pct": -1.7
+      },
+      "reporting": {
+        "report_json_ms_median": 3.424,
+        "report_text_ms_median": 2.832,
+        "recommendation_count": 6,
+        "recommendation_ids": [
+          "slow-function-__flux_spec_0_flux_hot_work",
+          "slow-function-__flux_spec_1_flux_hot_work",
+          "hot-loop-__flux_spec_0_flux_hot_work",
+          "hot-loop-__flux_spec_1_flux_hot_work",
+          "allocation-reallocation",
+          "copy-volume"
+        ]
+      },
+      "total_bench_s": 1.67
+    },
+    "large": {
+      "params": {
+        "N": 2000000,
+        "N2": 1000000,
+        "CHURN": 260,
+        "LEN": 120,
+        "COPY": 5000
+      },
+      "build_s": {
+        "normal": 0.057,
+        "profile": 0.058
+      },
+      "checksum": "2150319747",
+      "profile_json_bytes": 5948,
+      "branch_repeatable": true,
+      "branch_events": 6233184,
+      "runtime_ms": {
+        "normal_median": 72.116,
+        "instrumented_no_output_median": 73.906,
+        "profiled_with_output_median": 74.698,
+        "normal_runs": [
+          73.716,
+          72.478,
+          72.116,
+          72.024,
+          72.498,
+          71.523,
+          71.615
+        ],
+        "profiled_runs": [
+          74.698,
+          75.976,
+          73.74
+        ]
+      },
+      "overhead_pct": {
+        "instrumentation_no_output": 2.48,
+        "profile_run_with_raw_json": 3.58
+      },
+      "memory": {
+        "normal_peak_rss_bytes": 1785856,
+        "profiled_peak_rss_bytes_self": 1851392,
+        "profiled_peak_rss_bytes_external": 1867776,
+        "overhead_bytes": 65536,
+        "overhead_pct": 3.67
+      },
+      "accuracy": {
+        "function_count": 5,
+        "top_function": "__flux_spec_0_flux_hot_work",
+        "top_self_share": 0.6605,
+        "hot_work_self_share": 0.9934,
+        "main_total_over_wall": 0.9999,
+        "self_reported_vs_external_rss_error_pct": 0.88,
+        "branch_repeatable": true,
+        "alloc_calls": 260,
+        "alloc_bytes": 524160,
+        "peak_live_bytes": 1024,
+        "memcpy_bytes": 2566240,
+        "pass": true
+      },
+      "pgo": {
+        "build_s": 0.055,
+        "stats": {
+          "PGO profile loaded (function records)": 5,
+          "PGO hot functions": 2,
+          "PGO branch sites with weights": 10,
+          "PGO workload specialisation clones": 4,
+          "PGO hot-loop functions": 3,
+          "PGO hot-loop passes": 9,
+          "PGO branch weights emitted": 10,
+          "PGO code layout hints": 2
+        },
+        "ir_branch_weight_metadata": 10,
+        "ir_hot_attrs": 2,
+        "ir_cold_attrs": 1,
+        "runtime_ms": 72.088,
+        "runtime_runs": [
+          73.352,
+          74.751,
+          72.779,
+          72.088,
+          71.852,
+          71.7,
+          71.657
+        ],
+        "output_matches_normal": true,
+        "speedup_pct": 0.04
+      },
+      "reporting": {
+        "report_json_ms_median": 2.785,
+        "report_text_ms_median": 2.774,
+        "recommendation_count": 7,
+        "recommendation_ids": [
+          "slow-function-__flux_spec_0_flux_hot_work",
+          "slow-function-__flux_spec_1_flux_hot_work",
+          "hot-loop-__flux_spec_0_flux_hot_work",
+          "hot-loop-__flux_spec_1_flux_hot_work",
+          "allocation-reallocation",
+          "allocation-small-churn",
+          "copy-volume"
+        ]
+      },
+      "total_bench_s": 2.84
+    }
+  },
+  "summary": {
+    "max_profiled_runtime_overhead_pct": 6.08,
+    "max_instrumentation_overhead_pct": 10.29,
+    "max_memory_overhead_pct": 3.74,
+    "max_report_json_ms": 3.424,
+    "all_accuracy_pass": true,
+    "all_outputs_match": true,
+    "pgo_speedup_pct_by_size": {
+      "small": 13.08,
+      "medium": -1.7,
+      "large": 0.04
+    },
+    "runtime_overhead_pct_by_size": {
+      "small": {
+        "instrumentation_no_output": 9.04,
+        "profile_run_with_raw_json": -12.27
+      },
+      "medium": {
+        "instrumentation_no_output": 10.29,
+        "profile_run_with_raw_json": 6.08
+      },
+      "large": {
+        "instrumentation_no_output": 2.48,
+        "profile_run_with_raw_json": 3.58
+      }
+    }
+  }
+}

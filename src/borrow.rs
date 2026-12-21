@@ -620,7 +620,7 @@ impl<'a> BorrowChecker<'a> {
     fn check_sched(&self, e: &Expr, args: &[Expr], state: &mut State, report: bool, fn_name: &str) -> Result<(), CompileError> {
         let info = self.prog.call_info.get(&e.id).cloned().unwrap_or(CallInfo { kind: CallKind::Sched(SchedBuiltin::Wait), ret: Ty::Unit });
         let CallKind::Sched(sb) = info.kind else { return Ok(()) };
-        let mut buffer_arg = |arg: &Expr, access: Access, state: &mut State| -> Result<(), CompileError> {
+        let buffer_arg = |arg: &Expr, access: Access, state: &mut State| -> Result<(), CompileError> {
             self.check_receiver(arg, access, state, report, fn_name)
         };
         match sb {

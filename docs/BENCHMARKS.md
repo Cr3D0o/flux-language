@@ -10,6 +10,8 @@ python3 benchmarks/concurrency/run.py --rebuild --out benchmarks/results/concurr
 python3 benchmarks/gpu/run.py --trials 3
 python3 benchmarks/sched/run.py --trials 3 --out benchmarks/results/part6.json
 python3 -u benchmarks/stdlib/run.py
+python3 -u benchmarks/profile/run.py
+python3 -u benchmarks/game/run.py
 ./target/release/fluxc run benchmarks/gpu_bandwidth.flux
 ./target/release/fluxc run benchmarks/gpu_alloc.flux
 ```
@@ -20,7 +22,7 @@ python3 -u benchmarks/stdlib/run.py
 |---|---|
 | Machine | Apple M3 MacBook Pro, 8 GB unified memory, 8 CPU cores (4 performance + 4 efficiency), 10-core GPU |
 | OS | macOS 27.2.0, Darwin 27.2.0 arm64 (T8122), Metal 4 framework |
-| Compilers | `fluxc 0.1.0` (release, this repo), `rustc 1.100.1`, Apple `clang 21.0.0`, Apple `clang++ 21.0.0` |
+| Compilers | `fluxc 0.2.0` (release, this repo; historical Part 1–9 runs used `fluxc 0.1.0`), `rustc 1.100.1`, Apple `clang 21.0.0`, Apple `clang++ 21.0.0` |
 | Optimization | FLUX: own `--opt 2` pipeline + `clang -O2 -mcpu=native` (fallback without native if needed) + `-Wl,-dead_strip`; Rust: `rustc -O`; C: `clang -O2 -lm`; C++: `clang++ -O2 -std=c++17 -lm` |
 | Date | December 21, 2026 |
 
@@ -657,3 +659,46 @@ Accuracy: top-function self-time share 98.9–99.3%, `main` inclusive time / pro
 - The macOS memory interposer requires `DYLD_INSERT_LIBRARIES`; builds are not run under it for timing, so timing and memory numbers are separate runs. Peak RSS uses `/usr/bin/time -l` (`ru_maxrss`), which reports resident pages including shared library/Metal startup memory. The GPU cache's 64 MB cap is a fixed policy, not a tuned optimum across all hardware; it was chosen to bound retention while keeping the measured 4 MB repeated-allocation case reused.
 - Part 9 profiling results use 7 timed runs for normal/PGO binaries and 3 for profile/no-output runs; `benchmarks/profile/run.py` checks output equality across all variants before writing `part9.json`. Raw profiles are kept under `benchmarks/results/raw/part9/` (gitignored). Profiling overhead is a small percentage on medium/large runs (below 4% in the final run); small runs are dominated by ~3 ms process startup and shared-machine variance. PGO runtime deltas are within noise; the measured PGO effect is in emitted hot/cold attributes, branch weights, specialisation clones, hot-loop passes and layout hints, not a speedup claim.
 - Part 8 standard-library results use 5 timed runs after one warm-up; `benchmarks/stdlib/run.py` checks stdout equality for all 72 variants before writing `part8.json`. The memory interposer records fresh `malloc` bytes separately from `realloc`; growth-heavy languages (Rust `Vec`/`VecDeque`) therefore show small fresh-allocation counts/bytes while `realloc` and copy volume show growth traffic. `par_sum_f64` bandwidth uses 24 bytes read per element; `matmul_f32` GFLOPS uses `2*n^3` operations and is a CPU worker-pool result, not a GPU measurement.
+
+## Part 10 final audit and release rerun (v0.2.0, December 21, 2026)
+
+The Part 10 release reran every CPU, standard-library, concurrency, GPU,
+profiling/PGO and game suite on the Apple M3 with `fluxc 0.2.0`. The complete
+combined report, including workloads where FLUX loses, variance caveats and raw
+file mapping, is [FINAL_BENCHMARKS.md](FINAL_BENCHMARKS.md); aggregated raw data
+is [benchmarks/results/part10.json](../benchmarks/results/part10.json).
+
+Key outcomes from that run:
+
+- CPU microbenchmarks: FLUX wins `vec_grow` (8.00 vs Rust 13.79/C 10.57/C++
+  12.66 ms), is at parity on `fib`/`matmul`/`poly`/`par_sum`, ahead of Rust/C++
+  on `mem_stream` (30.67 vs 35.81/39.42, behind C 28.41) and loses
+  `str_build` (6.15 vs C 4.37), `alloc_churn` (14.23 vs C 11.91) and
+  `array_sum` (7.36 vs C++ 6.61). FLUX binaries are 33.7–53.9 KB vs Rust
+  435–454 KB.
+- Standard library (large): `matmul_f32` FLUX 5.56 ms (20.4 GFLOPS) beats Rust
+  8.71/C 8.56/C++ 8.44; FLUX loses `sort_i64` (43.21 vs Rust 20.08; ahead of C
+  `qsort` 55.50), `hashmap_i64` (71.48 vs C 39.02), `deque_i64` (31.22 vs C
+  17.16), `bytes_rle` (23.11 vs C 17.93) and `par_sum_f64` (9.39 vs C 6.76).
+  The sort merge-tail `memcpy` change measured 42.02 vs 43.08 ms in a 7-run
+  ad-hoc probe and 43.21 vs 43.69 ms in the full suite; the gain is small and
+  within variance.
+- Concurrency (large, 8 threads): FLUX wins `matrix` (7.53 ms), `nested`
+  (4.04 ms vs 126–144 ms for C/C++/Rust) and `steal` (3.21 ms); FLUX loses
+  `array` (12.35 vs Rust 9.34), `reduce` (21.15 vs C++ 17.66), `memory` (12.00
+  vs C 8.49) and `producer_consumer` (15.62 vs C 12.40).
+- Game CPU: `particles` FLUX 45.77 vs C 38.78/C++ 40.46/Rust 46.06 ms;
+  `sprites` FLUX 85.32 vs Rust 81.93/C 83.55/C++ 83.69 ms (near parity).
+- Game GPU sprites: FLUX Metal 43.93 ms GPU / 44.31 ms wall vs native Metal
+  29.62/29.94 ms (1.48× slower FLUX, checksum 2007).
+- GPU (median of 3 trials): FLUX is at parity with native Metal on
+  `vec_add`/`bandwidth`/`reduce`/`large_scale`/`fused`, 2.42× slower on
+  `matmul` GPU time and 5.91× slower on `image` GPU time; `multi` is 1.18×
+  slower than the best CPU wall time. Full GPU numbers are in
+  `benchmarks/results/gpu_part10.json` and the table in FINAL_BENCHMARKS.md.
+- Profiling/PGO rerun: instrumentation overhead 2.48% (large) to 10.29%
+  (medium no-output), profiled runs +3.58%/+6.08% on large/medium, memory
+  overhead ≤3.74%, report generation ≤3.42 ms, all accuracy checks passed;
+  PGO deltas medium −1.7%, large +0.0%, small +13.1% (noise, not claimed).
+- Not measured: energy, hardware counters, CUDA/ROCm (unavailable), native
+  Linux/x86-64, native vendor Vulkan. No fabricated results.

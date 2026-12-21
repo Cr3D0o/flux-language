@@ -12,6 +12,7 @@ static uint64_t g_fn_slot = 0;
 static uint64_t g_br_slot = 0;
 static uint64_t g_worker_fn_slot = 0;
 static uint64_t g_worker_br_slot = 0;
+static volatile uint64_t g_worker_spin_sink = 0;
 
 static void *worker(void *arg) {
     (void)arg;
@@ -19,6 +20,9 @@ static void *worker(void *arg) {
     for (int i = 0; i < 50; i++) {
         __flux_prof_enter(&g_worker_fn_slot, "worker_fn");
         __flux_prof_branch(&g_worker_br_slot, "worker_fn", 1, i % 2 == 0);
+        // Keep each instrumented call longer than timer granularity so the
+        // recorded function time cannot legitimately round to zero.
+        for (int k = 0; k < 1000; k++) g_worker_spin_sink += (uint64_t)(k ^ i);
         __flux_prof_exit();
     }
     void *p = malloc(32);

@@ -473,7 +473,6 @@ struct FnCtx {
     loop_depth: u32,
     in_kernel: bool,
     type_env: HashMap<String, Ty>,
-    current_fn: String,
 }
 
 impl FnCtx {
@@ -490,9 +489,6 @@ impl FnCtx {
     }
     fn pop_scope(&mut self) {
         self.scopes.pop();
-    }
-    fn depth(&self) -> usize {
-        self.scopes.len()
     }
 }
 

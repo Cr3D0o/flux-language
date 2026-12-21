@@ -139,7 +139,7 @@ impl<'a> Msl<'a> {
 
     fn take_prelude(&mut self) -> String {
         self.flush_guards();
-        let mut s = std::mem::take(&mut self.prelude);
+        let s = std::mem::take(&mut self.prelude);
         self.idx_temps.clear();
         self.batch_guards = false;
         s

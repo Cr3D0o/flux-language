@@ -1,6 +1,6 @@
-# FLUX Language Reference (v0.1.0)
+# FLUX Language Reference (v0.2.0)
 
-This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all.
+This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. Version 0.2.0 is the final audit and release-tooling pass; the language syntax is unchanged from 0.1.0. Installation and platform status are in [INSTALL.md](INSTALL.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Program structure
 

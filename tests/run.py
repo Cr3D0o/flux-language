@@ -1311,6 +1311,50 @@ def main():
            and all("delta" in m and "delta_pct" in m and "lower_is_better" in m for m in comp["metrics"]), rr.stderr)
         rr = run([str(FLUXC), "report", str(cpu_prof), "--format", "text", "--compare", str(thr_json)])
         p9("text before/after comparison section is rendered", rr.returncode == 0 and "Before/after comparison:" in rr.stdout, rr.stderr)
+
+    # Part 10: CLI usability, diagnostics and installation smoke tests.
+    def p10(name, ok, detail=""):
+        nonlocal failures
+        print(f"{'PASS' if ok else 'FAIL'} part10 {name}")
+        if not ok:
+            failures += 1
+            if detail:
+                print("  ", str(detail)[:800])
+
+    cargo_version = re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
+    rr = run([str(FLUXC), "--version"])
+    p10("--version prints the cargo package version", rr.returncode == 0 and rr.stdout.strip() == f"fluxc {cargo_version}", (rr.stdout, rr.stderr))
+    rr_short = run([str(FLUXC), "-h"])
+    rr_help = run([str(FLUXC), "--help"])
+    rr_help_cmd = run([str(FLUXC), "help"])
+    p10("help goes to stdout and exits 0",
+        all(r.returncode == 0 and "USAGE:" in r.stdout and "fluxc doctor" in r.stdout and r.stderr == ""
+            for r in (rr_short, rr_help, rr_help_cmd)),
+        (rr_help.returncode, rr_help.stderr[:200]))
+    rr_bad = run([str(FLUXC), "not-a-command"])
+    p10("unknown command exits 2 with usage on stderr", rr_bad.returncode == 2 and "USAGE:" in rr_bad.stderr and rr_bad.stdout == "", rr_bad.stderr[:200])
+    rr_missing = run([str(FLUXC), "check", str(ROOT / "does_not_exist_flux.flux")])
+    p10("missing input file gives a clear error and nonzero exit", rr_missing.returncode != 0 and "cannot read" in rr_missing.stderr, rr_missing.stderr[:200])
+    rr = run([str(FLUXC), "doctor"])
+    p10("doctor reports toolchain, target and GPU backend",
+        rr.returncode == 0 and f"fluxc {cargo_version} doctor" in rr.stdout and "host target:" in rr.stdout
+        and "clang:" in rr.stdout and "ar:" in rr.stdout and "default GPU backend:" in rr.stdout and "status: ready" in rr.stdout,
+        (rr.stdout, rr.stderr))
+    install_dir = td / "installed-prefix"
+    env_install = dict(os.environ)
+    env_install["PREFIX"] = str(install_dir)
+    rr_install = run(["/bin/sh", str(ROOT / "scripts" / "install.sh")], env=env_install)
+    installed = install_dir / "bin" / "fluxc"
+    ok_install = rr_install.returncode == 0 and installed.exists() and os.access(installed, os.X_OK)
+    if ok_install:
+        rr_v = run([str(installed), "version"])
+        hello_exe = td / "installed_hello"
+        rr_b = run([str(installed), "build", str(ROOT / "examples" / "hello.flux"), "-o", str(hello_exe)])
+        rr_r = run([str(hello_exe)]) if hello_exe.exists() else None
+        ok_install = (rr_v.returncode == 0 and rr_v.stdout.strip() == f"fluxc {cargo_version}"
+                      and rr_b.returncode == 0 and rr_r is not None and rr_r.returncode == 0
+                      and rr_r.stdout.strip() == "Hello, FLUX!")
+    p10("install script installs a working fluxc into a prefix", ok_install, (rr_install.stdout, rr_install.stderr))
     for path in sorted((ROOT / "tests" / "compile_fail").glob("*.flux")):
         r = run([str(FLUXC), "check", str(path)])
         ok = r.returncode != 0 and "error:" in r.stderr

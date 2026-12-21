@@ -5,9 +5,9 @@
 // fragmentation, copy traffic, thread/task scheduling and GPU activity. The
 // report is written as JSON at process exit to FLUX_PROF_OUT.
 //
-// Nothing in this file is referenced by normal release builds. Runtime hooks
-// are weak references, so non-profiled binaries never pull this archive member
-// and pay no timing, locking or memory overhead here.
+// Nothing in this file is referenced by normal release builds. Runtime hook
+// calls use weak no-op defaults in flux_rt.c, so non-profiled binaries never
+// pull this archive member and pay no timing, locking or memory overhead here.
 #define _GNU_SOURCE
 #include "flux_prof.h"
 
@@ -778,7 +778,7 @@ typedef struct HwCounters {
     int available;
     int attempted;
     char reason[256];
-#if defined(__linux__) && defined(__linux__)
+#if defined(__linux__)
     int fds[6];
     int nfds;
     const char *names[6];

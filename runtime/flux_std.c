@@ -280,9 +280,12 @@ static void flux_stable_##SUFFIX(TYPE *a, uint64_t n) {                         
             uint64_t mid = left + width < n ? left + width : n;                                \
             uint64_t right = left + width * 2 < n ? left + width * 2 : n;                      \
             uint64_t i = left, j = mid, k = left;                                              \
-            while (i < mid && j < right) dst[k++] = (CMP(src[j], src[i]) < 0) ? src[j++] : src[i++]; \
-            while (i < mid) dst[k++] = src[i++];                                               \
-            while (j < right) dst[k++] = src[j++];                                             \
+            while (i < mid && j < right) {                                                     \
+                if (CMP(src[j], src[i]) < 0) dst[k++] = src[j++];                              \
+                else dst[k++] = src[i++];                                                      \
+            }                                                                                  \
+            if (i < mid) memcpy(dst + k, src + i, (size_t)(mid - i) * sizeof(TYPE));           \
+            else if (j < right) memcpy(dst + k, src + j, (size_t)(right - j) * sizeof(TYPE));  \
         }                                                                                      \
         TYPE *t = src; src = dst; dst = t;                                                     \
         if (width > UINT64_MAX / 2) __flux_panic("sort capacity overflow");                    \

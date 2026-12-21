@@ -51,7 +51,6 @@ impl Checker {
                 loop_depth: 0,
                 in_kernel: true,
                 type_env: HashMap::new(),
-                current_fn: format!("gpu {}", decl.name),
             };
             let body_ty = self.check_block(&decl.body, Some(&Ty::Unit), &mut ctx)?;
             if !matches!(body_ty, Ty::Unit | Ty::Never) {
@@ -76,7 +75,7 @@ impl Checker {
 
     fn check_kernel_shared_total(&self, block: &Block, total: &mut u64) -> Result<(), CompileError> {
         for stmt in &block.stmts {
-            if let StmtKind::Let { init, .. } = &stmt.kind {
+            if let StmtKind::Let { .. } = &stmt.kind {
                 if let Some(bid) = self.out.let_binding.get(&stmt.id) {
                     if let Ty::GpuShared(elem) = &self.out.bindings[*bid as usize].ty {
                         if let Some(len) = self.out.shared_binding_lens.get(bid) {
@@ -353,7 +352,6 @@ impl Checker {
             loop_depth: 0,
             in_kernel: false,
             type_env: inst.type_env.clone(),
-            current_fn: inst.orig_name.clone(),
         };
         let ty = self.check_block(&body, Some(&inst.ret), &mut ctx)?;
         if !ty_matches(&ty, &inst.ret) {

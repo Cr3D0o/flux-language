@@ -15,7 +15,6 @@ use crate::diag::{CompileError, Span};
 use crate::sema::*;
 
 const OP_ENTRY_POINT: u16 = 15;
-const OP_EXECUTION_MODE: u16 = 16;
 const OP_EXECUTION_MODE_ID: u16 = 331;
 const OP_SPEC_CONSTANT: u16 = 50;
 const OP_CAPABILITY: u16 = 17;
@@ -66,7 +65,6 @@ const OP_F_REM: u16 = 140;
 const OP_LOGICAL_EQUAL: u16 = 164;
 const OP_LOGICAL_NOT_EQUAL: u16 = 165;
 const OP_LOGICAL_OR: u16 = 166;
-const OP_LOGICAL_AND: u16 = 167;
 const OP_LOGICAL_NOT: u16 = 168;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
@@ -123,7 +121,6 @@ const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const EXECUTION_MODEL_GLCOMPUTE: u32 = 5;
-const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
 const EXECUTION_MODE_LOCAL_SIZE_ID: u32 = 38;
 const SCOPE_WORKGROUP: u32 = 2;
 const SCOPE_SUBGROUP: u32 = 3;
@@ -536,10 +533,6 @@ impl<'a> KernelGen<'a> {
         self.b.alloc()
     }
 
-    fn const_u32_val(&mut self, v: u32) -> SpvVal {
-        SpvVal { id: self.b.const_u32(v), ty: Ty::Usize }
-    }
-
     // ------------------------------------------------------------------ module setup
 
     fn make_ssbo(&mut self, binding: u32, elem: &Ty, elem_size: u32) -> Result<(u32, u32), CompileError> {
@@ -712,10 +705,6 @@ impl<'a> KernelGen<'a> {
             }
         };
         Ok(SpvVal { id, ty: dst.clone() })
-    }
-
-    fn zero_of_ty(&mut self, ty: &Ty) -> u32 {
-        self.b.zero_for(ty)
     }
 
     fn guard_if(&mut self, cond: u32) {

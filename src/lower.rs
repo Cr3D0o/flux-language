@@ -303,17 +303,6 @@ impl<'a> FnLower<'a> {
         self.new_alloca(sz, al, Some(irty))
     }
 
-    fn load_scalar_at(&mut self, ptr: Val, ty: &Ty) -> Value {
-        match ir_scalar_ty(ty) {
-            Some(irty) => Value::Scalar(Operand::Val(self.load(Operand::Val(ptr), irty)), irty),
-            None => Value::Unit,
-        }
-    }
-
-    fn store_scalar_at(&mut self, ptr: Val, val: Operand, irty: IrTy) {
-        self.store(Operand::Val(ptr), val, irty);
-    }
-
     // ------------------------------------------------------------- allocation
 
     fn make_temp(&mut self, ty: &Ty) -> Place {

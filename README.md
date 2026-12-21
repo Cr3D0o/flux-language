@@ -2,7 +2,7 @@
 
 **FLUX is an experimental systems programming language and compiler written from scratch.** It aims at fast native code, real GPU compute, low memory use, compile-time evaluation, and memory safety with an explicit `unsafe` boundary.
 
-Version: **0.1.0** (December 2026). This is a working foundation, not a production-ready language. Everything below marked "implemented" was compiled and run on the test machine; items under "not yet" are not implemented.
+Version: **0.2.0** (December 21, 2026). This is a working foundation, not a production-ready language. Everything below marked "implemented" was compiled and run on the test machine; items under "not yet" are not implemented. Release notes are in [CHANGELOG.md](CHANGELOG.md), installation in [docs/INSTALL.md](docs/INSTALL.md), the final audit in [docs/AUDIT.md](docs/AUDIT.md), and the Part 10 benchmark report in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md).
 
 ## From scratch, honestly
 
@@ -40,21 +40,24 @@ FLUX is **not** a wrapper around Rust, a Rust transpiler, or a modified Rust com
 | Compiler optimisation (Part 5) | Sparse conditional constant propagation, dominator-scoped GVN/CSE, DSE, CFG simplification/branch threading, LICM, strength reduction, redundant cast elimination, constant-argument specialisation, dead-function removal, dead stripping, native target tuning (`-mcpu=native`/`-march=native` at `--opt >= 2`, with fallback), and incremental build cache; see below |
 | Incremental native builds | Whole-program build cache enabled by default in the system temp `fluxc-cache` directory; set `FLUXC_CACHE_DIR` to change it or to an empty string to disable it. The key includes exact LLVM IR, runtime archive, host triple, host CPU model, clang identity, opt level and GPU mode. Frontend and optimizer still run; repeated native builds skip clang codegen and linking |
 | Standard library (Part 8) | Collections (`HashMap`, `HashSet`, `Deque`, `Queue`, `PriorityQueue`, `LinkedList`, `Bytes`, `Vec`/`String` capacity helpers), stable/unstable sort, binary search, dedup, hashing, RLE, CRC32, floating reductions/statistics, deterministic parallel f32/f64 reductions, `matmul_f64`/`matmul_f32`, explicit `gpu.upload`/`gpu.download`; 271 PASS, 0 failures; see [docs/LANGUAGE.md](docs/LANGUAGE.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
-| Automated profiling and performance intelligence (Part 9) | Opt-in CPU/GPU/memory/thread profiler (`fluxc profile`, `fluxc report`), evidence-backed recommendations, PGO (`--profile-use`), text/JSON reports and before/after comparisons; normal release builds contain no profiler object or instrumentation; 301 PASS, 0 failures; see [docs/PROFILING.md](docs/PROFILING.md) |
-| Benchmarks against Rust, C, C++ and native Metal | Implemented; measured results below |
+| Automated profiling and performance intelligence (Part 9) | Opt-in CPU/GPU/memory/thread profiler (`fluxc profile`, `fluxc report`), evidence-backed recommendations, PGO (`--profile-use`), text/JSON reports and before/after comparisons; normal release builds contain no profiler object or instrumentation; see [docs/PROFILING.md](docs/PROFILING.md) |
+| Final audit, game-engine benchmarks and release tooling (Part 10) | `fluxc doctor`, help on stdout with exit 0, warning-free release build, stable-sort merge tail `memcpy`, `scripts/install.sh`, `Makefile`, game suite (particles, sprites, Metal sprite render vs native Metal), release docs/changelog; **307 PASS, 0 failures**; see [docs/AUDIT.md](docs/AUDIT.md) and [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md) |
+| Benchmarks against Rust, C, C++ and native Metal | Implemented; CPU, standard-library, concurrency, scheduler, profiling/PGO, game and GPU suites; results in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md) |
 | Enums, `match`, traits/interfaces, closures, user-defined methods/`impl`, modules/imports, standard library file/network I/O and process arguments, debug info | **Not implemented** |
 | Non-lexical lifetimes (NLL), returning references, references in fields/arrays/`Vec` | **Not implemented** (rejected with diagnostics) |
-| GPU `f64`, atomics, simdgroups, textures, kernel helper calls, automatic kernel fusion, MSL compiler CLI, CUDA/Vulkan/ROCm | **Not implemented** (`f64` is rejected because Metal does not support `double`; part 3 provides explicit `gpu.launch_threads`, threadgroup memory and barriers) |
+| GPU `f64`, atomics, textures, kernel helper calls, automatic kernel fusion, MSL compiler CLI | **Not implemented** (`f64` is rejected because Metal does not support `double`; explicit `gpu.launch_threads`, threadgroup memory, barriers and subgroup operations are supported). CUDA/HIP backends exist but are **unverified on hardware**; Vulkan is verified only through MoltenVK translation (see [docs/GPU.md](docs/GPU.md)) |
 | Bounds-check elimination | Implemented for innermost loops whose index range fits a stable length: a preheader guard selects a check-free fast loop, and the original checked loop stays as the fallback; general range analysis is still limited |
 | Loop vectorization | No custom SIMD pass in `fluxc`; LLVM auto-vectorization emits NEON on Apple Silicon (verified by a codegen regression test) and uses AVX2/AVX-512 on x86 hosts where supported through the native target flags. Field-based `Vec` lowering, `nocapture`/`noalias` runtime declarations and `allocsize` attributes supply alignment and aliasing facts |
-| Linux/x86-64 support | Code paths exist, but only arm64 macOS was built and tested |
+| Platform support | **Verified:** macOS arm64 (Apple M3) CPU and Metal GPU. **Present but untested:** macOS x86-64, Linux x86-64/arm64 (including Vulkan and optional `FLUX_AFFINITY=1`). **Unverified on hardware:** CUDA and ROCm/HIP. **Unsupported:** Windows. Full table in [docs/INSTALL.md](docs/INSTALL.md) |
 
 ## Quick start
 
-Requirements on macOS: Rust/Cargo, `clang`, and the Xcode SDK frameworks for GPU programs. The build also needs `ar` and `pthreads`. GPU programs use Metal at runtime.
+Requirements: Rust/Cargo, `clang` and `ar` to build `fluxc`; macOS GPU programs also need the Metal framework supplied by the OS. Install with `./scripts/install.sh` (defaults to `~/.local/bin/fluxc`), or build locally. See [docs/INSTALL.md](docs/INSTALL.md) for installation, platform status, reproducible-build steps and uninstall notes.
 
 ```sh
-cargo build --release
+./scripts/install.sh            # optional: installs to ~/.local/bin/fluxc
+cargo build --release --locked
+./target/release/fluxc doctor
 ./target/release/fluxc version
 ./target/release/fluxc run examples/hello.flux
 ./target/release/fluxc run examples/gpu_add.flux
@@ -243,6 +246,10 @@ FLUX now has an opt-in profiler integrated into the compiler and runtime. `fluxc
 
 Part 9 benchmarks (`python3 benchmarks/profile/run.py`, raw data `benchmarks/results/part9.json`; medians of 7 normal/PGO runs and 3 profiled runs) on the Apple M3: small 8.03 ms normal vs 8.30 ms profiled (+3.4%), medium 23.79 vs 24.41 ms (+2.6%), large 72.34 vs 74.01 ms (+2.3%); instrumentation-only/no-output overhead is 5.7%/2.3%/1.5%, peak RSS overhead 1.8–3.7%, JSON/text report generation 2.8–3.0 ms, and accuracy checks passed (top-function share 99%, main-time/wall 0.999+, repeatable branch counts, self-reported RSS within 1.8% of `/usr/bin/time -l`). PGO outputs match normal outputs and emit 2 hot functions, 10 branch weights, 4 specialisation clones, 9 hot-loop passes and 2 layout hints; measured PGO runtime deltas are within noise (-0.7% to +0.9%), so no speedup is claimed. Metal GPU tests on real hardware verify kernel timestamps, sync delay, upload/download bytes and memory tracking while reporting unavailable hardware utilisation/bandwidth honestly. Full limits and schemas are in [docs/PROFILING.md](docs/PROFILING.md).
 
+### Part 10 final audit, game benchmarks and release pass (0.2.0, December 21, 2026)
+
+The release audit removed all 10 compiler warnings, fixed `fluxc help` (stdout, exit 0), added `fluxc doctor`, `scripts/install.sh` and `Makefile`, replaced the stable-sort merge tail copy with `memcpy`, and added game-engine workloads (2D particles, sprite transform/culling, and a Metal soft-sprite render compared to native Metal). Final reruns of all suites are aggregated in `benchmarks/results/part10.json` and reported with losses in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md). Highlights on Apple M3: FLUX stays at parity or ahead on core CPU microbenchmarks and wins `matmul_f32` (5.56 ms, 20.4 GFLOPS); it loses on stdlib `sort_i64` vs Rust (43.21 vs 20.08 ms), `hashmap_i64`/`deque_i64` vs C (~1.8×), CPU `str_build`/game `particles` vs C, concurrency `memory`/`array`/`reduce`/`producer_consumer`, GPU `image` (22.66 vs native Metal 4.22 ms) and `matmul` (4.48 vs 2.14 ms), and the game GPU sprite render (43.93 vs native Metal 29.62 ms, 1.48× slower) with matching checksums. PGO runtime deltas were within noise (medium −1.7%, large +0.0%; small +13.1% is startup noise and not claimed). CUDA/ROCm remain unverified without hardware, Vulkan only tested through MoltenVK, Linux and macOS x86-64 untested, and Windows unsupported. Full test suite: **307 PASS, 0 failures, 0 skips**; zero compiler warnings; install script smoke-tested.
+
 ## Repository layout
 
 ```text
@@ -250,8 +257,10 @@ src/            fluxc compiler (lexer, parser, sema, borrow, IR, opt, LLVM emitt
 runtime/        C runtime (flux_rt.c, flux_std.c, profiler flux_prof.c/.h with weak defaults), GPU dispatcher/backend ABI (gpu_backend.h, gpu_dispatch.c), Metal bridge (flux_metal.m), dynamic CUDA/Vulkan/ROCm runtimes (flux_cuda.c, flux_vulkan.c, flux_rocm.c)
 examples/       working FLUX programs
 tests/          example runner, opt0-vs-opt3 differentials, optimizer/SIMD/cache regressions, runtime-fail/GPU tests, Part 7 backend compiler/runtime/safety tests, compile-fail safety tests
-benchmarks/     FLUX/Rust/C/C++ CPU benchmark sources/results; benchmarks/stdlib/ has the Part 8 standard-library suite (6 workloads × 4 languages × 3 sizes); benchmarks/profile/ has the Part 9 profiler/PGO suite; benchmarks/concurrency/ has the Part 4 concurrency suite; benchmarks/gpu/ has the GPU suite (Part 3 FLUX/native Metal/C/C++/Rust runner plus Part 7 run_backends.py cross-backend runner); benchmarks/sched/ has the Part 6 CPU/GPU/hybrid/auto scheduler suite
-docs/           language, architecture, GPU, benchmarks, and roadmap documentation
+benchmarks/     FLUX/Rust/C/C++ CPU benchmark sources/results; benchmarks/stdlib/ has the Part 8 standard-library suite (6 workloads × 4 languages × 3 sizes); benchmarks/profile/ has the Part 9 profiler/PGO suite; benchmarks/concurrency/ has the Part 4 concurrency suite; benchmarks/gpu/ has the GPU suite (Part 3 FLUX/native Metal/C/C++/Rust runner plus Part 7 run_backends.py cross-backend runner); benchmarks/sched/ has the Part 6 CPU/GPU/hybrid/auto scheduler suite; benchmarks/game/ has the Part 10 game-engine suite (particles, sprites, Metal sprite render)
+scripts/        install.sh release installer
+Makefile        build, test, install, bench and release-check targets
+docs/           language, architecture, GPU, benchmarks, profiling, install, audit, final benchmarks and roadmap documentation
 ```
 
 ## Documentation
@@ -261,6 +270,10 @@ docs/           language, architecture, GPU, benchmarks, and roadmap documentati
 - [docs/GPU.md](docs/GPU.md) — Metal execution model, Part 7 portable GPU backend architecture, APIs, directives, validation status and limits
 - [docs/PROFILING.md](docs/PROFILING.md) — Part 9 profiler architecture, CLI, schemas, recommendations, PGO and benchmarks
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — methodology, full results, analysis
+- [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md) — Part 10 final release benchmark report with losses, caveats and raw-data map
+- [docs/INSTALL.md](docs/INSTALL.md) — installation, platform status, reproducible build instructions and limits
+- [docs/AUDIT.md](docs/AUDIT.md) — Part 10 audit findings, fixes, verification and known limitations
+- [CHANGELOG.md](CHANGELOG.md) — version history
 - [docs/ROADMAP.md](docs/ROADMAP.md) — what is needed to beat Rust safely
 
 ## License
