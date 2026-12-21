@@ -509,6 +509,52 @@ The Part 6 suite (`benchmarks/sched/run.py`, sources `benchmarks/sched/bench.flu
 - **Multiple independent kernels and mixed workloads benefit from overlap, with caveats.** On `mixed`, auto trial 0 chose hybrid stencil + GPU matmul (0 CPU / 5 GPU / 5 hybrid, 9.30 ms); trials 1–2 chose CPU stencil + GPU matmul (5 CPU / 5 GPU / 0 hybrid, 15.65 and 13.95 ms). The table's selection is from the trial closest to the median wall time; all trials are in JSON `auto_trials`. Forced hybrid overlapped 11.63 ms of GPU time inside 9.815 ms wall. On `multi` (20 async 4M adds), forced GPU overlapped 19.85 ms of GPU time in 14.386 ms wall; auto mixed CPU/GPU tasks (8/12 in the reported trial, 4/16 in the other two) took 15.253 ms, slower than forced CPU (14.445 ms) and native (14.945 ms), so auto's per-task split overhead is a measured weak spot.
 - **Limitations/caveats.** Absolute timings vary 10–20% with desktop load and GPU clock state; auto selection thresholds (25% predicted hybrid gain generally, 12% for stencil) deliberately ignore marginal hybrid gains, and near-ties (add GPU vs CPU, image CPU vs hybrid, reduce auto vs forced CPU) move with calibration/profile noise. Auto is slower than the best forced mode on matmul (5.768 vs 4.993 ms), image (11.294 vs 8.919 ms), reduce (7.753 vs 6.885 ms) and multi (15.253 vs 14.445 ms) in this run. Native Metal stencil (31.925 ms) is much slower than FLUX scheduler stencils, and native `mixed` uses two command queues while FLUX uses one shared queue; compare implementations within this runner and do not generalize. Peak RSS for auto/hybrid includes calibration; scheduler parallel work uses the Part 4 thread pool (`__flux_rt_parallel_for`), while each async task uses its own `NSThread`. Raw per-trial values, `auto_trials`, sync counts/times, utilization (`gpu_ms / wall_ms`, which can exceed 1 for concurrent async command buffers because it sums task GPU time) and setup timings are in [part6.json](../benchmarks/results/part6.json).
 
+## Part 7 portable GPU backend benchmarks (December 21, 2026)
+
+### Method and execution status
+
+`python3 benchmarks/gpu/run_backends.py --trials 3 --out benchmarks/results/gpu_part7.json` builds the eight FLUX workloads with `--gpu-backend <name>`, runs 3 trials each, verifies every checksum, and writes raw per-trial data. `python3 benchmarks/gpu/run.py --trials 3 --out benchmarks/results/gpu_part7_metal.json` runs the full Metal suite (FLUX Metal vs native Objective-C/Metal, C, C++, Rust) with the Part 7 compiler on the same M3. `gpu_ms` is the GPU time reported by `gpu.last_gpu_ns()` (Metal `MTLCommandBuffer` GPU timestamps; Vulkan query-pool timestamps reported through the same API); `wall_ms` is host time around the timed launch loop plus sync. These timings are medians of 3 trials on a non-isolated machine and vary 10–30% between runs; compare rows within one table, not across tables.
+
+Execution kinds recorded in `gpu_part7.json`:
+
+- **Metal (`execution: hardware`)**: real Apple M3 Metal hardware, 8 GB unified memory, macOS 27.2.0.
+- **Vulkan (`execution: translation_layer`)**: executed on the M3 through MoltenVK 1.4.2 + Vulkan loader 1.4.370.0. This is **translation-layer validation, not native Vulkan hardware or a vendor Vulkan driver**. No native Vulkan implementation was benchmarked for comparison; the Metal column is FLUX's Metal backend from the same runner, not a native Vulkan equivalent.
+- **CUDA and ROCm (`status: unavailable`)**: no NVIDIA/AMD GPU, driver or toolkit on this machine. They were not benchmarked; the runner records `CUDA backend unavailable: CUDA driver library not found (install an NVIDIA driver)` and `ROCm backend unavailable: HIP runtime library not found (install ROCm)`. Compiler-only validation (CUDA/HIP source generation, directives, clang++ stub syntax check) is in `tests/run.py`; no CUDA/ROCm timing or correctness on hardware is claimed.
+
+### Cross-backend FLUX results (`gpu_part7.json`)
+
+| Workload | Metal GPU / wall ms (real M3) | Vulkan GPU / wall ms (MoltenVK translation) | Metal GB/s or GFLOPS | Vulkan GB/s or GFLOPS | Checksum (both) |
+|---|---:|---:|---:|---:|---:|
+| `vec_add` 16M f32 × 20 | 47.88 / 48.26 | 47.74 / 48.46 | 84.1 GB/s | 84.3 GB/s | 200 |
+| `bandwidth` copy 16M f32 × 20 | 31.81 / 32.25 | 32.13 / 33.07 | 84.4 GB/s | 83.5 GB/s | 100 |
+| `matmul` 512³ f32 × 5 | 5.13 / 5.63 | 8.30 / 8.80 | 261.8 GFLOPS | 161.8 GFLOPS | 32182 |
+| `reduce` 16M i32 × 10 | 8.69 / 9.22 | 9.13 / 9.90 | 77.3 GB/s | 73.5 GB/s | 805306320 |
+| `image` 2048² stencil × 10 | 22.08 / 22.43 | 21.94 / 23.23 | 45.6 GB/s | 45.9 GB/s | 268369887 |
+| `large_scale` 64M i32 × 4 | 26.07 / 26.45 | 24.87 / 25.58 | 82.4 GB/s | 86.4 GB/s | 1330 |
+| `multi` 4×2M add batched | 12.00 / 15.28 | 13.08 / 17.84 | 83.9 GB/s | 77.0 GB/s | 524 |
+| `fused` affine 8M × 20 | 15.90 / 16.27 | 15.95 / 16.51 | 84.4 GB/s | 84.1 GB/s | 195 |
+
+All matmul shared-memory variant checksums (`32182`), fused/unfused checksums (`195`) and all 8 workload checksums matched on both Metal and Vulkan. FLUX build times in this runner were 77–95 ms per workload on both backends (process-level builds, not a kernel-compile measurement). Under MoltenVK, Vulkan matmul was slower than Metal in this run (8.30 vs 5.13 ms GPU; shared variant 24.02 vs 17.69 ms GPU) while bandwidth-bound workloads were close; because MoltenVK translates Vulkan compute to Metal, these numbers reflect the translation path and runtime encoding details, not native Vulkan driver performance. `multi` batching vs serialized sync-per-kernel was 1.78× faster wall on Metal and 1.88× on Vulkan (translation layer).
+
+Explicit kernel fusion (`fused` workload) is portable across both executed backends: one affine kernel took 15.90 ms GPU / 16.27 ms wall on Metal vs 32.61 ms wall for the unfused scale+bias pair (2.00× wall), and 15.95 ms GPU / 16.51 ms wall on Vulkan vs 32.91 ms wall unfused (1.99×), with fused and unfused checksums both `195`. This is an explicit fused FLUX kernel; no automatic compiler fusion pass exists.
+
+### Metal vs native Metal suite (`gpu_part7_metal.json`)
+
+3-trial medians using the same eight workloads and full native suite runner as Part 3/6. FLUX Metal remained near native Metal on seven of eight workloads; native Metal is still clearly faster on `matmul` and `image` (the known bounds-guard/vectorisation gap). The `matmul` FLUX median here (7.29 ms GPU / 7.78 ms wall) differs from the cross-backend run above (5.13 / 5.63 ms) and Part 3 (4.07 / 4.77 ms) because of machine load/clock variance; do not compare across runs.
+
+| Workload | FLUX Metal GPU / wall ms | Native Metal GPU / wall ms | FLUX effective GB/s or GFLOPS | Native effective GB/s or GFLOPS |
+|---|---:|---:|---:|---:|
+| `vec_add` | 47.96 / 48.32 | 48.27 / 48.86 | 84.0 GB/s | 83.4 GB/s |
+| `bandwidth` | 31.65 / 32.30 | 32.17 / 32.52 | 84.8 GB/s | 83.4 GB/s |
+| `matmul` | 7.29 / 7.78 | 2.24 / 2.72 | 184.2 GFLOPS | 599.0 GFLOPS |
+| `reduce` | 8.94 / 9.46 | 8.97 / 9.38 | 75.1 GB/s | 74.8 GB/s |
+| `image` | 23.33 / 23.65 | 3.66 / 4.22 | 43.1 GB/s | 275.1 GB/s |
+| `large_scale` | 26.06 / 26.43 | 25.16 / 25.72 | 82.4 GB/s | 85.3 GB/s |
+| `multi` | 12.53 / 15.76 | 12.04 / 15.25 | 80.4 GB/s | 83.6 GB/s |
+| `fused` | 16.04 / 16.38 | 15.95 / 16.30 | 83.7 GB/s | 84.2 GB/s |
+
+In that run FLUX Metal `fused` wall was 16.38 ms vs unfused 32.47 ms (1.97×); native Metal was 16.30 ms vs 32.55 ms (2.00×). C/C++/Rust CPU rows and full per-trial tables, setup/RSS/build/compile data are in `gpu_part7_metal.json`; the earlier Part 3/6 tables above remain as historical runs and are not replaced.
+
 ## Reproducibility notes
 
 - The CPU runner raises an error if any language prints a different result for a benchmark; the Part 3 GPU runner verifies expected checksums for every implementation and both matmul variants.

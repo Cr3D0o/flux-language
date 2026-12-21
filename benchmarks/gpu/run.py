@@ -65,14 +65,15 @@ def run(cmd, cwd=ROOT, timeout=180):
     return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
 
 
-def build_all(tmp: Path):
+def build_all(tmp: Path, flux_backend=None):
     builds = {}
     if not FLUXC.exists():
         raise SystemExit(f"fluxc not found at {FLUXC}; run cargo build --release first")
     for w in WORKLOADS:
         exe = tmp / f"flux_{w}"
         t0 = time.perf_counter()
-        r = run([str(FLUXC), "build", str(FLUX_DIR / f"{w}.flux"), "-o", str(exe)])
+        extra = ["--gpu-backend", flux_backend] if flux_backend else []
+        r = run([str(FLUXC), "build", str(FLUX_DIR / f"{w}.flux"), "-o", str(exe)] + extra)
         ms = (time.perf_counter() - t0) * 1000.0
         if r.returncode != 0:
             raise SystemExit(f"FLUX build failed for {w}:\n{r.stderr}")
@@ -196,6 +197,9 @@ def main():
     ap.add_argument("--trials", type=int, default=3)
     ap.add_argument("--out", default=str(ROOT / "benchmarks" / "results" / "gpu_part3.json"))
     ap.add_argument("--json-only", action="store_true")
+    ap.add_argument("--flux-backend", default=None,
+                    help="GPU backend for FLUX builds (default: compiler default, Metal on macOS); "
+                         "native Metal comparisons only apply to the metal backend")
     args = ap.parse_args()
 
     results = {
@@ -205,6 +209,7 @@ def main():
             "machine": platform.machine(),
             "processor": subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip(),
             "fluxc": str(FLUXC),
+            "flux_backend": args.flux_backend or "auto",
             "trials": args.trials,
             "metric_definitions": {
                 "gpu_ms": "MTLCommandBuffer GPUEndTime - GPUStartTime for the timed batch (FLUX gpu.last_gpu_ns()).",
@@ -233,7 +238,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        builds = build_all(tmp)
+        builds = build_all(tmp, args.flux_backend)
         for impl in IMPLS:
             if impl == "flux":
                 results["builds"][impl] = {w: builds[("flux", w)]["build_ms"] for w in WORKLOADS}
