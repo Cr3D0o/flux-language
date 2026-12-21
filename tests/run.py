@@ -3,7 +3,9 @@
 import os
 import platform
 import re
+import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,33 @@ DIFF_EXAMPLES = list(EXAMPLES.keys()) + [
 def run(cmd, env=None):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
 
+
+def clean_gpu_env():
+    env = dict(os.environ)
+    for key in (
+        "FLUX_GPU_BACKEND", "FLUX_DISABLE_GPU", "FLUX_VULKAN_LIB", "FLUX_VULKAN_PIPELINE_CACHE",
+        "FLUX_CUDA_DRIVER_LIB", "FLUX_NVRTC_LIB", "FLUX_HIP_LIB", "FLUX_HIPRTC_LIB",
+    ):
+        env.pop(key, None)
+    return env
+
+
+def run_backend_program(td, rel, backend, expected, env, expect_fail_msg=None):
+    exe = td / (backend + "_" + Path(rel).stem)
+    rb = run([str(FLUXC), "build", str(ROOT / rel), "-o", str(exe), "--gpu-backend", backend], env=env)
+    if rb.returncode != 0:
+        return False, f"build failed: {rb.stderr[:500]}"
+    rr = run([str(exe)], env=env)
+    if expect_fail_msg is not None:
+        ok = (
+            rr.returncode != 0
+            and expect_fail_msg in rr.stderr
+            and "after" not in rr.stdout
+            and "no gpu" not in rr.stdout
+        )
+    else:
+        ok = rr.returncode == 0 and rr.stdout.strip() == expected
+    return ok, f"rc={rr.returncode} stdout={rr.stdout[:300]!r} stderr={rr.stderr[:500]!r}"
 
 def main():
     if not FLUXC.exists():
@@ -384,6 +413,195 @@ def main():
     if not ok:
         failures += 1
         print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:500])
+    # Part 7: GPU backend compiler validation. These tests check kernel source
+    # generation, directives, SPIR-V validation and failure diagnostics. They do
+    # not execute kernels on GPU hardware.
+    clean = clean_gpu_env()
+    gpu_portable_src = ROOT / "tests" / "runtime" / "gpu_portable.flux"
+    gpu_features_src = ROOT / "tests" / "runtime" / "gpu_kernel_features.flux"
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        cuda_src = ""
+        r = run([str(FLUXC), "build", str(gpu_portable_src), "-o", str(td / "emit_cuda"), "--emit-cuda"], env=clean)
+        cuda_src = r.stdout
+        ok = (
+            r.returncode == 0
+            and "NVIDIA CUDA backend" in r.stdout
+            and "__launch_bounds__(256, 2)" in r.stdout
+            and "__shfl_sync(0xffffffffu" in r.stdout
+            and "extern \"C\" __global__ void" in r.stdout
+        )
+        print(f"{'PASS' if ok else 'FAIL'} compiler cuda kernel generation/directives")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", r.stdout[:300], "stderr:", r.stderr[:500])
+        cuda_features = run([str(FLUXC), "build", str(gpu_features_src), "-o", str(td / "emit_cuda_features"), "--emit-cuda"], env=clean)
+        ok = cuda_features.returncode == 0 and "__shared__" in cuda_features.stdout and "__syncthreads()" in cuda_features.stdout
+        print(f"{'PASS' if ok else 'FAIL'} compiler cuda shared memory/barrier generation")
+        if not ok:
+            failures += 1
+            print("  rc:", cuda_features.returncode, "stderr:", cuda_features.stderr[:500])
+        env_rocm = dict(clean)
+        env_rocm["FLUX_GPU_BACKEND"] = "rocm"
+        r_hip = run([str(FLUXC), "build", str(gpu_portable_src), "-o", str(td / "emit_hip"), "--emit-hip"], env=env_rocm)
+        hip_src = r_hip.stdout
+        ok = (
+            r_hip.returncode == 0
+            and "AMD ROCm/HIP backend" in r_hip.stdout
+            and "__launch_bounds__(128, 4)" in r_hip.stdout
+            and "__shfl_sync(0xffffffffffffffffULL" in r_hip.stdout
+            and "extern \"C\" __global__ void" in r_hip.stdout
+        )
+        print(f"{'PASS' if ok else 'FAIL'} compiler hip kernel generation/directives")
+        if not ok:
+            failures += 1
+            print("  rc:", r_hip.returncode, "stdout:", r_hip.stdout[:300], "stderr:", r_hip.stderr[:500])
+        hip_features = run([str(FLUXC), "build", str(gpu_features_src), "-o", str(td / "emit_hip_features"), "--emit-hip"], env=env_rocm)
+        ok = hip_features.returncode == 0 and "__shared__" in hip_features.stdout and "__syncthreads()" in hip_features.stdout
+        print(f"{'PASS' if ok else 'FAIL'} compiler hip shared memory/barrier generation")
+        if not ok:
+            failures += 1
+            print("  rc:", hip_features.returncode, "stderr:", hip_features.stderr[:500])
+        if shutil.which("clang++"):
+            stub = td / "gpu_syntax_stub.h"
+            stub.write_text(
+                "#define __global__\n#define __device__\n#define __host__\n"
+                "#define __forceinline__ inline\n#define __shared__ static\n"
+                "#define __restrict__\n#define __launch_bounds__(...)\n"
+                "struct flux_dim3 { unsigned x, y, z; };\n"
+                "extern flux_dim3 blockIdx, blockDim, threadIdx;\n"
+                "extern int warpSize;\n"
+                "inline float __uint_as_float(unsigned int v) { return *(float*)&v; }\n"
+                "inline double __longlong_as_double(long long v) { return *(double*)&v; }\n"
+                "template <typename M, typename T> inline T __shfl_sync(M, T v, int, int = 32) { return v; }\n"
+                "inline void __syncthreads() {}\n"
+            )
+            for label, text in (("cuda", cuda_src), ("cuda_features", cuda_features.stdout), ("hip", hip_src), ("hip_features", hip_features.stdout)):
+                src_path = td / f"stub_{label}.cpp"
+                src_path.write_text(text)
+                rs = run(["clang++", "-std=c++17", "-fsyntax-only", "-include", str(stub), "-x", "c++", str(src_path)])
+                ok = rs.returncode == 0
+                print(f"{'PASS' if ok else 'FAIL'} compiler {label} emitted source clang syntax check")
+                if not ok:
+                    failures += 1
+                    print("  stderr:", rs.stderr[:500])
+        else:
+            print("SKIP compiler cuda/hip source syntax checks (clang++ not found)")
+        if sys.platform == "darwin":
+            r_msl = run([str(FLUXC), "build", str(gpu_portable_src), "-o", str(td / "emit_msl"), "--gpu-backend", "metal", "--emit-msl"], env=clean)
+            ok = (
+                r_msl.returncode == 0
+                and "[[max_total_threads_per_threadgroup(128)]]" in r_msl.stdout
+                and "simd_shuffle" in r_msl.stdout
+                and "kernel void flux_kernel_0" in r_msl.stdout
+            )
+            print(f"{'PASS' if ok else 'FAIL'} compiler metal kernel generation/directives")
+            if not ok:
+                failures += 1
+                print("  rc:", r_msl.returncode, "stdout:", r_msl.stdout[:300], "stderr:", r_msl.stderr[:500])
+        else:
+            print("SKIP compiler metal kernel emission (Metal is macOS-only)")
+        spirv_cases = (
+            ("gpu_portable.flux", gpu_portable_src),
+            ("gpu_kernel_features.flux", gpu_features_src),
+            ("gpu_async_futures.flux", ROOT / "tests" / "runtime" / "gpu_async_futures.flux"),
+            ("gpu_div_guard_order.flux", ROOT / "tests" / "runtime" / "gpu_div_guard_order.flux"),
+        )
+        spv_paths = {}
+        header_ok = True
+        build_errs = []
+        for name, path in spirv_cases:
+            spv = td / (Path(name).stem + ".spv")
+            r = run([str(FLUXC), "build", str(path), "-o", str(td / ("spv_" + Path(name).stem)), "--gpu-backend", "vulkan", "--emit-spirv", str(spv)], env=clean)
+            if r.returncode != 0 or not spv.exists():
+                header_ok = False
+                build_errs.append(f"{name}: build rc={r.returncode} {r.stderr[:300]}")
+                continue
+            data = spv.read_bytes()
+            if len(data) < 20 or len(data) % 4 != 0:
+                header_ok = False
+                build_errs.append(f"{name}: invalid SPIR-V byte length {len(data)}")
+                continue
+            magic, version, _generator, bound, schema = struct.unpack("<5I", data[:20])
+            if magic != 0x07230203 or version != 0x00010300 or bound == 0 or schema != 0:
+                header_ok = False
+                build_errs.append(f"{name}: bad header magic={magic:#x} version={version:#x} bound={bound} schema={schema}")
+            spv_paths[name] = spv
+        ok = header_ok and len(spv_paths) == len(spirv_cases)
+        print(f"{'PASS' if ok else 'FAIL'} compiler vulkan SPIR-V emission (4 modules, SPIR-V 1.3 headers)")
+        if not ok:
+            failures += 1
+            print("  ", build_errs)
+        if shutil.which("spirv-val") and ok:
+            all_valid = True
+            val_errs = []
+            for name, spv in spv_paths.items():
+                rv = run(["spirv-val", "--target-env", "vulkan1.3", str(spv)])
+                if rv.returncode != 0:
+                    all_valid = False
+                    val_errs.append(f"{name}: {rv.stderr[:300]}")
+            print(f"{'PASS' if all_valid else 'FAIL'} compiler vulkan SPIR-V validation (spirv-val)")
+            if not all_valid:
+                failures += 1
+                print("  ", val_errs)
+        elif shutil.which("spirv-val"):
+            print("SKIP compiler vulkan SPIR-V validation (SPIR-V emission failed)")
+        else:
+            print("SKIP compiler vulkan SPIR-V validation (spirv-val not installed)")
+        if shutil.which("spirv-dis") and "gpu_portable.flux" in spv_paths:
+            rd = run(["spirv-dis", str(spv_paths["gpu_portable.flux"])])
+            dis = rd.stdout
+            ok = (
+                rd.returncode == 0
+                and "OpEntryPoint GLCompute" in dis
+                and '"flux_kernel_0"' in dis
+                and "LocalSizeId" in dis
+                and "SpecId 0" in dis
+                and "GroupNonUniformShuffle" in dis
+            )
+            print(f"{'PASS' if ok else 'FAIL'} compiler vulkan SPIR-V directives/subgroup disassembly")
+            if not ok:
+                failures += 1
+                print("  stderr:", rd.stderr[:500])
+        else:
+            print("SKIP compiler vulkan SPIR-V disassembly checks (spirv-dis not installed or module missing)")
+        r_conf = run([str(FLUXC), "build", str(gpu_portable_src), "-o", str(td / "conflict"), "--emit-cuda", "--emit-hip"], env=clean)
+        ok = r_conf.returncode != 0 and "conflicting --emit-* options" in r_conf.stderr
+        print(f"{'PASS' if ok else 'FAIL'} compiler emit option conflict rejected")
+        if not ok:
+            failures += 1
+            print("  rc:", r_conf.returncode, "stderr:", r_conf.stderr[:300])
+        r_wrong = run([str(FLUXC), "build", str(gpu_portable_src), "-o", str(td / "wrong_emit"), "--gpu-backend", "cuda", "--emit-msl"], env=clean)
+        ok = r_wrong.returncode != 0 and "--emit-msl requires the metal backend" in r_wrong.stderr
+        print(f"{'PASS' if ok else 'FAIL'} compiler mismatched emit flag rejected")
+        if not ok:
+            failures += 1
+            print("  rc:", r_wrong.returncode, "stderr:", r_wrong.stderr[:300])
+        r_unknown = run([str(FLUXC), "build", str(gpu_portable_src), "-o", str(td / "unknown"), "--gpu-backend", "bogus"], env=clean)
+        ok = r_unknown.returncode != 0 and "unknown GPU backend" in r_unknown.stderr
+        print(f"{'PASS' if ok else 'FAIL'} compiler unknown GPU backend rejected")
+        if not ok:
+            failures += 1
+            print("  rc:", r_unknown.returncode, "stderr:", r_unknown.stderr[:300])
+        env_rocm = dict(clean)
+        env_rocm["FLUX_GPU_BACKEND"] = "rocm"
+        r_env_build = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "gpu_unavailable.flux"), "-o", str(td / "env_rocm")], env=env_rocm)
+        ok = r_env_build.returncode == 0
+        env_detail = ""
+        if ok:
+            rr = run([str(td / "env_rocm")], env=clean)
+            ok = (rr.returncode == 0 and rr.stdout.strip() == "gpu") or (
+                rr.returncode == 1
+                and rr.stdout.startswith("nogpu\n0\n-1\nfalse\n0")
+                and "ROCm backend unavailable" in rr.stderr
+            )
+            env_detail = f"rc={rr.returncode} stdout={rr.stdout[:100]!r} stderr={rr.stderr[:200]!r}"
+        else:
+            env_detail = r_env_build.stderr[:400]
+        print(f"{'PASS' if ok else 'FAIL'} compiler FLUX_GPU_BACKEND fallback selection")
+        if not ok:
+            failures += 1
+            print("  ", env_detail)
     if sys.platform == "darwin":
         r = run([str(FLUXC), "run", str(ROOT / "examples" / "gpu_add.flux")])
         ok = r.returncode == 0 and r.stdout.strip() == "3\n3\n10.5\n7\n42"
@@ -400,6 +618,16 @@ def main():
         r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "gpu_reuse.flux")])
         ok = r.returncode == 0 and r.stdout.strip() == "1560"
         print(f"{'PASS' if ok else 'FAIL'} runtime gpu_reuse.flux")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+        expected_portable = (
+            "true\ntrue\n0\ntrue\nfalse\nfalse\n0\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+            "10\n199\n1\n1\n1\n1.5\n1.5\ntrue\ntrue\nfalse\n199\ntrue\n199"
+        )
+        r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "gpu_portable.flux")])
+        ok = r.returncode == 0 and r.stdout.strip() == expected_portable
+        print(f"{'PASS' if ok else 'FAIL'} runtime gpu_portable.flux (Metal)")
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
@@ -424,6 +652,10 @@ def main():
                 "-framework", "Foundation", "-framework", "Metal", "-lobjc", "-pthread",
                 str(ROOT / "tests" / "runtime" / "gpu_runtime_safety.m"),
                 str(ROOT / "runtime" / "flux_rt.c"),
+                str(ROOT / "runtime" / "gpu_dispatch.c"),
+                str(ROOT / "runtime" / "flux_cuda.c"),
+                str(ROOT / "runtime" / "flux_vulkan.c"),
+                str(ROOT / "runtime" / "flux_rocm.c"),
                 str(ROOT / "runtime" / "flux_metal.m"), "-o", str(exe),
             ])
             ok = rb.returncode == 0 and exe.exists()
@@ -518,6 +750,160 @@ def main():
                 print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
     else:
         print("SKIP example gpu_add.flux (Metal is macOS-only)")
+    # Part 7: modular GPU backend runtime tests.
+    # On macOS the Vulkan tests run through MoltenVK when installed; that is a
+    # translation layer, not native Vulkan hardware. On Linux they use the
+    # native Vulkan driver when present. CUDA/ROCm tests run the full suite
+    # when hardware is present and otherwise check the graceful unavailable path.
+    expected_portable = (
+        "true\ntrue\n0\ntrue\nfalse\nfalse\n0\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+        "10\n199\n1\n1\n1\n1.5\n1.5\ntrue\ntrue\nfalse\n199\ntrue\n199"
+    )
+    expected_features = "64\n164\n264\n364\n101\n20\n44\n3\n3\n3\n0\n0\n64\n5\n3\n1"
+    expected_div = "5\n7\n5\n7\n5\n7\n5\n7\n5\n7\n5\n5\n7\n7\n7"
+    expected_async = "true\ntrue\ntrue\ntrue\n5\n5\ntrue\ntrue\n10\ntrue\ntrue\n35\ntrue\n9\nfalse\nfalse\n0\ntrue\ntrue\ntrue\ntrue\nfalse\n1\n299\ntrue"
+    backend_cases = (
+        ("tests/runtime/gpu_portable.flux", expected_portable),
+        ("tests/runtime/gpu_kernel_features.flux", expected_features),
+        ("tests/runtime/gpu_async_futures.flux", expected_async),
+        ("tests/runtime/gpu_div_guard_order.flux", expected_div),
+        ("tests/runtime/gpu_reuse.flux", "1560"),
+    )
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        vk_probe = td / "vk_probe"
+        rb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "gpu_unavailable.flux"), "-o", str(vk_probe), "--gpu-backend", "vulkan"], env=clean)
+        vk_avail = False
+        vk_detail = ""
+        if rb.returncode == 0 and vk_probe.exists():
+            rr = run([str(vk_probe)], env=clean)
+            vk_avail = rr.returncode == 0 and rr.stdout.strip() == "gpu"
+            vk_detail = f"rc={rr.returncode} stdout={rr.stdout[:120]!r} stderr={rr.stderr[:200]!r}"
+            env_missing = dict(clean)
+            env_missing["FLUX_VULKAN_LIB"] = "/nonexistent/libvulkan-missing.dylib"
+            rm = run([str(vk_probe)], env=env_missing)
+            ok = (
+                rm.returncode == 1
+                and rm.stdout.strip() == "nogpu\n0\n-1\nfalse\n0"
+                and "Vulkan backend unavailable" in rm.stderr
+            )
+            print(f"{'PASS' if ok else 'FAIL'} runtime vulkan missing loader graceful unavailable")
+            if not ok:
+                failures += 1
+                print("  rc:", rm.returncode, "stdout:", repr(rm.stdout), "stderr:", rm.stderr[:500])
+        else:
+            vk_detail = f"build rc={rb.returncode} {rb.stderr[:300]}"
+            print("FAIL runtime vulkan probe build")
+            failures += 1
+            print("  ", vk_detail)
+        if vk_avail:
+            for rel, expected in backend_cases:
+                ok, detail = run_backend_program(td, rel, "vulkan", expected, clean)
+                print(f"{'PASS' if ok else 'FAIL'} runtime {Path(rel).name} (Vulkan backend)")
+                if not ok:
+                    failures += 1
+                    print("  ", detail)
+            for rel in ("tests/runtime/gpu_read_oob.flux", "tests/runtime/gpu_zero_read.flux"):
+                ok, detail = run_backend_program(td, rel, "vulkan", "", clean, expect_fail_msg="out of bounds")
+                print(f"{'PASS' if ok else 'FAIL'} runtime-fail {Path(rel).name} (Vulkan backend)")
+                if not ok:
+                    failures += 1
+                    print("  ", detail)
+            vk_safety = td / "gpu_backend_safety"
+            common = [
+                str(ROOT / "tests" / "runtime" / "gpu_backend_safety.c"),
+                str(ROOT / "runtime" / "flux_rt.c"),
+                str(ROOT / "runtime" / "gpu_dispatch.c"),
+                str(ROOT / "runtime" / "flux_cuda.c"),
+                str(ROOT / "runtime" / "flux_vulkan.c"),
+                str(ROOT / "runtime" / "flux_rocm.c"),
+            ]
+            if sys.platform == "darwin":
+                cc = [
+                    "clang", "-O2", "-fobjc-arc", "-Wno-deprecated-declarations",
+                    "-framework", "Foundation", "-framework", "Metal", "-lobjc", "-pthread",
+                ] + common + [str(ROOT / "runtime" / "flux_metal.m"), "-o", str(vk_safety)]
+            else:
+                cc = ["clang", "-O2", "-pthread"] + common + ["-ldl", "-lpthread", "-lm", "-o", str(vk_safety)]
+            rc2 = run(cc)
+            if rc2.returncode == 0 and vk_safety.exists():
+                spv = td / "safety.spv"
+                rsp = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "gpu_safety_kernel.flux"), "-o", str(td / "safety_exe"), "--gpu-backend", "vulkan", "--emit-spirv", str(spv)], env=clean)
+                ok = rsp.returncode == 0 and spv.exists()
+                print(f"{'PASS' if ok else 'FAIL'} runtime vulkan safety harness build/SPIR-V")
+                if not ok:
+                    failures += 1
+                    print("  ", rsp.stderr[:500])
+                else:
+                    for mode, expected_out in (
+                        ("vk_backend_queries", "gpu-vulkan-caps-ok"),
+                        ("vk_launch_valid", "gpu-vulkan-launch-safety-ok"),
+                        ("vk_future_safety", "gpu-vulkan-future-safety-ok"),
+                    ):
+                        rr = run([str(vk_safety), mode, str(spv)], env=clean)
+                        ok = rr.returncode == 0 and rr.stdout.strip() == expected_out
+                        print(f"{'PASS' if ok else 'FAIL'} runtime gpu_backend_safety {mode}")
+                        if not ok:
+                            failures += 1
+                            print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:500])
+                    for mode, msg in (
+                        ("vk_invalid_free", "invalid GPU buffer handle in free"),
+                        ("vk_stale_after_reuse", "invalid GPU buffer handle in free"),
+                        ("vk_alloc_overflow", "GPU allocation size overflow"),
+                        ("vk_launch_invalid_handle", "invalid GPU buffer handle in launch"),
+                        ("vk_launch_bad_grid", "invalid GPU launch grid or threadgroup size"),
+                        ("vk_launch_bad_group", "GPU threadgroup size exceeds device limit"),
+                        ("vk_launch_stale", "invalid GPU buffer handle in launch"),
+                        ("vk_read_oob", "GPU buffer index out of bounds"),
+                        ("vk_fill_oob", "GPU fill out of bounds"),
+                        ("vk_init_text", "Vulkan backend expects SPIR-V binary kernels"),
+                        ("vk_invalid_binary", "Vulkan SPIR-V validation failed"),
+                    ):
+                        rr = run([str(vk_safety), mode, str(spv)], env=clean)
+                        ok = rr.returncode == 1 and msg in rr.stderr
+                        print(f"{'PASS' if ok else 'FAIL'} runtime gpu_backend_safety {mode}")
+                        if not ok:
+                            failures += 1
+                            print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:500])
+            else:
+                failures += 1
+                print("FAIL runtime gpu_backend_safety harness compile")
+                print("  ", rc2.stderr[:500])
+        else:
+            print(f"SKIP Vulkan runtime tests (Vulkan loader/device not available: {vk_detail})")
+        for backend, label in (("cuda", "CUDA"), ("rocm", "ROCm")):
+            probe = td / f"{backend}_probe"
+            rb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "gpu_unavailable.flux"), "-o", str(probe), "--gpu-backend", backend], env=clean)
+            if rb.returncode != 0 or not probe.exists():
+                failures += 1
+                print(f"FAIL runtime {label} probe build")
+                print("  ", rb.stderr[:500])
+                continue
+            rr = run([str(probe)], env=clean)
+            if rr.returncode == 0 and rr.stdout.strip() == "gpu":
+                print(f"NOTE {label} hardware is available; running {label} runtime cases")
+                for rel, expected in backend_cases:
+                    ok, detail = run_backend_program(td, rel, backend, expected, clean)
+                    print(f"{'PASS' if ok else 'FAIL'} runtime {Path(rel).name} ({label} backend)")
+                    if not ok:
+                        failures += 1
+                        print("  ", detail)
+                for rel in ("tests/runtime/gpu_read_oob.flux", "tests/runtime/gpu_zero_read.flux"):
+                    ok, detail = run_backend_program(td, rel, backend, "", clean, expect_fail_msg="out of bounds")
+                    print(f"{'PASS' if ok else 'FAIL'} runtime-fail {Path(rel).name} ({label} backend)")
+                    if not ok:
+                        failures += 1
+                        print("  ", detail)
+            else:
+                ok = (
+                    rr.returncode == 1
+                    and rr.stdout.strip() == "nogpu\n0\n-1\nfalse\n0"
+                    and f"{label} backend unavailable" in rr.stderr
+                )
+                print(f"{'PASS' if ok else 'FAIL'} runtime {backend} unavailable graceful diagnostics")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rr.returncode, "stdout:", repr(rr.stdout), "stderr:", rr.stderr[:500])
     for path in sorted((ROOT / "tests" / "compile_fail").glob("*.flux")):
         r = run([str(FLUXC), "check", str(path)])
         ok = r.returncode != 0 and "error:" in r.stderr
