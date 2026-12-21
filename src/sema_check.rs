@@ -43,6 +43,7 @@ impl Checker {
                     return Err(CompileError::new("gpu functions cannot return values", r.span));
                 }
             }
+            self.kernel_directives.clear();
             let mut ctx = FnCtx {
                 scopes: vec![scope],
                 ret: Ty::Unit,
@@ -58,6 +59,7 @@ impl Checker {
             }
             let mut shared_bytes = 0u64;
             self.check_kernel_shared_total(&decl.body, &mut shared_bytes)?;
+            let directives = std::mem::take(&mut self.kernel_directives);
             self.out.kernels_in_order.push(index);
             self.out.kernel_by_name.insert(decl.name.clone(), index);
             self.out.kernels.push(KernelInfo {
@@ -65,6 +67,7 @@ impl Checker {
                 index,
                 params,
                 body: decl.body.clone(),
+                directives,
                 span: decl.span,
             });
         }
@@ -1566,6 +1569,8 @@ impl Checker {
                 "local_id" => Some((GpuBuiltin::LocalId, Ty::Usize)),
                 "group_id" => Some((GpuBuiltin::GroupId, Ty::Usize)),
                 "group_size" => Some((GpuBuiltin::GroupSize, Ty::Usize)),
+                "subgroup_size" => Some((GpuBuiltin::SubgroupSize, Ty::Usize)),
+                "lane_id" => Some((GpuBuiltin::LaneId, Ty::Usize)),
                 "barrier" => Some((GpuBuiltin::Barrier, Ty::Unit)),
                 _ => None,
             };
@@ -1575,6 +1580,37 @@ impl Checker {
                 }
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(builtin), ret: ret.clone() });
                 return Ok(ret);
+            }
+            if name == "shuffle_i32" || name == "shuffle_f32" {
+                if !type_args.is_empty() || args.len() != 2 {
+                    return Err(CompileError::new(format!("gpu.{name}(value, lane) expects two arguments"), span));
+                }
+                let want = if name == "shuffle_i32" { Ty::I32 } else { Ty::F32 };
+                self.expect_arg(args, 0, &want, ctx)?;
+                self.expect_arg(args, 1, &Ty::Usize, ctx)?;
+                let builtin = if name == "shuffle_i32" { GpuBuiltin::ShuffleI32 } else { GpuBuiltin::ShuffleF32 };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(builtin), ret: want.clone() });
+                return Ok(want);
+            }
+            if name == "directive" {
+                if !type_args.is_empty() || args.len() != 2 {
+                    return Err(CompileError::new("gpu.directive(\"name\", value) expects a string name and an integer value", span));
+                }
+                let dname = match &args[0].kind {
+                    ExprKind::Str(s) => s.clone(),
+                    _ => return Err(CompileError::new("gpu.directive name must be a string literal", args[0].span)),
+                };
+                let value = match &args[1].kind {
+                    ExprKind::Int(v, _) => *v as i64,
+                    _ => return Err(CompileError::new("gpu.directive value must be an integer literal", args[1].span)),
+                };
+                validate_gpu_directive(&dname, value, args[1].span)?;
+                if self.kernel_directives.iter().any(|d| d.name == dname) {
+                    return Err(CompileError::new(format!("duplicate gpu directive '{dname}'"), span));
+                }
+                self.kernel_directives.push(KernelDirective { name: dname, value, span });
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Directive), ret: Ty::Unit });
+                return Ok(Ty::Unit);
             }
             if name == "threadgroup" {
                 if type_args.len() != 1 {
@@ -1597,7 +1633,7 @@ impl Checker {
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Threadgroup), ret: ret.clone() });
                 return Ok(ret);
             }
-            return Err(CompileError::new("unsupported gpu operation inside a gpu function (available: thread_id, local_id, group_id, group_size, barrier, threadgroup)", span));
+            return Err(CompileError::new("unsupported gpu operation inside a gpu function (available: thread_id, local_id, group_id, group_size, subgroup_size, lane_id, shuffle_i32, shuffle_f32, barrier, threadgroup, directive)", span));
         }
         match name {
             "alloc" => {
@@ -1676,6 +1712,56 @@ impl Checker {
                 }
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Submit), ret: Ty::I64 });
                 Ok(Ty::I64)
+            }
+            "backend" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("gpu.backend() takes no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Backend), ret: Ty::I32 });
+                Ok(Ty::I32)
+            }
+            "device_count" | "device_index" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new(format!("gpu.{name}() takes no arguments"), span));
+                }
+                let builtin = if name == "device_count" { GpuBuiltin::DeviceCount } else { GpuBuiltin::DeviceIndex };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(builtin), ret: Ty::I64 });
+                Ok(Ty::I64)
+            }
+            "select_device" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("gpu.select_device(index) expects one integer argument", span));
+                }
+                self.expect_arg(args, 0, &Ty::I64, ctx)?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::SelectDevice), ret: Ty::Bool });
+                Ok(Ty::Bool)
+            }
+            "cap_unified_memory" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("gpu.cap_unified_memory() takes no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::CapUnifiedMemory), ret: Ty::Bool });
+                Ok(Ty::Bool)
+            }
+            "cap_max_threads" | "cap_shared_bytes" | "cap_subgroup_size" | "cap_global_bytes" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new(format!("gpu.{name}() takes no arguments"), span));
+                }
+                let builtin = match name {
+                    "cap_max_threads" => GpuBuiltin::CapMaxThreads,
+                    "cap_shared_bytes" => GpuBuiltin::CapSharedBytes,
+                    "cap_subgroup_size" => GpuBuiltin::CapSubgroupSize,
+                    _ => GpuBuiltin::CapGlobalBytes,
+                };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(builtin), ret: Ty::I64 });
+                Ok(Ty::I64)
+            }
+            "cleanup" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("gpu.cleanup() takes no arguments", span));
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Gpu(GpuBuiltin::Cleanup), ret: Ty::Unit });
+                Ok(Ty::Unit)
             }
             "wait" | "done" | "future_gpu_ns" => {
                 if !type_args.is_empty() || args.len() != 1 {
@@ -2131,6 +2217,22 @@ fn par_int_elem(ty: &Ty) -> bool {
 
 fn is_ptr_scalar(ty: &Ty) -> bool {
     matches!(ty, Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64)
+}
+
+fn validate_gpu_directive(name: &str, value: i64, span: Span) -> Result<(), CompileError> {
+    let range = match name {
+        "cuda.max_threads_per_block" | "rocm.max_threads_per_block" | "metal.max_total_threads_per_threadgroup" => Some((1, 1024)),
+        "cuda.min_blocks_per_sm" | "rocm.min_warps_per_eu" => Some((1, 32)),
+        "vulkan.local_size_x" | "vulkan.local_size_y" => Some((1, 1024)),
+        "vulkan.local_size_z" => Some((1, 64)),
+        _ => return Err(CompileError::new(format!("unknown gpu directive '{name}'"), span)),
+    };
+    if let Some((lo, hi)) = range {
+        if value < lo || value > hi {
+            return Err(CompileError::new(format!("gpu directive '{name}' value {value} is outside {lo}..{hi}"), span));
+        }
+    }
+    Ok(())
 }
 
 fn is_gpu_scalar(ty: &Ty) -> bool {

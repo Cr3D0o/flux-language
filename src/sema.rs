@@ -190,6 +190,21 @@ pub enum GpuBuiltin {
     FutureGpuNs,
     LaunchAsync,
     LaunchAsyncThreads,
+    Directive,
+    Backend,
+    DeviceCount,
+    SelectDevice,
+    DeviceIndex,
+    CapUnifiedMemory,
+    CapMaxThreads,
+    CapSharedBytes,
+    CapSubgroupSize,
+    CapGlobalBytes,
+    Cleanup,
+    LaneId,
+    SubgroupSize,
+    ShuffleI32,
+    ShuffleF32,
 }
 
 #[derive(Clone, Debug)]
@@ -317,11 +332,19 @@ pub struct KernelParam {
 }
 
 #[derive(Clone, Debug)]
+pub struct KernelDirective {
+    pub name: String,
+    pub value: i64,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct KernelInfo {
     pub name: String,
     pub index: usize,
     pub params: Vec<KernelParam>,
     pub body: Block,
+    pub directives: Vec<KernelDirective>,
     pub span: Span,
 }
 
@@ -397,6 +420,7 @@ pub struct Checker {
     comptime_fns: HashMap<String, FnDecl>,
     const_decls: Vec<ConstDecl>,
     kernel_decls: Vec<FnDecl>,
+    kernel_directives: Vec<KernelDirective>,
     all_names: HashSet<String>,
     pending: Vec<usize>,
     checked_cursor: usize,
@@ -448,6 +472,7 @@ impl Checker {
             comptime_fns: HashMap::new(),
             const_decls: Vec::new(),
             kernel_decls: Vec::new(),
+            kernel_directives: Vec::new(),
             all_names: HashSet::new(),
             pending: Vec::new(),
             checked_cursor: 0,

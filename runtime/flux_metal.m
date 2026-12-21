@@ -9,6 +9,7 @@
 //     as the GPU without staging copies.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "gpu_backend.h"
 #include <math.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -20,6 +21,72 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+
+// Prefix the Metal backend ABI so gpu_dispatch.c can expose the stable public
+// __flux_gpu_*/__flux_sched_* symbols for every backend.
+#define __flux_gpu_init flux_metal_gpu_init
+#define __flux_gpu_alloc flux_metal_gpu_alloc
+#define __flux_gpu_free flux_metal_gpu_free
+#define __flux_gpu_fill_f32 flux_metal_gpu_fill_f32
+#define __flux_gpu_fill_f64 flux_metal_gpu_fill_f64
+#define __flux_gpu_fill_i32 flux_metal_gpu_fill_i32
+#define __flux_gpu_fill_u32 flux_metal_gpu_fill_u32
+#define __flux_gpu_read_f32 flux_metal_gpu_read_f32
+#define __flux_gpu_read_f64 flux_metal_gpu_read_f64
+#define __flux_gpu_read_i32 flux_metal_gpu_read_i32
+#define __flux_gpu_read_u32 flux_metal_gpu_read_u32
+#define __flux_gpu_write_f32 flux_metal_gpu_write_f32
+#define __flux_gpu_write_f64 flux_metal_gpu_write_f64
+#define __flux_gpu_write_i32 flux_metal_gpu_write_i32
+#define __flux_gpu_write_u32 flux_metal_gpu_write_u32
+#define __flux_gpu_launch flux_metal_gpu_launch
+#define __flux_gpu_sync flux_metal_gpu_sync
+#define __flux_gpu_submit flux_metal_gpu_submit
+#define __flux_gpu_future_wait flux_metal_gpu_future_wait
+#define __flux_gpu_future_done flux_metal_gpu_future_done
+#define __flux_gpu_future_gpu_ns flux_metal_gpu_future_gpu_ns
+#define __flux_gpu_available flux_metal_gpu_available
+#define __flux_gpu_last_gpu_ns flux_metal_gpu_last_gpu_ns
+#define __flux_gpu_bytes flux_metal_gpu_bytes
+#define __flux_sched_add_f32 flux_metal_sched_add_f32
+#define __flux_sched_add_f32_async flux_metal_sched_add_f32_async
+#define __flux_sched_scale_f32 flux_metal_sched_scale_f32
+#define __flux_sched_scale_f32_async flux_metal_sched_scale_f32_async
+#define __flux_sched_stencil_i32 flux_metal_sched_stencil_i32
+#define __flux_sched_stencil_i32_async flux_metal_sched_stencil_i32_async
+#define __flux_sched_matmul_f32 flux_metal_sched_matmul_f32
+#define __flux_sched_matmul_f32_async flux_metal_sched_matmul_f32_async
+#define __flux_sched_reduce_i32 flux_metal_sched_reduce_i32
+#define __flux_sched_set_mode flux_metal_sched_set_mode
+#define __flux_sched_get_mode flux_metal_sched_get_mode
+#define __flux_sched_available flux_metal_sched_available
+#define __flux_sched_calibrate flux_metal_sched_calibrate
+#define __flux_sched_set_memory_budget flux_metal_sched_set_memory_budget
+#define __flux_sched_memory_pressure flux_metal_sched_memory_pressure
+#define __flux_sched_set_latency_mode flux_metal_sched_set_latency_mode
+#define __flux_sched_latency_mode flux_metal_sched_latency_mode
+#define __flux_sched_last_target flux_metal_sched_last_target
+#define __flux_sched_last_cpu_elems flux_metal_sched_last_cpu_elems
+#define __flux_sched_last_gpu_elems flux_metal_sched_last_gpu_elems
+#define __flux_sched_last_cpu_ns flux_metal_sched_last_cpu_ns
+#define __flux_sched_last_gpu_ns flux_metal_sched_last_gpu_ns
+#define __flux_sched_last_sync_ns flux_metal_sched_last_sync_ns
+#define __flux_sched_last_transfer_bytes flux_metal_sched_last_transfer_bytes
+#define __flux_sched_stats_reset flux_metal_sched_stats_reset
+#define __flux_sched_stats_cpu_jobs flux_metal_sched_stats_cpu_jobs
+#define __flux_sched_stats_gpu_jobs flux_metal_sched_stats_gpu_jobs
+#define __flux_sched_stats_hybrid_jobs flux_metal_sched_stats_hybrid_jobs
+#define __flux_sched_stats_skipped_gpu flux_metal_sched_stats_skipped_gpu
+#define __flux_sched_stats_copies_bytes flux_metal_sched_stats_copies_bytes
+#define __flux_sched_stats_syncs flux_metal_sched_stats_syncs
+#define __flux_sched_stats_sync_ns flux_metal_sched_stats_sync_ns
+#define __flux_sched_cpu_bw_mbps flux_metal_sched_cpu_bw_mbps
+#define __flux_sched_gpu_bw_mbps flux_metal_sched_gpu_bw_mbps
+#define __flux_sched_gpu_launch_ns flux_metal_sched_gpu_launch_ns
+#define __flux_sched_wait flux_metal_sched_wait
+#define __flux_sched_done flux_metal_sched_done
+#define __flux_sched_task_target flux_metal_sched_task_target
+#define __flux_sched_task_gpu_ns flux_metal_sched_task_gpu_ns
 
 static id<MTLDevice> g_device = nil;
 static id<MTLCommandQueue> g_queue = nil;
@@ -201,6 +268,17 @@ static int64_t g_stats_sync_ns = 0;
 
 static int g_probe_done = 0;
 static int g_probe_has_device = 0;
+static int64_t g_selected_device_index = 0;
+
+static id<MTLDevice> flux_metal_pick_device(int64_t index) {
+    NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+    if (devices && devices.count > 0) {
+        if (index < 0 || index >= (int64_t)devices.count) return nil;
+        return devices[(NSUInteger)index];
+    }
+    if (index != 0) return nil;
+    return MTLCreateSystemDefaultDevice();
+}
 
 static double sched_now_ns(void) {
     struct timespec ts;
@@ -246,7 +324,7 @@ static uint64_t cb_gpu_ns(id<MTLCommandBuffer> cb) {
 static void gpu_probe_device(void) {
     if (g_probe_done) return;
     @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        id<MTLDevice> dev = flux_metal_pick_device(g_selected_device_index);
         g_probe_has_device = dev != nil ? 1 : 0;
     }
     g_probe_done = 1;
@@ -256,7 +334,7 @@ static void gpu_probe_device(void) {
 // any kernels. Programs that only allocate/read/write GPU buffers never call
 // __flux_gpu_init, so allocation may lazily initialize this base state.
 static int gpu_ensure_base(void) {
-    if (!g_device) g_device = MTLCreateSystemDefaultDevice();
+    if (!g_device) g_device = flux_metal_pick_device(g_selected_device_index);
     if (!g_device) {
         flux_gpu_fail(@"no Metal device is available");
         return 0;
@@ -3294,3 +3372,177 @@ int64_t __flux_sched_task_gpu_ns(int64_t token) {
         return atomic_load_explicit(&t->at->gpu_ns, memory_order_relaxed);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Unified backend interface: device discovery, capabilities and selection
+// ---------------------------------------------------------------------------
+
+static int64_t flux_metal_device_count_impl(void) {
+    if (sched_gpu_disabled_env()) return 0;
+    @autoreleasepool {
+        NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
+        if (devs && devs.count > 0) return (int64_t)devs.count;
+        return MTLCreateSystemDefaultDevice() != nil ? 1 : 0;
+    }
+}
+
+static int32_t flux_metal_select_device(int64_t index) {
+    if (sched_gpu_disabled_env()) return 0;
+    @autoreleasepool {
+        @synchronized ([NSObject class]) {
+            int64_t count = flux_metal_device_count_impl();
+            if (index < 0 || index >= count) return 0;
+            if (g_device && index != g_selected_device_index) return 0;
+            g_selected_device_index = index;
+            g_probe_done = 1;
+            g_probe_has_device = 1;
+            return 1;
+        }
+    }
+}
+
+static int64_t flux_metal_device_index(void) {
+    if (flux_metal_device_count_impl() <= 0) return -1;
+    @synchronized ([NSObject class]) { return g_selected_device_index; }
+}
+
+static int flux_metal_caps(FluxGpuCaps *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    out->selected_device = -1;
+    if (sched_gpu_disabled_env()) return 0;
+    @autoreleasepool {
+        @synchronized ([NSObject class]) {
+            gpu_probe_device();
+            if (!g_probe_has_device) return 0;
+            id<MTLDevice> dev = g_device ? g_device : flux_metal_pick_device(g_selected_device_index);
+            if (!dev) return 0;
+            out->available = 1;
+            out->device_count = flux_metal_device_count_impl();
+            out->selected_device = g_selected_device_index;
+            out->unified_memory = dev.hasUnifiedMemory ? 1 : 0;
+            MTLSize max_tg = dev.maxThreadsPerThreadgroup;
+            out->max_threads_per_group = (int64_t)max_tg.width;
+            out->max_threads_dim[0] = (int64_t)max_tg.width;
+            out->max_threads_dim[1] = (int64_t)max_tg.height;
+            out->max_threads_dim[2] = (int64_t)max_tg.depth;
+            out->max_shared_bytes = (int64_t)dev.maxThreadgroupMemoryLength;
+            out->subgroup_size = 32;
+            if (g_pipelines && g_pipelines.count > 0) {
+                id<MTLComputePipelineState> pso = g_pipelines[0];
+                if (pso.threadExecutionWidth > 0) out->subgroup_size = (int64_t)pso.threadExecutionWidth;
+            }
+            out->global_bytes = (int64_t)dev.recommendedMaxWorkingSetSize;
+            out->multiprocessor_count = 0;
+            const char *name = dev.name ? dev.name.UTF8String : "Metal GPU";
+            if (name) {
+                strncpy(out->device_name, name, sizeof(out->device_name) - 1);
+                out->device_name[sizeof(out->device_name) - 1] = '\0';
+            }
+            return 1;
+        }
+    }
+}
+
+static void flux_metal_cleanup(void) {
+    if (sched_gpu_disabled_env()) return;
+    @autoreleasepool {
+        @synchronized ([NSObject class]) {
+            if (!g_device) return;
+            gpu_sync_locked();
+            gpu_discard_cached_buffers_locked();
+            if (g_pending_handles) [g_pending_handles removeAllObjects];
+            g_pending_launches = 0;
+            if (!g_command && g_encoder == nil) return;
+            g_encoder = nil;
+            g_command = nil;
+        }
+    }
+}
+
+static int flux_metal_ops_available(void) {
+    return __flux_gpu_available() != 0 ? 1 : 0;
+}
+
+static void flux_metal_init_binary(const uint8_t *data, uint64_t len, int count) {
+    (void)data; (void)len; (void)count;
+    flux_gpu_fail(@"Metal backend expects MSL source kernels, not binary data");
+}
+
+static const FluxSchedOps flux_metal_sched_ops = {
+    .add_f32 = flux_metal_sched_add_f32,
+    .add_f32_async = flux_metal_sched_add_f32_async,
+    .scale_f32 = flux_metal_sched_scale_f32,
+    .scale_f32_async = flux_metal_sched_scale_f32_async,
+    .stencil_i32 = flux_metal_sched_stencil_i32,
+    .stencil_i32_async = flux_metal_sched_stencil_i32_async,
+    .matmul_f32 = flux_metal_sched_matmul_f32,
+    .matmul_f32_async = flux_metal_sched_matmul_f32_async,
+    .reduce_i32 = flux_metal_sched_reduce_i32,
+    .set_mode = flux_metal_sched_set_mode,
+    .get_mode = flux_metal_sched_get_mode,
+    .available = flux_metal_sched_available,
+    .calibrate = flux_metal_sched_calibrate,
+    .set_memory_budget = flux_metal_sched_set_memory_budget,
+    .memory_pressure = flux_metal_sched_memory_pressure,
+    .set_latency_mode = flux_metal_sched_set_latency_mode,
+    .latency_mode = flux_metal_sched_latency_mode,
+    .last_target = flux_metal_sched_last_target,
+    .last_cpu_elems = flux_metal_sched_last_cpu_elems,
+    .last_gpu_elems = flux_metal_sched_last_gpu_elems,
+    .last_cpu_ns = flux_metal_sched_last_cpu_ns,
+    .last_gpu_ns = flux_metal_sched_last_gpu_ns,
+    .last_sync_ns = flux_metal_sched_last_sync_ns,
+    .last_transfer_bytes = flux_metal_sched_last_transfer_bytes,
+    .stats_reset = flux_metal_sched_stats_reset,
+    .stats_cpu_jobs = flux_metal_sched_stats_cpu_jobs,
+    .stats_gpu_jobs = flux_metal_sched_stats_gpu_jobs,
+    .stats_hybrid_jobs = flux_metal_sched_stats_hybrid_jobs,
+    .stats_skipped_gpu = flux_metal_sched_stats_skipped_gpu,
+    .stats_copies_bytes = flux_metal_sched_stats_copies_bytes,
+    .stats_syncs = flux_metal_sched_stats_syncs,
+    .stats_sync_ns = flux_metal_sched_stats_sync_ns,
+    .cpu_bw_mbps = flux_metal_sched_cpu_bw_mbps,
+    .gpu_bw_mbps = flux_metal_sched_gpu_bw_mbps,
+    .gpu_launch_ns = flux_metal_sched_gpu_launch_ns,
+    .wait = flux_metal_sched_wait,
+    .done = flux_metal_sched_done,
+    .task_target = flux_metal_sched_task_target,
+    .task_gpu_ns = flux_metal_sched_task_gpu_ns,
+};
+
+const FluxGpuBackendOps flux_gpu_backend_metal_ops = {
+    .kind = FLUX_GPU_BACKEND_METAL,
+    .name = "metal",
+    .available = flux_metal_ops_available,
+    .device_count = flux_metal_device_count_impl,
+    .select_device = flux_metal_select_device,
+    .device_index = flux_metal_device_index,
+    .caps = flux_metal_caps,
+    .init_text = flux_metal_gpu_init,
+    .init_binary = flux_metal_init_binary,
+    .alloc = flux_metal_gpu_alloc,
+    .free = flux_metal_gpu_free,
+    .fill_f32 = flux_metal_gpu_fill_f32,
+    .fill_f64 = flux_metal_gpu_fill_f64,
+    .fill_i32 = flux_metal_gpu_fill_i32,
+    .fill_u32 = flux_metal_gpu_fill_u32,
+    .read_f32 = flux_metal_gpu_read_f32,
+    .read_f64 = flux_metal_gpu_read_f64,
+    .read_i32 = flux_metal_gpu_read_i32,
+    .read_u32 = flux_metal_gpu_read_u32,
+    .write_f32 = flux_metal_gpu_write_f32,
+    .write_f64 = flux_metal_gpu_write_f64,
+    .write_i32 = flux_metal_gpu_write_i32,
+    .write_u32 = flux_metal_gpu_write_u32,
+    .launch = flux_metal_gpu_launch,
+    .sync = flux_metal_gpu_sync,
+    .submit = flux_metal_gpu_submit,
+    .future_wait = flux_metal_gpu_future_wait,
+    .future_done = flux_metal_gpu_future_done,
+    .future_gpu_ns = flux_metal_gpu_future_gpu_ns,
+    .last_gpu_ns = flux_metal_gpu_last_gpu_ns,
+    .bytes = flux_metal_gpu_bytes,
+    .cleanup = flux_metal_cleanup,
+    .sched_ops = &flux_metal_sched_ops,
+};

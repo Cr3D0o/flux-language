@@ -228,6 +228,7 @@ impl<'a> Msl<'a> {
 
     fn emit_expr_stmt(&mut self, e: &Expr) -> Result<(), CompileError> {
         match &e.kind {
+            ExprKind::GpuCall { name, .. } if name == "directive" => Ok(()),
             ExprKind::Assign { op, lhs, rhs } => {
                 self.begin_exprs(&[lhs, rhs]);
                 let l = self.emit_lvalue(lhs)?;
@@ -519,6 +520,16 @@ impl<'a> Msl<'a> {
                     Ok("flux_tgid".to_string())
                 } else if name == "group_size" && args.is_empty() {
                     Ok("flux_tpg".to_string())
+                } else if name == "subgroup_size" && args.is_empty() {
+                    Ok("flux_simd_size".to_string())
+                } else if name == "lane_id" && args.is_empty() {
+                    Ok("flux_lane".to_string())
+                } else if (name == "shuffle_i32" || name == "shuffle_f32") && args.len() == 2 {
+                    let v = self.emit_expr(&args[0])?;
+                    let l = self.emit_expr(&args[1])?;
+                    Ok(format!("simd_shuffle({}, ushort({}))", v, l))
+                } else if name == "directive" {
+                    Err(CompileError::new("gpu.directive must be used as a statement", e.span))
                 } else if name == "barrier" && args.is_empty() {
                     Ok("threadgroup_barrier(mem_flags::mem_threadgroup)".to_string())
                 } else if name == "threadgroup" {
@@ -540,6 +551,8 @@ struct KernelScan {
     uses_local_id: bool,
     uses_group_id: bool,
     uses_group_size: bool,
+    uses_lane_id: bool,
+    uses_subgroup_size: bool,
 }
 
 fn scan_expr(e: &Expr, p: &CheckedProgram, scan: &mut KernelScan) {
@@ -549,6 +562,9 @@ fn scan_expr(e: &Expr, p: &CheckedProgram, scan: &mut KernelScan) {
                 "local_id" => scan.uses_local_id = true,
                 "group_id" => scan.uses_group_id = true,
                 "group_size" => scan.uses_group_size = true,
+                "lane_id" => scan.uses_lane_id = true,
+                "subgroup_size" => scan.uses_subgroup_size = true,
+                "directive" => return,
                 _ => {}
             }
             for a in args {
@@ -626,7 +642,10 @@ pub fn generate_msl(checked: &CheckedProgram) -> Result<Option<String>, CompileE
     for (ki, kernel) in checked.kernels.iter().enumerate() {
         let mut scan = KernelScan::default();
         scan_block(&kernel.body, checked, &mut scan);
-        let _ = writeln!(s, "kernel void flux_kernel_{}( ", ki);
+        if let Some(d) = kernel.directives.iter().find(|d| d.name == "metal.max_total_threads_per_threadgroup") {
+            let _ = write!(s, "[[max_total_threads_per_threadgroup({})]] ", d.value);
+        }
+        let _ = writeln!(s, "kernel void flux_kernel_{}(", ki);
         let mut parts: Vec<String> = Vec::new();
         let mut slice_bindings: Vec<(BindingId, Ty)> = Vec::new();
         let mut nbuf = 0usize;
@@ -667,6 +686,12 @@ pub fn generate_msl(checked: &CheckedProgram) -> Result<Option<String>, CompileE
         if scan.uses_group_size {
             parts.push("uint flux_tpg_in [[threads_per_threadgroup]]".to_string());
         }
+        if scan.uses_lane_id {
+            parts.push("uint flux_lane_in [[thread_index_in_simdgroup]]".to_string());
+        }
+        if scan.uses_subgroup_size {
+            parts.push("uint flux_simd_size_in [[threads_per_simdgroup]]".to_string());
+        }
         let _ = writeln!(s, "    {}", parts.join(",\n    "));
         s.push_str(") {\n");
         s.push_str("    const ulong flux_gid = (ulong)flux_gid_in;\n");
@@ -678,6 +703,12 @@ pub fn generate_msl(checked: &CheckedProgram) -> Result<Option<String>, CompileE
         }
         if scan.uses_group_size {
             s.push_str("    const ulong flux_tpg = (ulong)flux_tpg_in;\n");
+        }
+        if scan.uses_lane_id {
+            s.push_str("    const ulong flux_lane = (ulong)flux_lane_in;\n");
+        }
+        if scan.uses_subgroup_size {
+            s.push_str("    const ulong flux_simd_size = (ulong)flux_simd_size_in;\n");
         }
         for p in &kernel.params {
             match &p.ty {

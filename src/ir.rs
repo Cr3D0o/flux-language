@@ -321,8 +321,11 @@ pub struct IrModule {
     pub functions: Vec<IrFunction>,
     pub externs: HashMap<String, ExternFn>,
     pub strings: Vec<Vec<u8>>, // NUL-terminated global string constants
-    pub msl_source: Option<String>,
+    pub gpu_backend: u32,
+    pub gpu_init_data: Option<Vec<u8>>,
+    pub gpu_init_binary: bool,
     pub kernel_count: usize,
+    pub uses_gpu: bool,
     pub opt_stats: Vec<(String, u64)>,
 }
 
@@ -332,8 +335,11 @@ impl IrModule {
             functions: Vec::new(),
             externs: HashMap::new(),
             strings: Vec::new(),
-            msl_source: None,
+            gpu_backend: 0,
+            gpu_init_data: None,
+            gpu_init_binary: false,
             kernel_count: 0,
+            uses_gpu: false,
             opt_stats: Vec::new(),
         }
     }

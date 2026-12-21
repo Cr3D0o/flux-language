@@ -3,6 +3,7 @@ pub mod borrow;
 pub mod consteval;
 pub mod diag;
 pub mod driver;
+pub mod gpu;
 pub mod ir;
 pub mod layout;
 pub mod lexer;

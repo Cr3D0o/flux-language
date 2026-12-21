@@ -4,7 +4,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::diag::CompileError;
-use crate::{llvm, lower, metal, opt, parser, sema};
+use crate::gpu::{self, GpuBackend};
+use crate::{llvm, lower, opt, parser, sema};
 
 static RUNTIME_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libfluxrt.a"));
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -12,8 +13,72 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct CompileOutput {
     pub llvm: String,
     pub msl: Option<String>,
+    pub gpu_backend: GpuBackend,
+    pub gpu_text: Option<String>,
+    pub gpu_spirv: Option<Vec<u8>>,
+    pub gpu_kernel_count: usize,
     pub stats: Vec<(String, u64)>,
     pub function_count: usize,
+}
+
+pub fn resolve_backend(arg: Option<&str>) -> Result<GpuBackend, String> {
+    let raw = match arg {
+        Some(v) => v.to_string(),
+        None => std::env::var("FLUX_GPU_BACKEND")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "auto".into()),
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "auto" {
+        Ok(GpuBackend::host_default())
+    } else {
+        GpuBackend::parse(&lower).ok_or_else(|| {
+            format!("unknown GPU backend '{raw}' (expected auto, metal, cuda, vulkan, or rocm)")
+        })
+    }
+}
+
+/// Resolves the CLI backend argument, honouring `FLUX_GPU_BACKEND` and
+/// inferring the backend from `--emit-*` when no backend was given explicitly.
+pub fn resolve_backend_with_emit(
+    arg: Option<&str>,
+    emit_msl: bool,
+    emit_cuda: bool,
+    emit_hip: bool,
+    emit_spirv: bool,
+) -> Result<Option<String>, String> {
+    let _ = resolve_backend(arg)?;
+    let env_explicit = std::env::var("FLUX_GPU_BACKEND")
+        .ok()
+        .map(|v| {
+            let t = v.trim().to_ascii_lowercase();
+            !t.is_empty() && t != "auto"
+        })
+        .unwrap_or(false);
+    if arg.is_some() || env_explicit {
+        return Ok(arg.map(|s| s.to_string()));
+    }
+    let mut hints: Vec<&str> = Vec::new();
+    if emit_msl {
+        hints.push("metal");
+    }
+    if emit_cuda {
+        hints.push("cuda");
+    }
+    if emit_hip {
+        hints.push("rocm");
+    }
+    if emit_spirv {
+        hints.push("vulkan");
+    }
+    if hints.len() > 1 {
+        return Err(format!(
+            "conflicting --emit-* options select multiple GPU backends: {}",
+            hints.join(", ")
+        ));
+    }
+    Ok(hints.first().map(|s| s.to_string()))
 }
 
 pub fn host_triple() -> &'static str {
@@ -36,10 +101,29 @@ pub fn host_triple() -> &'static str {
 }
 
 pub fn compile_source(src: &str, opt_level: u32) -> Result<CompileOutput, CompileError> {
+    compile_source_with_backend(src, opt_level, GpuBackend::host_default())
+}
+
+pub fn compile_source_with_backend(src: &str, opt_level: u32, backend: GpuBackend) -> Result<CompileOutput, CompileError> {
     let program = parser::parse_program(src)?;
     let checked = sema::check_program(&program)?;
-    let msl = metal::generate_msl(&checked)?;
-    let mut module = lower::lower_program(&checked, msl.clone())?;
+    let gpu_program = gpu::compile(&checked, backend)?;
+    let msl = if backend == GpuBackend::Metal {
+        gpu_program.artifact.as_ref().and_then(|a| a.as_text()).map(str::to_string)
+    } else {
+        None
+    };
+    let gpu_text = if backend != GpuBackend::Metal {
+        gpu_program.artifact.as_ref().and_then(|a| a.as_text()).map(str::to_string)
+    } else {
+        None
+    };
+    let gpu_spirv = gpu_program.artifact.as_ref().and_then(|a| match a {
+        gpu::GpuArtifact::Spirv(bytes) => Some(bytes.clone()),
+        _ => None,
+    });
+    let gpu_kernel_count = checked.kernels.len();
+    let mut module = lower::lower_program(&checked, gpu_program)?;
     opt::optimize_module(&mut module, opt_level);
     opt::check_module(&module).map_err(|m| CompileError::new(format!("internal verifier error: {m}"), crate::diag::Span::default()))?;
     let llvm = llvm::emit_llvm(&module, host_triple());
@@ -50,6 +134,10 @@ pub fn compile_source(src: &str, opt_level: u32) -> Result<CompileOutput, Compil
     Ok(CompileOutput {
         llvm,
         msl,
+        gpu_backend: backend,
+        gpu_text,
+        gpu_spirv,
+        gpu_kernel_count,
         stats,
         function_count: module.functions.len(),
     })
@@ -123,7 +211,7 @@ fn link_with_flags(
     #[cfg(not(target_os = "macos"))]
     {
         cmd.arg("-Wl,--gc-sections");
-        cmd.args(["-lm", "-lpthread"]);
+        cmd.args(["-lm", "-lpthread", "-ldl"]);
     }
     cmd.output().map_err(|e| format!("failed to start clang: {e}"))
 }
@@ -160,6 +248,10 @@ pub struct BuildFlags {
     pub opt_level: u32,
     pub emit_llvm: bool,
     pub emit_msl: bool,
+    pub emit_cuda: bool,
+    pub emit_hip: bool,
+    pub emit_spirv: Option<PathBuf>,
+    pub gpu_backend: Option<String>,
     pub stats: bool,
     pub quiet: bool,
 }
@@ -331,8 +423,9 @@ fn store_cache(key: u64, out: &Path) {
 }
 
 pub fn build_file(path: &Path, out: &Path, flags: &BuildFlags) -> Result<(), String> {
+    let backend = resolve_backend(flags.gpu_backend.as_deref())?;
     let src = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let output = match compile_source(&src, flags.opt_level) {
+    let output = match compile_source_with_backend(&src, flags.opt_level, backend) {
         Ok(o) => o,
         Err(e) => {
             report_compile_error(path, &e);
@@ -345,6 +438,33 @@ pub fn build_file(path: &Path, out: &Path, flags: &BuildFlags) -> Result<(), Str
     if flags.emit_msl {
         if let Some(m) = &output.msl {
             print!("{m}");
+        } else if output.gpu_kernel_count > 0 {
+            return Err(format!("--emit-msl requires the metal backend (selected {})", output.gpu_backend.name()));
+        }
+    }
+    if flags.emit_cuda {
+        if output.gpu_backend == GpuBackend::Cuda {
+            if let Some(src) = &output.gpu_text {
+                print!("{src}");
+            }
+        } else if output.gpu_kernel_count > 0 {
+            return Err(format!("--emit-cuda requires the cuda backend (selected {})", output.gpu_backend.name()));
+        }
+    }
+    if flags.emit_hip {
+        if output.gpu_backend == GpuBackend::Rocm {
+            if let Some(src) = &output.gpu_text {
+                print!("{src}");
+            }
+        } else if output.gpu_kernel_count > 0 {
+            return Err(format!("--emit-hip requires the rocm backend (selected {})", output.gpu_backend.name()));
+        }
+    }
+    if let Some(spirv_path) = &flags.emit_spirv {
+        if let Some(bytes) = &output.gpu_spirv {
+            fs::write(spirv_path, bytes).map_err(|e| format!("cannot write SPIR-V to {}: {e}", spirv_path.display()))?;
+        } else {
+            return Err(format!("--emit-spirv requires the vulkan backend and at least one GPU kernel (selected {})", output.gpu_backend.name()));
         }
     }
     if flags.stats {
@@ -354,7 +474,9 @@ pub fn build_file(path: &Path, out: &Path, flags: &BuildFlags) -> Result<(), Str
         }
         eprintln!("  functions emitted: {}", output.function_count);
     }
-    let uses_gpu = output.msl.is_some()
+    let uses_gpu = output.gpu_kernel_count > 0
+        || output.gpu_text.is_some()
+        || output.gpu_spirv.is_some()
         || output.llvm.contains("__flux_gpu_")
         || output.llvm.contains("__flux_sched_");
     let cache_key = build_cache_key(&output.llvm, flags.opt_level, uses_gpu);
@@ -369,10 +491,15 @@ pub fn build_file(path: &Path, out: &Path, flags: &BuildFlags) -> Result<(), Str
 }
 
 pub fn check_file(path: &Path, opt_level: u32) -> Result<(), String> {
+    check_file_with_backend(path, opt_level, None)
+}
+
+pub fn check_file_with_backend(path: &Path, opt_level: u32, backend_arg: Option<&str>) -> Result<(), String> {
+    let backend = resolve_backend(backend_arg)?;
     let src = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    match compile_source(&src, opt_level) {
+    match compile_source_with_backend(&src, opt_level, backend) {
         Ok(o) => {
-            eprintln!("ok: {} ({} functions, {} GPU kernels)", path.display(), o.function_count, o.msl.as_ref().map(|m| m.matches("kernel void").count()).unwrap_or(0));
+            eprintln!("ok: {} ({} functions, {} GPU kernels)", path.display(), o.function_count, o.gpu_kernel_count);
             Ok(())
         }
         Err(e) => {
@@ -383,8 +510,19 @@ pub fn check_file(path: &Path, opt_level: u32) -> Result<(), String> {
 }
 
 pub fn run_file(path: &Path, program_args: &[String], opt_level: u32, stats: bool) -> Result<i32, String> {
+    run_file_with_backend(path, program_args, opt_level, stats, None)
+}
+
+pub fn run_file_with_backend(
+    path: &Path,
+    program_args: &[String],
+    opt_level: u32,
+    stats: bool,
+    backend_arg: Option<&str>,
+) -> Result<i32, String> {
+    let backend = resolve_backend(backend_arg)?;
     let src = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let output = match compile_source(&src, opt_level) {
+    let output = match compile_source_with_backend(&src, opt_level, backend) {
         Ok(o) => o,
         Err(e) => {
             report_compile_error(path, &e);
@@ -400,7 +538,9 @@ pub fn run_file(path: &Path, program_args: &[String], opt_level: u32, stats: boo
     }
     let dir = temp_dir()?;
     let exe = dir.join("program");
-    let uses_gpu = output.msl.is_some()
+    let uses_gpu = output.gpu_kernel_count > 0
+        || output.gpu_text.is_some()
+        || output.gpu_spirv.is_some()
         || output.llvm.contains("__flux_gpu_")
         || output.llvm.contains("__flux_sched_");
     link_llvm_to_binary(&output.llvm, &exe, opt_level, uses_gpu)?;

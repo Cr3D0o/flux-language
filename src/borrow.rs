@@ -478,7 +478,12 @@ impl<'a> BorrowChecker<'a> {
             GpuBuiltin::Alloc | GpuBuiltin::Sync | GpuBuiltin::Available | GpuBuiltin::ThreadId
             | GpuBuiltin::LocalId | GpuBuiltin::GroupId | GpuBuiltin::GroupSize | GpuBuiltin::Barrier
             | GpuBuiltin::Threadgroup | GpuBuiltin::LastGpuNs | GpuBuiltin::Submit
-            | GpuBuiltin::Wait | GpuBuiltin::Done | GpuBuiltin::FutureGpuNs => {
+            | GpuBuiltin::Wait | GpuBuiltin::Done | GpuBuiltin::FutureGpuNs
+            | GpuBuiltin::Directive | GpuBuiltin::Backend | GpuBuiltin::DeviceCount
+            | GpuBuiltin::SelectDevice | GpuBuiltin::DeviceIndex | GpuBuiltin::CapUnifiedMemory
+            | GpuBuiltin::CapMaxThreads | GpuBuiltin::CapSharedBytes | GpuBuiltin::CapSubgroupSize
+            | GpuBuiltin::CapGlobalBytes | GpuBuiltin::Cleanup | GpuBuiltin::LaneId
+            | GpuBuiltin::SubgroupSize | GpuBuiltin::ShuffleI32 | GpuBuiltin::ShuffleF32 => {
                 for a in args {
                     self.check_expr(a, Mode::Value, state, report, fn_name)?;
                 }

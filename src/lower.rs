@@ -8,6 +8,7 @@ use crate::ir::{
     UnOp as IrUnOp, Val,
 };
 use crate::layout::{align_of, field_offset, is_aggregate, layout, needs_drop, size_of};
+use crate::gpu::GpuProgram;
 use crate::sema::*;
 
 #[derive(Clone, Debug)]
@@ -65,10 +66,19 @@ struct BlockOutcome {
     terminated: bool,
 }
 
-pub fn lower_program(checked: &CheckedProgram, msl_source: Option<String>) -> Result<IrModule, CompileError> {
+pub fn lower_program(checked: &CheckedProgram, gpu: GpuProgram) -> Result<IrModule, CompileError> {
     let mut module = IrModule::new();
-    module.msl_source = msl_source;
+    module.gpu_backend = gpu.backend.id();
     module.kernel_count = checked.kernels.len();
+    if let Some(artifact) = gpu.artifact {
+        module.gpu_init_binary = artifact.is_binary();
+        module.gpu_init_data = Some(artifact.bytes());
+    }
+    module.uses_gpu = checked
+        .call_info
+        .values()
+        .any(|ci| matches!(ci.kind, CallKind::Gpu(_) | CallKind::Sched(_)))
+        || checked.kernels.len() > 0;
     let mut outlines: Vec<PendingOutline> = Vec::new();
     for idx in 0..checked.functions.len() {
         if checked.functions[idx].body.is_some() {
@@ -2095,6 +2105,50 @@ impl<'a> FnLower<'a> {
                 let v = self.extern_call("__flux_gpu_last_gpu_ns", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
                 Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
             }
+            GpuBuiltin::Backend => {
+                let v = self.extern_call("__flux_gpu_backend_id", vec![], IrTy::I32, vec![], IrTy::I32).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I32))
+            }
+            GpuBuiltin::DeviceCount => {
+                let v = self.extern_call("__flux_gpu_device_count", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            GpuBuiltin::DeviceIndex => {
+                let v = self.extern_call("__flux_gpu_device_index", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            GpuBuiltin::SelectDevice => {
+                let (iv, ity) = self.lower_scalar(&args[0])?;
+                let i64v = self.coerce_int(iv, ity, IrTy::I64);
+                let v = self.extern_call("__flux_gpu_select_device", vec![IrTy::I64], IrTy::I32, vec![i64v], IrTy::I32).unwrap();
+                let b = self.cmp(CmpOp::Ne, Operand::Val(v), Operand::int(0), IrTy::I32);
+                Ok(Value::Scalar(b, IrTy::Bool))
+            }
+            GpuBuiltin::CapUnifiedMemory => {
+                let v = self.extern_call("__flux_gpu_cap_unified_memory", vec![], IrTy::I32, vec![], IrTy::I32).unwrap();
+                let b = self.cmp(CmpOp::Ne, Operand::Val(v), Operand::int(0), IrTy::I32);
+                Ok(Value::Scalar(b, IrTy::Bool))
+            }
+            GpuBuiltin::CapMaxThreads => {
+                let v = self.extern_call("__flux_gpu_cap_max_threads", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            GpuBuiltin::CapSharedBytes => {
+                let v = self.extern_call("__flux_gpu_cap_shared_bytes", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            GpuBuiltin::CapSubgroupSize => {
+                let v = self.extern_call("__flux_gpu_cap_subgroup_size", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            GpuBuiltin::CapGlobalBytes => {
+                let v = self.extern_call("__flux_gpu_cap_global_bytes", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
+                Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
+            }
+            GpuBuiltin::Cleanup => {
+                self.extern_call("__flux_gpu_cleanup", vec![], IrTy::Unit, vec![], IrTy::Unit);
+                Ok(Value::Unit)
+            }
             GpuBuiltin::Submit => {
                 let v = self.extern_call("__flux_gpu_submit", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
                 Ok(Value::Scalar(Operand::Val(v), IrTy::I64))
@@ -2180,7 +2234,8 @@ impl<'a> FnLower<'a> {
                 }
             }
             GpuBuiltin::ThreadId | GpuBuiltin::LocalId | GpuBuiltin::GroupId | GpuBuiltin::GroupSize
-            | GpuBuiltin::Barrier | GpuBuiltin::Threadgroup => {
+            | GpuBuiltin::Barrier | GpuBuiltin::Threadgroup | GpuBuiltin::Directive
+            | GpuBuiltin::LaneId | GpuBuiltin::SubgroupSize | GpuBuiltin::ShuffleI32 | GpuBuiltin::ShuffleF32 => {
                 Err(CompileError::new("internal error: gpu kernel builtin in host code", e.span))
             }
         }
@@ -2581,19 +2636,49 @@ fn lower_function(checked: &CheckedProgram, fn_idx: usize, module: &mut IrModule
             fl.binding_locs.insert(*bid, BindingLoc { ptr: slot, ty: pty.clone(), flag: None, mutable: false });
         }
     }
-    if fl.is_main && fl.module.kernel_count > 0 {
-        if let Some(src) = fl.module.msl_source.clone() {
-            let mut bytes = src.as_bytes().to_vec();
-            bytes.push(0);
-            let g = fl.module.add_string(&bytes);
-            let kc = fl.module.kernel_count;
-            fl.decl_runtime("__flux_gpu_init", vec![IrTy::Ptr, IrTy::I32], IrTy::Unit);
-            fl.emit(Inst::Call {
-                dst: None,
-                callee: "__flux_gpu_init".into(),
-                args: vec![Operand::Const(Const::GlobalPtr(g)), Operand::int(kc as i128)],
-                ret: IrTy::Unit,
-            });
+    if fl.is_main && (fl.module.kernel_count > 0 || fl.module.uses_gpu) {
+        fl.decl_runtime("__flux_gpu_set_backend", vec![IrTy::I32], IrTy::Unit);
+        fl.emit(Inst::Call {
+            dst: None,
+            callee: "__flux_gpu_set_backend".into(),
+            args: vec![Operand::int(fl.module.gpu_backend as i128)],
+            ret: IrTy::Unit,
+        });
+        if fl.module.kernel_count > 0 {
+            if let Some(data) = fl.module.gpu_init_data.clone() {
+                let kc = fl.module.kernel_count;
+                let backend = fl.module.gpu_backend;
+                if fl.module.gpu_init_binary {
+                    let g = fl.module.add_string(&data);
+                    fl.decl_runtime("__flux_gpu_init_binary", vec![IrTy::I32, IrTy::Ptr, IrTy::I64, IrTy::I32], IrTy::Unit);
+                    fl.emit(Inst::Call {
+                        dst: None,
+                        callee: "__flux_gpu_init_binary".into(),
+                        args: vec![
+                            Operand::int(backend as i128),
+                            Operand::Const(Const::GlobalPtr(g)),
+                            Operand::int(data.len() as i128),
+                            Operand::int(kc as i128),
+                        ],
+                        ret: IrTy::Unit,
+                    });
+                } else {
+                    let mut bytes = data;
+                    bytes.push(0);
+                    let g = fl.module.add_string(&bytes);
+                    fl.decl_runtime("__flux_gpu_init_text", vec![IrTy::I32, IrTy::Ptr, IrTy::I32], IrTy::Unit);
+                    fl.emit(Inst::Call {
+                        dst: None,
+                        callee: "__flux_gpu_init_text".into(),
+                        args: vec![
+                            Operand::int(backend as i128),
+                            Operand::Const(Const::GlobalPtr(g)),
+                            Operand::int(kc as i128),
+                        ],
+                        ret: IrTy::Unit,
+                    });
+                }
+            }
         }
     }
     fl.cleanup_scopes.push(Vec::new()); // function body scope
