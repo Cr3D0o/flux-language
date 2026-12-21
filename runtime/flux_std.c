@@ -1530,16 +1530,45 @@ float __flux_sum_f32(const void *data, uint64_t len) {
 
 double __flux_mean_f64(const void *data, uint64_t len) {
     if (len == 0) __flux_panic("mean of empty collection");
-    return __flux_sum_f64(data, len) / (double)len;
+    const double *x = as_c_f64(data);
+    double scale = 0.0;
+    for (uint64_t i = 0; i < len; i++) {
+        double v = x[i];
+        double a = fabs(v);
+        if (isnan(a)) return v;
+        if (a > scale) scale = a;
+    }
+    if (scale == 0.0) return 0.0;
+    if (isinf(scale)) {
+        int has_pos = 0, has_neg = 0;
+        for (uint64_t i = 0; i < len; i++) {
+            if (isinf(x[i])) {
+                if (x[i] > 0.0) has_pos = 1;
+                else has_neg = 1;
+            }
+        }
+        if (has_pos && has_neg) return NAN;
+        return has_pos ? INFINITY : -INFINITY;
+    }
+    double acc = 0.0;
+    for (uint64_t i = 0; i < len; i++) acc += x[i] / scale;
+    return (acc / (double)len) * scale;
 }
 
 double __flux_variance_f64(const void *data, uint64_t len) {
     if (len == 0) __flux_panic("variance of empty collection");
     const double *x = as_c_f64(data);
-    double mean = __flux_sum_f64(data, len) / (double)len;
+    /* Center deviations on the first element so a large common offset does
+       not erase the small differences; each deviation is scaled before it is
+       summed to reduce overflow. */
+    double x0 = x[0];
+    double mean_dev = 0.0;
+    for (uint64_t i = 0; i < len; i++) {
+        mean_dev += (x[i] - x0) / (double)len;
+    }
     double acc = 0.0;
     for (uint64_t i = 0; i < len; i++) {
-        double d = x[i] - mean;
+        double d = (x[i] - x0) - mean_dev;
         acc += d * d;
     }
     return acc / (double)len;
@@ -1583,37 +1612,44 @@ typedef struct ParReduceF64Ctx {
     const double *a;
     const double *b;
     double *parts;
+    uint64_t len;
     uint64_t chunk;
     int mode;
 } ParReduceF64Ctx;
 
-static void par_reduce_f64_chunk(void *vctx, uint64_t lo, uint64_t hi) {
+/* Each callback works on whole fixed-size chunk indices, so the number of
+   chunks and their boundaries do not depend on the worker count. */
+static void par_reduce_f64_chunks(void *vctx, uint64_t clo, uint64_t chi) {
     ParReduceF64Ctx *c = (ParReduceF64Ctx *)vctx;
-    double acc;
-    if (c->mode == PRED_MIN) acc = INFINITY;
-    else if (c->mode == PRED_MAX) acc = -INFINITY;
-    else acc = 0.0;
-    if (c->mode == PRED_SUM) {
-        for (uint64_t i = lo; i < hi; i++) acc += c->a[i];
-    } else if (c->mode == PRED_DOT) {
-        for (uint64_t i = lo; i < hi; i++) acc += c->a[i] * c->b[i];
-    } else if (c->mode == PRED_MIN) {
-        for (uint64_t i = lo; i < hi; i++) {
-            double v = c->a[i];
-            if (isnan(v)) acc = NAN;
-            else if (isnan(acc)) continue;
-            else if (v < acc) acc = v;
+    for (uint64_t ci = clo; ci < chi; ci++) {
+        uint64_t lo = ci * c->chunk;
+        uint64_t hi = lo + c->chunk;
+        if (hi > c->len) hi = c->len;
+        double acc;
+        if (c->mode == PRED_MIN) acc = INFINITY;
+        else if (c->mode == PRED_MAX) acc = -INFINITY;
+        else acc = 0.0;
+        if (c->mode == PRED_SUM) {
+            for (uint64_t i = lo; i < hi; i++) acc += c->a[i];
+        } else if (c->mode == PRED_DOT) {
+            for (uint64_t i = lo; i < hi; i++) acc += c->a[i] * c->b[i];
+        } else if (c->mode == PRED_MIN) {
+            for (uint64_t i = lo; i < hi; i++) {
+                double v = c->a[i];
+                if (isnan(v)) acc = NAN;
+                else if (isnan(acc)) continue;
+                else if (v < acc) acc = v;
+            }
+        } else {
+            for (uint64_t i = lo; i < hi; i++) {
+                double v = c->a[i];
+                if (isnan(v)) acc = NAN;
+                else if (isnan(acc)) continue;
+                else if (v > acc) acc = v;
+            }
         }
-    } else {
-        for (uint64_t i = lo; i < hi; i++) {
-            double v = c->a[i];
-            if (isnan(v)) acc = NAN;
-            else if (isnan(acc)) continue;
-            else if (v > acc) acc = v;
-        }
+        c->parts[ci] = acc;
     }
-    uint64_t idx = lo / c->chunk;
-    c->parts[idx] = acc;
 }
 
 static double par_reduce_f64_impl(const void *a, uint64_t alen, const void *b, uint64_t blen, int mode) {
@@ -1631,8 +1667,8 @@ static double par_reduce_f64_impl(const void *a, uint64_t alen, const void *b, u
     uint64_t nchunks = len / chunk + (len % chunk != 0);
     double *parts = (double *)std_alloc((size_t)(nchunks * sizeof(double)));
     for (uint64_t i = 0; i < nchunks; i++) parts[i] = init;
-    ParReduceF64Ctx ctx = { as_c_f64(a), b ? as_c_f64(b) : NULL, parts, chunk, mode };
-    __flux_rt_parallel_for(len, chunk, par_reduce_f64_chunk, &ctx);
+    ParReduceF64Ctx ctx = { as_c_f64(a), b ? as_c_f64(b) : NULL, parts, len, chunk, mode };
+    __flux_rt_parallel_for(nchunks, 1, par_reduce_f64_chunks, &ctx);
     double acc = init;
     for (uint64_t i = 0; i < nchunks; i++) {
         double p = parts[i];
@@ -1652,20 +1688,25 @@ typedef struct ParReduceF32Ctx {
     const float *a;
     const float *b;
     float *parts;
+    uint64_t len;
     uint64_t chunk;
     int mode;
 } ParReduceF32Ctx;
 
-static void par_reduce_f32_chunk(void *vctx, uint64_t lo, uint64_t hi) {
+static void par_reduce_f32_chunks(void *vctx, uint64_t clo, uint64_t chi) {
     ParReduceF32Ctx *c = (ParReduceF32Ctx *)vctx;
-    float acc = 0.0f;
-    if (c->mode == PRED_SUM) {
-        for (uint64_t i = lo; i < hi; i++) acc += c->a[i];
-    } else {
-        for (uint64_t i = lo; i < hi; i++) acc += c->a[i] * c->b[i];
+    for (uint64_t ci = clo; ci < chi; ci++) {
+        uint64_t lo = ci * c->chunk;
+        uint64_t hi = lo + c->chunk;
+        if (hi > c->len) hi = c->len;
+        float acc = 0.0f;
+        if (c->mode == PRED_SUM) {
+            for (uint64_t i = lo; i < hi; i++) acc += c->a[i];
+        } else {
+            for (uint64_t i = lo; i < hi; i++) acc += c->a[i] * c->b[i];
+        }
+        c->parts[ci] = acc;
     }
-    uint64_t idx = lo / c->chunk;
-    c->parts[idx] = acc;
 }
 
 static float par_reduce_f32_impl(const void *a, uint64_t alen, const void *b, uint64_t blen, int dot) {
@@ -1675,8 +1716,8 @@ static float par_reduce_f32_impl(const void *a, uint64_t alen, const void *b, ui
     uint64_t nchunks = alen / chunk + (alen % chunk != 0);
     float *parts = (float *)std_alloc((size_t)(nchunks * sizeof(float)));
     for (uint64_t i = 0; i < nchunks; i++) parts[i] = 0.0f;
-    ParReduceF32Ctx ctx = { as_c_f32(a), b ? as_c_f32(b) : NULL, parts, chunk, dot ? PRED_DOT : PRED_SUM };
-    __flux_rt_parallel_for(alen, chunk, par_reduce_f32_chunk, &ctx);
+    ParReduceF32Ctx ctx = { as_c_f32(a), b ? as_c_f32(b) : NULL, parts, alen, chunk, dot ? PRED_DOT : PRED_SUM };
+    __flux_rt_parallel_for(nchunks, 1, par_reduce_f32_chunks, &ctx);
     float acc = 0.0f;
     for (uint64_t i = 0; i < nchunks; i++) acc += parts[i];
     std_free(parts);

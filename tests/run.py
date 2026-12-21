@@ -201,6 +201,8 @@ def main():
         ("stdlib_collections.flux", "251\ntrue\n84\n167\ntrue\n0\ntrue\n137\n9316\n102476\n137\n137\n0\ntrue\n38\n-1\n2\n2\n4\n4\n3\n98\n2\nscope-dropped\n3\n3\n-1\ntrue\n2\n0\n2\n2\nuno\ntwo\nnone\ntwo\nnone\n1\n2\n30\n20\ntrue\n20\nfalse\n2\ntrue\ntrue\ntrue\nfalse\n1\n181\n16290\n90\ntrue\ntrue\ntrue\n50\n119\n49\n100\n20\n190\n50\n119\n100\n20\n49\n925\n25\ntrue\n42\n43\n44\n45\n9\n9\n27\n20\n190\n27\n20\n109\n1521\n777\n8\n-50\ntrue\n73\n123\n124\n-1.25\n-1.25\n0\n3.5\n1\n9223372036854775808\n18446744073709551615\n150\n149\n148\n8760\n70\n69\n68\n5\n6\n0\n79\n80\ntrue\na\nc\nb\n!\n0\n300\n0\n7\n249\n45\n257\n0\n257\ntrue"),
         ("stdlib_algorithms.flux", "true\n-8\n-2\n17\n7\n1\n2\n3\n9\n1\n2\n9\n0\n1\n42\n18446744073709551615\n-100\n-1\n7\n2\n2\n9\n-2\n-0\n3.5\n-1\n0\n-0\n2\n4\nNaN\ntrue\n-3\ntrue\n-2.5\n1.5\ntrue\n-48\n48\n0\n5\n3\n-1\n-1\n-1\n-1\ntrue\n2\n-1\ntrue\n5\n5\n1\n2\n3\n1\n5\n0\n1\n4\n4\ntrue\ntrue\ntrue\n10\n90\n80\n8\n999\n9\n888\n999\n0\n10\n10\n7\n3\n30\n3\ntrue\ntrue\n-7\n5\ntrue\ntrue\ntrue\ntrue\n11\nhello world\n0\ntrue\ntrue\n1\ntrue\nx\n9\n49\n57\n3421780262\n0\n0\n0\n10\n3\n97\n4\n98\n20\ntrue\n6\n255\n255\n90\n600\ntrue\n2840928002\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue"),
         ("stdlib_numeric.flux", "36\n4.5\n5.25\n2.29128784747792\n1\n8\n120\n7.5\n6\n42.5\n42.5\n0\n0\n42.5\n42.5\n2.75\n0.6875\n-2.5\n4\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n24994.75\n62497.375\ntrue\n68744.53125\n-1.5\n2.5\n175000\n175000\ntrue\n175000\n175000\ntrue\n875000\n36\n120\n1\n8\ntrue\n5.25\n7\n5.5\n-10\ntrue\n2.28125\n1.6875\ntrue\n5.25\n7"),
+        ("stdlib_par_determinism.flux", "24994.75\n68744.53125\n-1.5\n2.5\n12498.625\n16014.20703125"),
+        ("stdlib_numeric_accuracy.flux", "1e+308\n0\n-1e+308\n1\n1\ntrue\ninf"),
     )
     for name, expected in runtime_expected:
         r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
@@ -209,6 +211,23 @@ def main():
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:500])
+    # Parallel reductions must be identical for every worker count, including
+    # the sequential fallback path used with one worker.
+    par_file = ROOT / "tests" / "runtime" / "stdlib_par_determinism.flux"
+    par_expected = "24994.75\n68744.53125\n-1.5\n2.5\n12498.625\n16014.20703125"
+    par_ok = True
+    par_details = []
+    for workers in ("1", "2", "4", "8"):
+        env = dict(os.environ)
+        env["FLUX_THREADS"] = workers
+        r = run([str(FLUXC), "run", str(par_file)], env=env)
+        if r.returncode != 0 or r.stdout.strip() != par_expected:
+            par_ok = False
+            par_details.append((workers, r.returncode, r.stdout[:200], r.stderr[:300]))
+    print(f"{'PASS' if par_ok else 'FAIL'} runtime stdlib parallel reductions deterministic across worker counts")
+    if not par_ok:
+        failures += 1
+        print("  ", par_details)
     # Auto-parallel loops must also work through collection reference parameters.
     ref_file = ROOT / "tests" / "runtime" / "concurrency_ref_params.flux"
     r = run([str(FLUXC), "run", str(ref_file), "--stats"])

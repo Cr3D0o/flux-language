@@ -560,37 +560,37 @@ In that run FLUX Metal `fused` wall was 16.38 ms vs unfused 32.47 ms (1.97×); n
 
 ### Method and workload definitions
 
-The Part 8 suite is `benchmarks/stdlib/run.py`; it replaces `@N@` in 24 sources under `benchmarks/stdlib/{flux,rust,c,cpp}/`, compiles all 72 variants (6 workloads × 4 languages × 3 sizes), enforces identical printed outputs, verifies the CRC32 checksum, and writes raw data (medians, min/max, CPU%, peak RSS, allocation/copy counters, compile time, compiler RSS, binary size, disassembly counts, throughput) to [benchmarks/results/part8.json](../benchmarks/results/part8.json). Run it with `python3 -u benchmarks/stdlib/run.py`. FLUX was built with `fluxc build` (default `--opt 2`, own passes + `clang -O2 -mcpu=native -Wl,-dead_strip`); Rust with `rustc -O`; C with `clang -O2 -pthread -lm`; C++ with `clang++ -O2 -std=c++17 -pthread -lm`. Each number is the median of 5 process wall-clock runs after one warm-up. Peak RSS is `/usr/bin/time -l`; allocation and copy statistics are a separate one-shot run under the macOS interposer; compile time is one native build excluding `cargo build --release`.
+The Part 8 suite is `benchmarks/stdlib/run.py`; it replaces `@N@` in 24 sources under `benchmarks/stdlib/{flux,rust,c,cpp}/`, compiles all 72 variants (6 workloads × 4 languages × 3 sizes), enforces identical printed outputs, verifies the CRC32 checksum, and writes raw data (medians, min/max, CPU%, peak RSS, allocation/copy counters, compile time, compiler RSS, binary size, disassembly counts, throughput) to [benchmarks/results/part8.json](../benchmarks/results/part8.json). Run it with `python3 -u benchmarks/stdlib/run.py`. FLUX was built with `fluxc build` (default `--opt 2`, own passes + `clang -O2 -mcpu=native -Wl,-dead_strip`); Rust with `rustc -O`; C with `clang -O2 -pthread -lm`; C++ with `clang++ -O2 -std=c++17 -pthread -lm`. Each number is the median of 5 process wall-clock runs after one warm-up. Peak RSS is `/usr/bin/time -l`; allocation and copy statistics are a separate one-shot run under the macOS interposer; compile time is one native build excluding `cargo build --release`. The machine is shared: this final run landed on a noisier period than an earlier Part 8 run (for example large hashmap FLUX 60.28 ms then vs 71.17 ms now, large matmul 5.62 vs 3.48 ms), so compare languages within one table and do not treat 10–30% differences as stable.
 
 - `hashmap_i64`: insert 1,000,000 (large) generated i64 keys, look up all keys, and remove a deterministic subset. FLUX uses `HashMap<i64,i64>` (entry-interleaved open addressing, one table allocation, ≤75% load, backward-shift deletion); Rust `std::collections::HashMap` (SipHash default; hashbrown allocates smaller tables); C a packed open-addressing table with tombstones; C++ `std::unordered_map` (per-node allocations).
-- `sort_i64`: fill a `Vec<i64>` with pseudo-random values in `0..2^20`, stable `sort`, check ordered result and checksum. FLUX uses 16-element insertion blocks plus bottom-up ping-pong merge; Rust uses stable `slice::sort`; C uses libc `qsort`; C++ uses `std::sort` (unstable). The comparison is therefore conservative: C++'s unstable sort is faster by design, while FLUX `sort_unstable` is tested separately but not benchmarked here.
+- `sort_i64`: fill a `Vec<i64>` with pseudo-random values in `0..2^20`, stable `sort`, check ordered result and checksum. FLUX uses 16-element insertion blocks plus bottom-up ping-pong merge; Rust uses stable `slice::sort`; C uses libc `qsort`; C++ uses `std::sort` (unstable). FLUX `sort_unstable` is tested separately but not benchmarked here.
 - `deque_i64`: push_back n values, pop_front n/2, push_front n/2, pop both ends, drain; verifies order/checksum. FLUX uses a power-of-two ring that grows with in-place `realloc` when the live range is linear and linearises on wrapped growth; Rust `VecDeque`; C a hand-written ring; C++ `std::deque`.
-- `bytes_rle`: build n bytes into `Bytes`, RLE encode, decode, verify equality, and compute CRC32. FLUX uses `Bytes` + `rle_encode`/`rle_decode`/`crc32`; Rust `Vec<u8>` + manual RLE/CRC32; C/C++ `std::vector<uint8_t>`/`malloc` equivalents.
-- `par_sum_f64`: fill two `f64` arrays of n elements, then compute sum and dot product with 4 threads. FLUX uses the persistent worker pool via `par_sum_f64`/`par_dot_f64` with deterministic 16,384-element chunks; Rust `std::thread::scope` with 4 workers; C 4 pthreads; C++ 4 `std::thread` workers. Throughput counts 24 bytes read per element (sum + dot); small n includes pool/thread startup, so absolute times are not pure bandwidth.
+- `bytes_rle`: build n bytes into `Bytes`, RLE encode, decode, verify equality, and compute CRC32. FLUX uses `Bytes` + `rle_encode`/`rle_decode`/`crc32`; Rust `Vec<u8>` + manual RLE/CRC32; C/C++ equivalent byte buffers.
+- `par_sum_f64`: fill two `f64` arrays of n elements, then compute sum and dot product with 4 threads. FLUX uses the persistent worker pool via `par_sum_f64`/`par_dot_f64` with deterministic 16,384-element chunks; Rust `std::thread::scope` with 4 workers; C 4 pthreads; C++ 4 `std::thread` workers. Throughput counts 24 bytes read per element (sum + dot); small n includes pool/thread startup.
 - `matmul_f32`: naive flat i-k-j `f32` n×n matrix multiply (`2*n^3` floating-point operations), printing rounded results. FLUX uses `matmul_f32`, which divides rows across the runtime worker pool; Rust/C/C++ are single-threaded naive loops. This is an explicit CPU parallel implementation, not GPU selection.
 
 ### Median wall time (ms, lower is better; identical outputs verified across all 4 languages)
 
 | Benchmark | Size | n | FLUX | Rust | C | C++ |
 |---|---|---:|---:|---:|---:|---:|
-| `hashmap_i64` | small | 50000 | 6.01 | 5.65 | 4.61 | 6.52 |
-| `hashmap_i64` | medium | 250000 | 15.86 | 12.68 | 11.12 | 16.36 |
-| `hashmap_i64` | large | 1000000 | 60.28 | 68.75 | 39.24 | 59.20 |
-| `sort_i64` | small | 50000 | 6.20 | 5.21 | 6.55 | 4.52 |
-| `sort_i64` | medium | 200000 | 12.01 | 7.69 | 12.99 | 7.34 |
-| `sort_i64` | large | 1000000 | 43.23 | 19.41 | 51.52 | 21.06 |
-| `deque_i64` | small | 100000 | 4.74 | 4.90 | 4.38 | 4.84 |
-| `deque_i64` | medium | 1000000 | 11.31 | 9.12 | 8.42 | 9.61 |
-| `deque_i64` | large | 4000000 | 30.09 | 21.02 | 17.64 | 23.23 |
-| `bytes_rle` | small | 100000 | 5.22 | 5.29 | 3.48 | 4.91 |
-| `bytes_rle` | medium | 500000 | 9.42 | 8.71 | 8.31 | 8.55 |
-| `bytes_rle` | large | 2000000 | 21.01 | 20.34 | 18.10 | 21.70 |
-| `par_sum_f64` | small | 200000 | 4.39 | 4.52 | 4.03 | 3.94 |
-| `par_sum_f64` | medium | 1000000 | 5.84 | 6.86 | 4.85 | 6.49 |
-| `par_sum_f64` | large | 4000000 | 9.78 | 9.32 | 7.78 | 11.09 |
-| `matmul_f32` | small | 64 | 3.82 | 4.63 | 2.95 | 4.04 |
-| `matmul_f32` | medium | 192 | 4.24 | 5.03 | 4.70 | 4.78 |
-| `matmul_f32` | large | 384 | 5.62 | 9.31 | 7.49 | 8.88 |
+| `hashmap_i64` | small | 50000 | 6.00 | 5.61 | 4.70 | 6.63 |
+| `hashmap_i64` | medium | 250000 | 17.32 | 12.29 | 10.65 | 18.82 |
+| `hashmap_i64` | large | 1000000 | 71.17 | 66.65 | 39.71 | 60.14 |
+| `sort_i64` | small | 50000 | 5.73 | 4.84 | 5.89 | 4.50 |
+| `sort_i64` | medium | 200000 | 12.58 | 7.58 | 12.70 | 7.12 |
+| `sort_i64` | large | 1000000 | 43.69 | 19.93 | 54.20 | 22.02 |
+| `deque_i64` | small | 100000 | 3.75 | 4.35 | 3.93 | 4.55 |
+| `deque_i64` | medium | 1000000 | 11.36 | 8.57 | 7.35 | 8.83 |
+| `deque_i64` | large | 4000000 | 30.86 | 20.23 | 17.83 | 24.68 |
+| `bytes_rle` | small | 100000 | 5.01 | 4.74 | 4.93 | 4.91 |
+| `bytes_rle` | medium | 500000 | 8.92 | 8.76 | 6.48 | 8.80 |
+| `bytes_rle` | large | 2000000 | 22.32 | 20.66 | 18.18 | 19.21 |
+| `par_sum_f64` | small | 200000 | 3.35 | 3.44 | 4.05 | 4.06 |
+| `par_sum_f64` | medium | 1000000 | 5.18 | 5.60 | 6.05 | 4.11 |
+| `par_sum_f64` | large | 4000000 | 7.34 | 7.27 | 6.09 | 9.52 |
+| `matmul_f32` | small | 64 | 2.39 | 2.37 | 2.18 | 2.26 |
+| `matmul_f32` | medium | 192 | 2.63 | 3.41 | 2.94 | 2.67 |
+| `matmul_f32` | large | 384 | 3.48 | 7.14 | 6.66 | 6.53 |
 
 ### Scaling, compile overhead, memory and resource use (large sizes)
 
@@ -598,41 +598,41 @@ Fresh allocation bytes are libc `malloc` bytes only; `realloc` growth is counted
 
 | Benchmark (large) | Lang | median ms | peak RSS MB | alloc calls | fresh alloc MB | copy MB | compile ms | compiler RSS MB | binary KB | throughput |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `hashmap_i64` | flux | 60.28 | 52.0 | 57 | 50.35 | 0.00 | 45 | 40 | 33.8 |  |
-| `hashmap_i64` | rust | 68.75 | 37.6 | 61 | 35.66 | 0.00 | 154 | 112 | 443.5 |  |
-| `hashmap_i64` | c | 39.24 | 52.0 | 56 | 50.35 | 0.00 | 52 | 44 | 32.8 |  |
-| `hashmap_i64` | cpp | 59.20 | 38.1 | 632747 | 36.27 | 0.00 | 205 | 78 | 34.8 |  |
-| `sort_i64` | flux | 43.23 | 17.7 | 57 | 16.02 | 1.12 | 48 | 40 | 34.3 |  |
-| `sort_i64` | rust | 19.41 | 18.0 | 62 | 16.01 | 64.16 | 145 | 109 | 443.7 |  |
-| `sort_i64` | c | 51.52 | 17.7 | 57 | 16.02 | 170.28 | 52 | 44 | 32.8 |  |
-| `sort_i64` | cpp | 21.06 | 17.7 | 57 | 16.02 | 8.00 | 335 | 98 | 35.6 |  |
-| `deque_i64` | flux | 30.09 | 35.9 | 57 | 0.02 | 2.16 | 47 | 40 | 33.8 |  |
-| `deque_i64` | rust | 21.02 | 36.1 | 61 | 0.01 | 2.16 | 92 | 104 | 426.6 |  |
-| `deque_i64` | c | 17.64 | 67.3 | 72 | 67.13 | 0.00 | 58 | 44 | 32.9 |  |
-| `deque_i64` | cpp | 23.23 | 50.0 | 11787 | 48.15 | 0.00 | 315 | 97 | 34.1 |  |
-| `bytes_rle` | flux | 21.01 | 5.8 | 58 | 4.05 | 0.00 | 46 | 40 | 33.6 |  |
-| `bytes_rle` | rust | 20.34 | 6.0 | 63 | 6.01 | 0.00 | 104 | 107 | 426.2 |  |
-| `bytes_rle` | c | 18.10 | 5.8 | 58 | 8.02 | 0.00 | 56 | 44 | 32.8 |  |
-| `bytes_rle` | cpp | 21.70 | 5.8 | 58 | 6.02 | 0.00 | 267 | 91 | 33.8 |  |
-| `par_sum_f64` | flux | 9.78 | 34.0 | 76 | 32.03 | 0.00 | 46 | 40 | 52.5 |  |
-| `par_sum_f64` | rust | 9.32 | 34.0 | 101 | 32.01 | 0.00 | 186 | 114 | 472.6 |  |
-| `par_sum_f64` | c | 7.78 | 33.8 | 56 | 32.02 | 0.00 | 56 | 44 | 33.0 |  |
-| `par_sum_f64` | cpp | 11.09 | 33.8 | 73 | 32.02 | 0.00 | 332 | 102 | 35.7 |  |
-| `matmul_f32` | flux | 5.62 | 3.8 | 76 | 1.79 | 0.00 | 49 | 40 | 52.5 | 20.1 GFLOPS |
-| `matmul_f32` | rust | 9.31 | 3.7 | 63 | 1.78 | 0.00 | 107 | 106 | 426.8 | 12.2 GFLOPS |
-| `matmul_f32` | c | 7.49 | 3.5 | 58 | 1.79 | 0.00 | 51 | 44 | 32.8 | 15.1 GFLOPS |
-| `matmul_f32` | cpp | 8.88 | 3.5 | 58 | 1.79 | 0.00 | 244 | 88 | 32.9 | 12.8 GFLOPS |
+| `hashmap_i64` | flux | 71.17 | 52.0 | 57 | 50.35 | 0.00 | 47 | 40 | 33.8 |  |
+| `hashmap_i64` | rust | 66.65 | 37.6 | 61 | 35.66 | 0.00 | 162 | 112 | 443.5 |  |
+| `hashmap_i64` | c | 39.71 | 52.0 | 56 | 50.35 | 0.00 | 54 | 45 | 32.8 |  |
+| `hashmap_i64` | cpp | 60.14 | 38.0 | 632747 | 36.27 | 0.00 | 208 | 79 | 34.8 |  |
+| `sort_i64` | flux | 43.69 | 17.7 | 57 | 16.02 | 1.12 | 47 | 40 | 34.3 |  |
+| `sort_i64` | rust | 19.93 | 18.0 | 62 | 16.01 | 64.16 | 146 | 109 | 443.7 |  |
+| `sort_i64` | c | 54.20 | 17.7 | 57 | 16.02 | 170.28 | 54 | 44 | 32.8 |  |
+| `sort_i64` | cpp | 22.02 | 17.7 | 57 | 16.02 | 8.00 | 362 | 98 | 35.6 |  |
+| `deque_i64` | flux | 30.86 | 35.9 | 57 | 0.02 | 2.16 | 46 | 40 | 33.8 |  |
+| `deque_i64` | rust | 20.23 | 36.1 | 61 | 0.01 | 2.16 | 95 | 104 | 426.6 |  |
+| `deque_i64` | c | 17.83 | 67.3 | 72 | 67.13 | 0.00 | 58 | 44 | 32.9 |  |
+| `deque_i64` | cpp | 24.68 | 50.0 | 11787 | 48.15 | 0.00 | 323 | 97 | 34.1 |  |
+| `bytes_rle` | flux | 22.32 | 5.8 | 58 | 4.05 | 0.00 | 48 | 40 | 33.6 |  |
+| `bytes_rle` | rust | 20.66 | 6.0 | 63 | 6.01 | 0.00 | 106 | 107 | 426.2 |  |
+| `bytes_rle` | c | 18.18 | 5.8 | 58 | 8.02 | 0.00 | 56 | 44 | 32.8 |  |
+| `bytes_rle` | cpp | 19.21 | 5.8 | 58 | 6.02 | 0.00 | 277 | 91 | 33.8 |  |
+| `par_sum_f64` | flux | 7.34 | 34.0 | 76 | 32.03 | 0.00 | 42 | 40 | 52.5 | 13.1 GB/s |
+| `par_sum_f64` | rust | 7.27 | 33.9 | 101 | 32.01 | 0.00 | 179 | 114 | 472.6 | 13.2 GB/s |
+| `par_sum_f64` | c | 6.09 | 33.8 | 56 | 32.02 | 0.00 | 55 | 44 | 33.0 | 15.8 GB/s |
+| `par_sum_f64` | cpp | 9.52 | 33.8 | 73 | 32.02 | 0.00 | 328 | 103 | 35.7 | 10.1 GB/s |
+| `matmul_f32` | flux | 3.48 | 3.8 | 76 | 1.79 | 0.00 | 44 | 40 | 52.5 | 32.5 GFLOPS |
+| `matmul_f32` | rust | 7.14 | 3.7 | 63 | 1.78 | 0.00 | 99 | 106 | 426.8 | 15.9 GFLOPS |
+| `matmul_f32` | c | 6.66 | 3.5 | 58 | 1.79 | 0.00 | 51 | 44 | 32.8 | 17.0 GFLOPS |
+| `matmul_f32` | cpp | 6.53 | 3.5 | 58 | 1.79 | 0.00 | 245 | 88 | 32.9 | 17.4 GFLOPS |
 
 ### What the numbers show
 
-- **Hash map:** FLUX is 6.01/15.86/60.28 ms for 50k/250k/1M keys vs Rust 5.65/12.68/68.75 ms, C 4.61/11.12/39.24 ms and C++ 6.52/16.36/59.20 ms. FLUX beats Rust and C++ at the large size with 57 total allocations vs 61 (Rust) and 632,747 (C++); peak RSS is 52.0 MB vs Rust/C++ 37.6–38.1 MB and C 52.0 MB because FLUX and C use a power-of-two table at ≤75% load (2M slots for 1M keys) whereas Rust/C++ use smaller tables (Rust hashbrown ~87.5% load; C++ per-node allocations). The measured fixed-table allocations are one table for FLUX/C and none per entry for Rust; the C table wins the single-threaded lookup loop by ~1.5× over FLUX.
-- **Sort:** FLUX small sort is competitive (6.20 ms vs Rust 5.21/C++ 4.52/C `qsort` 6.55), but large stable sort is 43.23 ms vs Rust 19.41 ms and C++ 21.06 ms; C `qsort` is slower at 51.52 ms. FLUX copy volume is 1.12 MB vs Rust 64.16 MB, C++ 8.00 MB and C 170.28 MB, so the remaining gap is merge comparison/branch cost, not copying. FLUX stays stable; C++ `std::sort` is unstable.
-- **Deque:** FLUX 4.74/11.31/30.09 ms vs Rust 4.90/9.12/21.02 ms, C 4.38/8.42/17.64 ms and C++ 4.84/9.61/23.23 ms. After in-place ring growth, large FLUX peak RSS dropped to 35.9 MB, matching Rust (36.1 MB) and below C (67.3 MB) and C++ (50.0 MB); FLUX allocates 57 times vs C++ 11,787. Large deque remains slower than Rust/C because each push/pop crosses a runtime call in FLUX.
-- **Bytes/RLE/CRC:** FLUX 5.22/9.42/21.01 ms is within noise of Rust 5.29/8.71/20.34 ms and C++ 4.91/8.55/21.70 ms; C is 3.48/8.31/18.10 ms. FLUX uses 58 allocations like C/C++ (vs Rust 63) and fresh allocation bytes stay lower than C/Rust at large sizes (4.05 MB vs 8.02/6.01 MB).
-- **Parallel f64 reductions:** FLUX 4.39/5.84/9.78 ms is at parity with Rust 4.52/6.86/9.32 ms (large: 13.2 vs 13.8 GB/s counting 24 B/element) and ahead of C++ 11.09 ms, behind C's pthreads 7.78 ms (16.5 GB/s). FLUX allocates 76 times vs Rust 101 and C++ 73; the deterministic chunk-order result costs one small partials array.
-- **f32 matmul:** FLUX 3.82/4.24/5.62 ms vs Rust 4.63/5.03/9.31 ms, C 2.95/4.70/7.49 ms and C++ 4.04/4.78/8.88 ms. At large n FLUX reaches 20.1 GFLOPS vs Rust 12.2, C 15.1 and C++ 12.8 GFLOPS by distributing rows over the worker pool; C is faster at small n where pool startup dominates. Peak RSS is within ~0.3 MB across languages; FLUX allocates 76 times vs Rust 63 / C and C++ 58.
-- **Compile overhead and binary size:** FLUX compiles each benchmark in 41–51 ms at ~40 MB compiler peak RSS; Rust takes 92–188 ms at 104–114 MB; C 50–62 ms at 44–45 MB; C++ 205–350 ms at 78–98 MB. FLUX binaries are 34–54 KB vs Rust 437–484 KB, C 33–34 KB and C++ 35–37 KB.
-- **Limits:** the machine is shared and was not pinned; millisecond-scale runs vary 10–30% between runs. Large stable sort and large deque remain slower than Rust/C; hash-map RSS is higher than Rust/C++ because of the power-of-two ≤75% table; no claim is made that FLUX wins every workload. GPU work is not included in this table; Part 7 numbers remain in `gpu_part7*.json`.
+- **Hash map:** FLUX is 6.00/17.32/71.17 ms for 50k/250k/1M keys vs Rust 5.61/12.29/66.65 ms, C 4.70/10.65/39.71 ms and C++ 6.63/18.82/60.14 ms. In this run FLUX trails C and C++/Rust at the large size with 57 total allocations vs 61 (Rust) and 632,747 (C++); an earlier run measured FLUX 60.28 ms vs Rust 68.75 ms and C++ 59.20 ms, so differences at this scale are within process variance. Peak RSS is 52.0 MB vs Rust 37.6 MB, C++ 38.0 MB and C 52.0 MB because FLUX and C use a power-of-two table at ≤75% load (2M slots for 1M keys) whereas Rust/C++ use smaller tables. The C table is about 1.8× faster than FLUX on the single-threaded lookup loop in this run.
+- **Sort:** FLUX small sort is 5.73 ms vs Rust 4.84/C 5.89 (`qsort`)/C++ 4.50; large stable sort is 43.69 ms vs Rust 19.93 and C++ 22.02; C `qsort` is slower at 54.20 ms. FLUX copy volume is 1.12 MB vs Rust 64.16 MB, C++ 8.00 MB and C 170.28 MB, so the remaining gap is merge comparison/branch cost, not copying. FLUX stays stable; C++ `std::sort` is unstable.
+- **Deque:** FLUX 3.75/11.36/30.86 ms vs Rust 4.35/8.57/20.23 ms, C 3.93/7.35/17.83 ms and C++ 4.55/8.83/24.68 ms. After in-place ring growth, large FLUX peak RSS is 35.9 MB, matching Rust 36.1 MB and below C 67.3 MB and C++ 50.0 MB; FLUX allocates 57 times vs C++ 11,787. Large deque remains slower than Rust/C because each push/pop crosses a runtime call in FLUX.
+- **Bytes/RLE/CRC:** FLUX 5.01/8.92/22.32 ms vs Rust 4.74/8.76/20.66 ms, C 4.93/6.48/18.18 ms and C++ 4.91/8.80/19.21 ms. FLUX allocates 58 times like C/C++ (vs Rust 63); fresh allocation bytes are lower than C/Rust/C++ at large sizes (4.05 MB vs 8.02/6.01/6.02 MB).
+- **Parallel f64 reductions:** FLUX 3.35/5.18/7.34 ms vs Rust 3.44/5.60/7.27 ms, C 4.05/6.05/6.09 ms and C++ 4.06/4.11/9.52 ms. At large n FLUX reaches 13.1 GB/s (24 B/element) vs Rust 13.2, C 15.8 and C++ 10.1 GB/s. FLUX allocates 76 times vs Rust 101 and C++ 73; the deterministic fixed-chunk result costs one small partials array. Results are identical for 1, 2, 4 and 8 workers (tested).
+- **f32 matmul:** FLUX 2.39/2.63/3.48 ms vs Rust 2.37/3.41/7.14 ms, C 2.18/2.94/6.66 ms and C++ 2.26/2.67/6.53 ms. At large n FLUX reaches 32.5 GFLOPS vs Rust 15.9, C 17.0 and C++ 17.4 GFLOPS by distributing rows over the worker pool; C is faster at small n where pool startup dominates. Peak RSS is within ~0.4 MB across languages; FLUX allocates 76 times vs Rust 63 / C and C++ 58.
+- **Compile overhead and binary size:** FLUX compiles each benchmark in 42–70 ms (median 46 ms) at ~40 MB compiler peak RSS; Rust takes 95–451 ms at 104–114 MB; C 51–65 ms at 44–45 MB; C++ 208–364 ms at 79–103 MB. FLUX binaries are 34–54 KB vs Rust 437–484 KB, C 33–34 KB and C++ 35–37 KB.
+- **Limits:** the machine is shared and was not pinned; millisecond-scale runs vary 10–30% between runs (this run's hashmap and matmul absolute times differ from the earlier Part 8 run). Large stable sort and large deque remain slower than Rust/C; hash-map RSS is higher than Rust/C++ because of the power-of-two ≤75% table; no claim is made that FLUX wins every workload. GPU work is not included in this table; Part 7 numbers remain in `gpu_part7*.json`.
 
 ## Reproducibility notes
 
