@@ -491,9 +491,26 @@ pub struct CheckedProgram {
     pub shared_binding_lens: HashMap<BindingId, usize>,
 }
 
+#[derive(Clone, Debug)]
+pub struct MethodEntry {
+    pub fn_tidx: usize,
+    pub impl_params: Vec<String>,
+    pub target_te: TypeExpr,
+    pub has_self: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitImplEntry {
+    pub trait_name: String,
+    pub owner: String,
+    pub impl_params: Vec<String>,
+    pub target_te: TypeExpr,
+}
+
 struct FnTemplate {
     decl: FnDecl,
     is_extern: bool,
+    is_method: bool,
 }
 
 struct FnCtx {
@@ -532,6 +549,10 @@ pub struct Checker {
     enum_by_name: HashMap<String, usize>,
     enum_inst_by_key: HashMap<(usize, Vec<Ty>), u32>,
     enums_in_progress: HashSet<(usize, Vec<Ty>)>,
+    trait_decls: HashMap<String, TraitDecl>,
+    impl_decls: Vec<ImplDecl>,
+    methods: HashMap<(String, String), Vec<MethodEntry>>,
+    trait_impls: Vec<TraitImplEntry>,
     fn_templates: Vec<FnTemplate>,
     fn_template_by_name: HashMap<String, usize>,
     comptime_fns: HashMap<String, FnDecl>,
@@ -598,6 +619,10 @@ impl Checker {
             enum_by_name: HashMap::new(),
             enum_inst_by_key: HashMap::new(),
             enums_in_progress: HashSet::new(),
+            trait_decls: HashMap::new(),
+            impl_decls: Vec::new(),
+            methods: HashMap::new(),
+            trait_impls: Vec::new(),
             fn_templates: Vec::new(),
             fn_template_by_name: HashMap::new(),
             comptime_fns: HashMap::new(),
@@ -688,6 +713,22 @@ impl Checker {
                     self.enum_templates.push(e.clone());
                     self.enum_by_name.insert(e.name.clone(), idx);
                 }
+                Item::Impl(i) => self.impl_decls.push(i.clone()),
+                Item::Trait(t) => {
+                    if !self.all_names.insert(t.name.clone()) {
+                        return Err(CompileError::new(format!("duplicate item name '{}'", t.name), t.span));
+                    }
+                    if self.trait_decls.contains_key(&t.name) {
+                        return Err(CompileError::new(format!("duplicate trait '{}'", t.name), t.span));
+                    }
+                    let mut mnames = HashSet::new();
+                    for m in &t.methods {
+                        if !mnames.insert(m.decl.name.clone()) {
+                            return Err(CompileError::new(format!("duplicate method '{}' in trait '{}'", m.decl.name, t.name), m.decl.span));
+                        }
+                    }
+                    self.trait_decls.insert(t.name.clone(), t.clone());
+                }
                 Item::Fn(f) => self.collect_fn(f.clone(), false)?,
                 Item::ExternFn(e) => {
                     if RESERVED_FNS.contains(&e.name.as_str()) {
@@ -702,12 +743,14 @@ impl Checker {
                         decl: FnDecl {
                             name: e.name.clone(),
                             type_params: vec![],
+                            type_bounds: vec![],
                             params: e.params.clone(),
                             ret: e.ret.clone(),
                             body: Block { stmts: vec![], tail: None, span: e.span },
                             span: e.span,
                         },
                         is_extern: true,
+                        is_method: false,
                     });
                 }
                 Item::GpuFn(f) => {
@@ -745,7 +788,203 @@ impl Checker {
                 }
             }
         }
+        self.collect_traits_and_impls()?;
         Ok(())
+    }
+
+    fn collect_traits_and_impls(&mut self) -> Result<(), CompileError> {
+        let traits = self.trait_decls.clone();
+        let impls = self.impl_decls.clone();
+        for (tname, t) in &traits {
+            if !t.type_params.is_empty() {
+                return Err(CompileError::new(format!("generic trait '{}' is not supported yet; use generic functions with trait bounds", tname), t.span));
+            }
+            for m in &t.methods {
+                if m.decl.type_params.len() != m.decl.type_bounds.len() {
+                    return Err(CompileError::new("internal error: mismatched type bounds", m.decl.span));
+                }
+            }
+        }
+        for imp in impls {
+            let mut seen_params = HashSet::new();
+            for p in &imp.type_params {
+                if !seen_params.insert(p.clone()) {
+                    return Err(CompileError::new(format!("duplicate impl type parameter '{p}'"), imp.span));
+                }
+            }
+            if imp.type_params.len() != imp.type_bounds.len() {
+                return Err(CompileError::new("internal error: mismatched impl type bounds", imp.span));
+            }
+            let TypeExprKind::Named(owner, targs) = &imp.target.kind else {
+                return Err(CompileError::new("impl target must be a named struct, enum, or primitive type", imp.target.span));
+            };
+            let owner = owner.clone();
+            let known = self.struct_by_name.contains_key(&owner)
+                || self.enum_by_name.contains_key(&owner)
+                || is_primitive_type_name(&owner);
+            if !known {
+                return Err(CompileError::new(format!("impl target type '{owner}' is not known"), imp.target.span));
+            }
+            let arity = if let Some(&tidx) = self.struct_by_name.get(&owner) {
+                self.struct_templates[tidx].type_params.len()
+            } else if let Some(&tidx) = self.enum_by_name.get(&owner) {
+                self.enum_templates[tidx].type_params.len()
+            } else {
+                0
+            };
+            if targs.len() != arity {
+                return Err(CompileError::new(format!("impl target '{owner}' expects {arity} type arguments, got {}", targs.len()), imp.target.span));
+            }
+            let mut used_params = HashSet::new();
+            for ta in targs {
+                self.validate_impl_target_type(ta, &imp.type_params, &mut used_params)?;
+            }
+            for p in &imp.type_params {
+                if !used_params.contains(p) {
+                    return Err(CompileError::new(format!("impl type parameter '{p}' is not used in target type '{owner}'"), imp.span));
+                }
+            }
+            if let Some(tr) = &imp.trait_name {
+                if !traits.contains_key(tr) {
+                    return Err(CompileError::new(format!("unknown trait '{tr}'"), imp.span));
+                }
+                let conflict = self.trait_impls.iter().any(|ex| {
+                    ex.trait_name == *tr && ex.owner == owner
+                        && impl_targets_overlap_raw(&ex.target_te, &ex.impl_params, &imp.target, &imp.type_params)
+                });
+                if conflict {
+                    return Err(CompileError::new(format!("conflicting implementation of trait '{}' for type '{}'", tr, owner), imp.span));
+                }
+                self.trait_impls.push(TraitImplEntry {
+                    trait_name: tr.clone(),
+                    owner: owner.clone(),
+                    impl_params: imp.type_params.clone(),
+                    target_te: imp.target.clone(),
+                });
+            }
+            let mut declared_methods = HashSet::new();
+            for m in &imp.methods {
+                if !declared_methods.insert(m.name.clone()) {
+                    return Err(CompileError::new(format!("duplicate method '{}' in impl block", m.name), m.span));
+                }
+                if let Some(tr) = &imp.trait_name {
+                    let td = &traits[tr];
+                    let Some(tm) = td.methods.iter().find(|tm| tm.decl.name == m.name) else {
+                        return Err(CompileError::new(format!("method '{}' is not a member of trait '{}'", m.name, tr), m.span));
+                    };
+                    validate_trait_method_signature(tr, tm, m, &imp.target)?;
+                }
+                if let Some(list) = self.methods.get(&(owner.clone(), m.name.clone())) {
+                    if list.iter().any(|ex| impl_targets_overlap_raw(&ex.target_te, &ex.impl_params, &imp.target, &imp.type_params)) {
+                        return Err(CompileError::new(format!("duplicate or ambiguous method '{}' for type '{}'", m.name, owner), m.span));
+                    }
+                }
+                let entry = self.register_method(&owner, &imp, m.clone())?;
+                self.methods.entry((owner.clone(), m.name.clone())).or_default().push(entry);
+            }
+            if let Some(tr) = &imp.trait_name {
+                let td = traits[tr].clone();
+                for tm in &td.methods {
+                    if declared_methods.contains(&tm.decl.name) {
+                        continue;
+                    }
+                    if !tm.has_default {
+                        return Err(CompileError::new(format!("impl of trait '{}' for '{}' is missing required method '{}'", tr, owner, tm.decl.name), imp.span));
+                    }
+                    if let Some(list) = self.methods.get(&(owner.clone(), tm.decl.name.clone())) {
+                        if list.iter().any(|ex| impl_targets_overlap_raw(&ex.target_te, &ex.impl_params, &imp.target, &imp.type_params)) {
+                            return Err(CompileError::new(format!("duplicate or ambiguous method '{}' for type '{}'", tm.decl.name, owner), imp.span));
+                        }
+                    }
+                    let entry = self.register_method(&owner, &imp, tm.decl.clone())?;
+                    self.methods.entry((owner.clone(), tm.decl.name.clone())).or_default().push(entry);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_impl_target_type(&self, te: &TypeExpr, impl_params: &[String], used: &mut HashSet<String>) -> Result<(), CompileError> {
+        match &te.kind {
+            TypeExprKind::Named(name, args) => {
+                if args.is_empty() {
+                    if impl_params.contains(name) {
+                        used.insert(name.clone());
+                    } else if !is_primitive_type_name(name)
+                        && !self.struct_by_name.contains_key(name)
+                        && !self.enum_by_name.contains_key(name)
+                        && name != "Vec" && name != "GpuBuf" && name != "Task"
+                    {
+                        return Err(CompileError::new(format!("unknown type '{name}' in impl target"), te.span));
+                    }
+                } else {
+                    if !matches!(name.as_str(), "Vec" | "GpuBuf" | "Task")
+                        && !self.struct_by_name.contains_key(name)
+                        && !self.enum_by_name.contains_key(name)
+                    {
+                        return Err(CompileError::new(format!("unknown generic type '{name}' in impl target"), te.span));
+                    }
+                    for a in args {
+                        self.validate_impl_target_type(a, impl_params, used)?;
+                    }
+                }
+            }
+            TypeExprKind::Ref(_, inner) | TypeExprKind::Ptr(_, inner) | TypeExprKind::Slice(inner) => {
+                self.validate_impl_target_type(inner, impl_params, used)?;
+            }
+            TypeExprKind::Array(inner, _) => self.validate_impl_target_type(inner, impl_params, used)?,
+        }
+        Ok(())
+    }
+
+    fn register_method(&mut self, owner: &str, imp: &ImplDecl, mut m: FnDecl) -> Result<MethodEntry, CompileError> {
+        if m.type_params.len() != m.type_bounds.len() {
+            return Err(CompileError::new("internal error: mismatched method type bounds", m.span));
+        }
+        let mut seen = HashSet::new();
+        for p in &imp.type_params {
+            seen.insert(p.clone());
+        }
+        for p in &m.type_params {
+            if !seen.insert(p.clone()) {
+                return Err(CompileError::new(format!("method type parameter '{p}' duplicates an impl type parameter"), m.span));
+            }
+        }
+        let mut pnames = HashSet::new();
+        for p in &m.params {
+            if !pnames.insert(p.name.clone()) {
+                return Err(CompileError::new(format!("duplicate parameter '{}'", p.name), p.span));
+            }
+        }
+        let has_self = m.params.first().map(|p| p.name == "self").unwrap_or(false);
+        for (i, p) in m.params.iter().enumerate() {
+            if p.name == "self" && i != 0 {
+                return Err(CompileError::new("'self' must be the first parameter", p.span));
+            }
+        }
+        let mut combined_params = imp.type_params.clone();
+        combined_params.extend(m.type_params.iter().cloned());
+        let mut combined_bounds = imp.type_bounds.clone();
+        combined_bounds.extend(m.type_bounds.iter().cloned());
+        let base_method_name = format!("{}__{}", owner, m.name);
+        let mut method_name = base_method_name.clone();
+        let mut suffix = 2usize;
+        while self.fn_template_by_name.contains_key(&method_name) {
+            method_name = format!("{}__{}", base_method_name, suffix);
+            suffix += 1;
+        }
+        m.name = method_name.clone();
+        m.type_params = combined_params;
+        m.type_bounds = combined_bounds;
+        let idx = self.fn_templates.len();
+        self.fn_templates.push(FnTemplate { decl: m, is_extern: false, is_method: true });
+        self.fn_template_by_name.insert(method_name, idx);
+        Ok(MethodEntry {
+            fn_tidx: idx,
+            impl_params: imp.type_params.clone(),
+            target_te: imp.target.clone(),
+            has_self,
+        })
     }
 
     fn collect_fn(&mut self, f: FnDecl, is_extern: bool) -> Result<(), CompileError> {
@@ -770,7 +1009,10 @@ impl Checker {
         }
         let idx = self.fn_templates.len();
         self.fn_template_by_name.insert(f.name.clone(), idx);
-        self.fn_templates.push(FnTemplate { decl: f, is_extern: false });
+        if f.type_params.len() != f.type_bounds.len() {
+            return Err(CompileError::new("internal error: mismatched function type bounds", f.span));
+        }
+        self.fn_templates.push(FnTemplate { decl: f, is_extern: false, is_method: false });
         Ok(())
     }
 
@@ -1114,6 +1356,167 @@ impl Checker {
 // u32; the AST type system has no u32 primitive yet, so the supported set in
 // this milestone is f32, f64 and i32 plus unsigned 32-bit values only through
 // raw GPU work later.
+fn type_expr_shape(te: &TypeExpr, map: &HashMap<String, String>) -> String {
+    match &te.kind {
+        TypeExprKind::Named(name, args) => {
+            let base = if name == "Self" {
+                map.get("Self").cloned().unwrap_or_else(|| name.clone())
+            } else {
+                map.get(name).cloned().unwrap_or_else(|| name.clone())
+            };
+            if args.is_empty() {
+                base
+            } else {
+                let parts: Vec<String> = args.iter().map(|a| type_expr_shape(a, map)).collect();
+                format!("{}<{}>", base, parts.join(","))
+            }
+        }
+        TypeExprKind::Ref(m, inner) => format!("&{}{}", if *m { "mut " } else { "" }, type_expr_shape(inner, map)),
+        TypeExprKind::Ptr(m, inner) => format!("*{}{}", if *m { "mut " } else { "const " }, type_expr_shape(inner, map)),
+        TypeExprKind::Array(inner, len) => format!("[{}; {:?}]", type_expr_shape(inner, map), len.kind),
+        TypeExprKind::Slice(inner) => format!("[{}]", type_expr_shape(inner, map)),
+    }
+}
+
+fn validate_trait_method_signature(tr: &str, tm: &TraitMethodDecl, m: &FnDecl, target_te: &TypeExpr) -> Result<(), CompileError> {
+    let td = &tm.decl;
+    if td.type_params.len() != m.type_params.len() {
+        return Err(CompileError::new(format!(
+            "method '{}' has {} generic parameters, but trait '{}' requires {}",
+            m.name, m.type_params.len(), tr, td.type_params.len()
+        ), m.span));
+    }
+    let target_shape = type_expr_shape(target_te, &HashMap::new());
+    let mut tmap: HashMap<String, String> = td.type_params.iter().enumerate().map(|(i, p)| (p.clone(), format!("#{i}"))).collect();
+    let mut imap: HashMap<String, String> = m.type_params.iter().enumerate().map(|(i, p)| (p.clone(), format!("#{i}"))).collect();
+    tmap.insert("Self".to_string(), target_shape.clone());
+    imap.insert("Self".to_string(), target_shape);
+    if td.params.len() != m.params.len() {
+        return Err(CompileError::new(format!(
+            "method '{}' has {} parameters, but trait '{}' requires {}",
+            m.name, m.params.len(), tr, td.params.len()
+        ), m.span));
+    }
+    for (i, (tp, ip)) in td.params.iter().zip(m.params.iter()).enumerate() {
+        if type_expr_shape(&tp.ty, &tmap) != type_expr_shape(&ip.ty, &imap) {
+            return Err(CompileError::new(format!(
+                "method '{}' parameter {} does not match trait '{}' declaration",
+                m.name, i + 1, tr
+            ), ip.span));
+        }
+    }
+    let tret = td.ret.as_ref().map(|r| type_expr_shape(r, &tmap)).unwrap_or_else(|| "()".to_string());
+    let iret = m.ret.as_ref().map(|r| type_expr_shape(r, &imap)).unwrap_or_else(|| "()".to_string());
+    if tret != iret {
+        return Err(CompileError::new(format!("method '{}' return type does not match trait '{}' declaration", m.name, tr), m.span));
+    }
+    for i in 0..td.type_params.len() {
+        let mut tb = td.type_bounds.get(i).cloned().unwrap_or_default();
+        let mut ib = m.type_bounds.get(i).cloned().unwrap_or_default();
+        tb.sort();
+        ib.sort();
+        if tb != ib {
+            return Err(CompileError::new(format!("method '{}' generic bounds do not match trait '{}' declaration", m.name, tr), m.span));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum TargetPattern {
+    Var(usize),
+    Named(String, Vec<TargetPattern>),
+    Ref(bool, Box<TargetPattern>),
+    Ptr(bool, Box<TargetPattern>),
+    Slice(Box<TargetPattern>),
+    Array(Box<TargetPattern>, String),
+}
+
+fn target_pattern(te: &TypeExpr, params: &[String], next_var: &mut usize, vars: &mut HashMap<String, usize>) -> TargetPattern {
+    match &te.kind {
+        TypeExprKind::Named(name, args) => {
+            if args.is_empty() && params.iter().any(|p| p == name) {
+                let id = *vars.entry(name.clone()).or_insert_with(|| {
+                    let id = *next_var;
+                    *next_var += 1;
+                    id
+                });
+                return TargetPattern::Var(id);
+            }
+            TargetPattern::Named(name.clone(), args.iter().map(|a| target_pattern(a, params, next_var, vars)).collect())
+        }
+        TypeExprKind::Ref(m, inner) => TargetPattern::Ref(*m, Box::new(target_pattern(inner, params, next_var, vars))),
+        TypeExprKind::Ptr(m, inner) => TargetPattern::Ptr(*m, Box::new(target_pattern(inner, params, next_var, vars))),
+        TypeExprKind::Slice(inner) => TargetPattern::Slice(Box::new(target_pattern(inner, params, next_var, vars))),
+        TypeExprKind::Array(inner, len) => TargetPattern::Array(
+            Box::new(target_pattern(inner, params, next_var, vars)),
+            format!("{:?}", len.kind),
+        ),
+    }
+}
+
+fn target_resolve(pat: &TargetPattern, subst: &HashMap<usize, TargetPattern>) -> TargetPattern {
+    if let TargetPattern::Var(v) = pat {
+        if let Some(bound) = subst.get(v) {
+            return target_resolve(bound, subst);
+        }
+    }
+    pat.clone()
+}
+
+fn target_occurs(v: usize, pat: &TargetPattern, subst: &HashMap<usize, TargetPattern>) -> bool {
+    match target_resolve(pat, subst) {
+        TargetPattern::Var(id) => id == v,
+        TargetPattern::Named(_, args) => args.iter().any(|a| target_occurs(v, a, subst)),
+        TargetPattern::Ref(_, inner) | TargetPattern::Ptr(_, inner) | TargetPattern::Slice(inner)
+        | TargetPattern::Array(inner, _) => target_occurs(v, &inner, subst),
+    }
+}
+
+fn target_unify(a: &TargetPattern, b: &TargetPattern, subst: &mut HashMap<usize, TargetPattern>) -> bool {
+    let a = target_resolve(a, subst);
+    let b = target_resolve(b, subst);
+    match (&a, &b) {
+        (TargetPattern::Var(x), TargetPattern::Var(y)) if x == y => true,
+        (TargetPattern::Var(x), t) => {
+            if target_occurs(*x, t, subst) {
+                return false;
+            }
+            subst.insert(*x, t.clone());
+            true
+        }
+        (t, TargetPattern::Var(x)) => {
+            if target_occurs(*x, t, subst) {
+                return false;
+            }
+            subst.insert(*x, t.clone());
+            true
+        }
+        (TargetPattern::Named(n1, a1), TargetPattern::Named(n2, a2)) => {
+            n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2.iter()).all(|(x, y)| target_unify(x, y, subst))
+        }
+        (TargetPattern::Ref(m1, i1), TargetPattern::Ref(m2, i2)) => m1 == m2 && target_unify(i1, i2, subst),
+        (TargetPattern::Ptr(m1, i1), TargetPattern::Ptr(m2, i2)) => m1 == m2 && target_unify(i1, i2, subst),
+        (TargetPattern::Slice(i1), TargetPattern::Slice(i2)) => target_unify(i1, i2, subst),
+        (TargetPattern::Array(i1, l1), TargetPattern::Array(i2, l2)) => l1 == l2 && target_unify(i1, i2, subst),
+        _ => false,
+    }
+}
+
+fn impl_targets_overlap_raw(target1: &TypeExpr, params1: &[String], target2: &TypeExpr, params2: &[String]) -> bool {
+    let mut next_var = 0usize;
+    let mut vars1 = HashMap::new();
+    let p1 = target_pattern(target1, params1, &mut next_var, &mut vars1);
+    let mut vars2 = HashMap::new();
+    let p2 = target_pattern(target2, params2, &mut next_var, &mut vars2);
+    let mut subst = HashMap::new();
+    target_unify(&p1, &p2, &mut subst)
+}
+
+fn is_primitive_type_name(name: &str) -> bool {
+    matches!(name, "bool" | "i32" | "i64" | "u64" | "usize" | "f32" | "f64" | "str" | "String" | "Bytes")
+}
+
 fn is_task_scalar(ty: &Ty) -> bool {
     matches!(ty, Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64)
 }
@@ -1169,6 +1572,12 @@ pub fn check_program(program: &Program) -> Result<CheckedProgram, CompileError> 
         match item {
             Item::Fn(d) | Item::ComptimeFn(d) | Item::GpuFn(d) => block_max_id(&d.body, &mut max_id),
             Item::Const(cd) => expr_max_id(&cd.value, &mut max_id),
+            Item::Impl(i) => {
+                for m in &i.methods { block_max_id(&m.body, &mut max_id); }
+            }
+            Item::Trait(t) => {
+                for m in &t.methods { block_max_id(&m.decl.body, &mut max_id); }
+            }
             Item::Struct(_) | Item::Enum(_) | Item::ExternFn(_) => {}
         }
     }

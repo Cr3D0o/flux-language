@@ -219,6 +219,9 @@ def main():
     # CPU-only runtime checks.
     runtime_expected = (
         ("language_enums_match.flux", "2\n12\n12\n0\n14\n3\n10\n30\n12\n12\n4\n8\n0\n-1\n4\n2\n10\n20"),
+        ("language_methods_traits.flux", "10\n20\n4\n7\n1\n8\n16\n8\n42\n9\n4\n4\n22"),
+        ("language_enum_methods.flux", "12\n12\n0\n-1\nfalse\n105\n10"),
+        ("language_method_specialization.flux", "3\n3\n9\n0\n3\n7\n2\n3"),
         ("nested_spawn.flux", "42"),
         ("repeated_spawn.flux", "40000"),
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),

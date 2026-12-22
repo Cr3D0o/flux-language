@@ -86,6 +86,8 @@ impl Parser {
                 }
                 TokenKind::Struct => items.push(Item::Struct(self.struct_decl()?)),
                 TokenKind::Enum => items.push(Item::Enum(self.enum_decl()?)),
+                TokenKind::Impl => items.push(Item::Impl(self.impl_decl()?)),
+                TokenKind::Trait => items.push(Item::Trait(self.trait_decl()?)),
                 TokenKind::Const => items.push(Item::Const(self.const_decl()?)),
                 TokenKind::Extern => items.push(Item::ExternFn(self.extern_decl()?)),
                 _ => return self.err(format!("expected item, found {:?}", self.peek())),
@@ -102,18 +104,30 @@ impl Parser {
     fn fn_decl_after_keyword(&mut self) -> Result<FnDecl, CompileError> {
         let span = self.span();
         let name = self.ident()?;
-        let type_params = self.type_param_names()?;
+        let (type_params, type_bounds) = self.type_params_full()?;
         let params = self.param_list()?;
         let ret = if self.eat(&TokenKind::Arrow) { Some(self.type_expr()?) } else { None };
         let body = self.block()?;
-        Ok(FnDecl { name, type_params, params, ret, body, span })
+        Ok(FnDecl { name, type_params, type_bounds, params, ret, body, span })
     }
 
-    fn type_param_names(&mut self) -> Result<Vec<String>, CompileError> {
-        let mut out = Vec::new();
+    fn type_params_full(&mut self) -> Result<(Vec<String>, Vec<Vec<String>>), CompileError> {
+        let mut names = Vec::new();
+        let mut bounds = Vec::new();
         if self.eat(&TokenKind::Lt) {
             loop {
-                out.push(self.ident()?);
+                names.push(self.ident()?);
+                let mut bs = Vec::new();
+                if self.eat(&TokenKind::Colon) {
+                    loop {
+                        bs.push(self.ident()?);
+                        if self.eat(&TokenKind::Plus) {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                bounds.push(bs);
                 if self.eat(&TokenKind::Comma) {
                     if self.at(&TokenKind::Gt) {
                         break;
@@ -126,7 +140,11 @@ impl Parser {
                 return self.err("expected '>' after type parameters");
             }
         }
-        Ok(out)
+        Ok((names, bounds))
+    }
+
+    fn type_param_names(&mut self) -> Result<Vec<String>, CompileError> {
+        Ok(self.type_params_full()?.0)
     }
 
     fn param_list(&mut self) -> Result<Vec<Param>, CompileError> {
@@ -134,16 +152,91 @@ impl Parser {
         let mut params = Vec::new();
         while !self.at(&TokenKind::RParen) {
             let span = self.span();
-            let name = self.ident()?;
-            self.expect(&TokenKind::Colon, "':'")?;
-            let ty = self.type_expr()?;
-            params.push(Param { name, ty, span });
+            if self.eat(&TokenKind::Amp) {
+                let mutable = self.eat(&TokenKind::Mut);
+                if matches!(self.peek(), TokenKind::Ident(s) if s == "self") {
+                    self.bump();
+                    let self_ty = TypeExpr { kind: TypeExprKind::Named("Self".to_string(), vec![]), span };
+                    let ty = TypeExpr { kind: TypeExprKind::Ref(mutable, Box::new(self_ty)), span };
+                    params.push(Param { name: "self".to_string(), ty, span });
+                } else {
+                    return self.err("expected 'self' after '&' in method receiver");
+                }
+            } else if matches!(self.peek(), TokenKind::Ident(s) if s == "self") {
+                self.bump();
+                let ty = if self.eat(&TokenKind::Colon) {
+                    self.type_expr()?
+                } else {
+                    TypeExpr { kind: TypeExprKind::Named("Self".to_string(), vec![]), span }
+                };
+                params.push(Param { name: "self".to_string(), ty, span });
+            } else {
+                let name = self.ident()?;
+                self.expect(&TokenKind::Colon, "':'")?;
+                let ty = self.type_expr()?;
+                params.push(Param { name, ty, span });
+            }
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect(&TokenKind::RParen, "')'")?;
         Ok(params)
+    }
+
+    fn trait_decl(&mut self) -> Result<TraitDecl, CompileError> {
+        let span = self.span();
+        self.expect(&TokenKind::Trait, "'trait'")?;
+        let name = self.ident()?;
+        let (type_params, _bounds) = self.type_params_full()?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut methods = Vec::new();
+        while !self.at(&TokenKind::RBrace) {
+            let mspan = self.span();
+            self.expect(&TokenKind::Fn, "'fn' in trait")?;
+            let mname = self.ident()?;
+            let (mtparams, mtbounds) = self.type_params_full()?;
+            let params = self.param_list()?;
+            let ret = if self.eat(&TokenKind::Arrow) { Some(self.type_expr()?) } else { None };
+            let (body, has_default) = if self.at(&TokenKind::LBrace) {
+                (self.block()?, true)
+            } else {
+                self.expect(&TokenKind::Semi, "';' or method body in trait")?;
+                (Block { stmts: vec![], tail: None, span: mspan }, false)
+            };
+            methods.push(TraitMethodDecl {
+                decl: FnDecl { name: mname, type_params: mtparams, type_bounds: mtbounds, params, ret, body, span: mspan },
+                has_default,
+            });
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(TraitDecl { name, type_params, methods, span })
+    }
+
+    fn impl_decl(&mut self) -> Result<ImplDecl, CompileError> {
+        let span = self.span();
+        self.expect(&TokenKind::Impl, "'impl'")?;
+        let (type_params, type_bounds) = self.type_params_full()?;
+        let first = self.type_expr()?;
+        let (trait_name, target) = if self.eat(&TokenKind::For) {
+            let TypeExprKind::Named(tname, targs) = &first.kind else {
+                return self.err("trait name in impl must be a named trait");
+            };
+            if !targs.is_empty() {
+                return self.err("generic trait implementations are not supported yet");
+            }
+            (Some(tname.clone()), self.type_expr()?)
+        } else {
+            (None, first)
+        };
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut methods = Vec::new();
+        while !self.at(&TokenKind::RBrace) {
+            self.expect(&TokenKind::Fn, "'fn' in impl block")?;
+            methods.push(self.fn_decl_after_keyword()?);
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(ImplDecl { type_params, type_bounds, trait_name, target, methods, span })
     }
 
     fn struct_decl(&mut self) -> Result<StructDecl, CompileError> {

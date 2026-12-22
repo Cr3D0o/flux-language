@@ -1,6 +1,6 @@
 # FLUX Language Reference (v0.2.0)
 
-This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. Version 0.2.0 is the final audit and release-tooling pass; the language syntax is unchanged from 0.1.0. Installation and platform status are in [INSTALL.md](INSTALL.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
+This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. The current development version is Part 11 (enums, pattern matching, methods and traits so far). Installation and platform status are in [INSTALL.md](INSTALL.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Program structure
 
@@ -11,6 +11,8 @@ A program is a sequence of top-level items:
 - `gpu fn name(params) { ... }` — GPU kernel (see [GPU.md](GPU.md))
 - `struct Name<T, ...> { field: Type, ... }` — struct
 - `enum Name<T, ...> { Unit, Tuple(Type, ...), Named { field: Type, ... } }` — tagged union / algebraic data type
+- `impl [<T, ...>] Type { fn ... }` — inherent methods and associated functions; `impl Trait for Type { fn ... }` implements a trait
+- `trait Name { fn required(&self, ...) -> T; fn default(&self, ...) -> T { ... } }` — trait declaration with required and default methods
 - `const NAME: Type = expr;` — compile-time constant
 - `extern "C" fn name(params) -> ReturnType;` — C ABI declaration
 
@@ -38,6 +40,7 @@ Comments: `// line comments`. Identifiers are ASCII letters, digits, and `_`, no
 | `struct` | Named product type with fields; generic structs are monomorphized; `Copy` iff all fields are `Copy`; no recursive structs |
 | `enum` | Native tagged union with unit, tuple-payload and named-field variants; generic enums are monomorphized; `Copy` iff every variant field is `Copy`; 4-byte tag plus aligned payload; no direct recursive enums |
 | `&T`, `&mut T` | References; allowed as function parameters, local borrow bindings, call arguments, and cast to raw pointers. `&T` is `Copy`; `&mut T` is move-only. No reference fields, arrays, `Vec` elements, or return values. |
+| `Self` | In an `impl` or trait default method, the impl target type; usable in type annotations, struct literals (`Self { ... }`), enum variants (`Self::Variant(...)`), and associated paths (`Self::function(...)`). |
 | `*T`, `*mut T` | Raw pointers; created with `&place as *T` / `&mut place as *mut T`; read/write only with `ptr_read`/`ptr_write` inside `unsafe` |
 | `Task<T>` | Handle returned by `spawn`; move-only; consumed by `join` |
 | `GpuBuf<T>` | Handle returned by `gpu.alloc`; move-only; `T` is `f32` or `i32` |
@@ -69,7 +72,7 @@ Precedence low to high: assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=
 - Comparisons require matching operand types; results are `bool`.
 - `as` casts between scalars, bool, and raw pointers. Reference-to-raw-pointer cast is allowed only directly on a borrow expression inside `as` (`&x as *T`). Float-to-integer and integer-to-float casts follow LLVM truncation/conversion rules.
 - Field access `p.x` peels references automatically for reading. Indexing `v[i]` works on arrays, `Vec<T>`, and GPU slices. The index may be any integer type; arrays and `Vec` bounds-check and abort on out-of-range (negative signed indices become huge unsigned and fail). These checks are part of the language semantics: the optimizer may version a loop with a runtime guard to skip redundant checks in a fast path, but the original checked loop remains as the fallback, so an out-of-range access still aborts.
-- No tuple expressions, no string formatting macros, no operator overloading, no `impl` methods.
+- No tuple expressions, no string formatting macros, and no operator overloading.
 
 ## Control flow
 
@@ -109,16 +112,55 @@ let b = match Shape::Rect { w: 3, h: 4 } {
 - Enum values are constructed as `Enum::Variant`, `Enum::Variant(args...)` or `Enum::Variant { field: value, ... }`. Generic enums take a turbofish `Option::<i64>::Some(1)` or infer type arguments from an expected type or a tuple-variant argument (`Option::Some(7)` infers `Option<i64>`).
 - `match scrutinee { pattern (if guard)? => body, ... }` supports enum patterns (including nested enum patterns and shorthand field bindings), integer patterns (including negative literals), `bool` patterns, wildcard `_`, and variable bindings. Bindings are immutable in the arm.
 - Exhaustiveness and arm reachability are checked with a structural pattern matrix over bools, enums and integer wildcards; missing cases and unreachable nested arm patterns are compile errors. Guards do not count toward exhaustiveness.
-- Matching consumes a non-Copy scrutinee, moves non-Copy payload fields into bindings, and drops unmatched payload fields of the selected variant exactly once. Guards require a `Copy` scrutinee in this milestone, and moving a non-Copy binding inside a guard is rejected so failed guards cannot leave later arms with moved values; temporaries created by a guard are dropped on both the true and false edges.
+- Matching consumes a non-Copy owned scrutinee, moves non-Copy payload fields into bindings, and drops unmatched payload fields of the selected variant exactly once. Guards on owned scrutinees require a `Copy` scrutinee, and moving a non-Copy binding inside a guard is rejected so failed guards cannot leave later arms with moved values; temporaries created by a guard are dropped on both the true and false edges.
+- Borrowed matching is supported for `&Enum`, `&i64` and `&bool` scrutinees (for example `match self { ... }` inside `&self` methods). A borrowed match never moves or drops the scrutinee or its payloads, so payload bindings must be `Copy`; binding a non-Copy payload from a borrowed match is a compile error (use `_` to ignore it). Guards are allowed on borrowed matches.
 - Tuple types/patterns, or-patterns (`A | B`), `..` rest patterns, and enum/`match` inside `gpu fn` are not implemented yet.
+
+## Methods and traits
+
+```flux
+struct Point { x: i64, y: i64 }
+
+impl Point {
+    fn new(x: i64, y: i64) -> Point { Point { x: x, y: y } }
+    fn sum(&self) -> i64 { self.x + self.y }
+    fn translate(&mut self, dx: i64) { self.x = self.x + dx; }
+}
+
+trait Scored {
+    fn score(&self) -> i64;
+    fn doubled(&self) -> i64 { self.score() * 2 }  // default method
+}
+
+impl Scored for Point {
+    fn score(&self) -> i64 { self.sum() }
+}
+
+fn print_score<T: Scored>(value: &T) -> i64 { value.doubled() }
+
+let mut p = Point::new(3, 4);
+p.translate(2);
+let s = p.sum();              // method call: 9
+let d = print_score(&p);      // static dispatch: 18
+```
+
+- An `impl` block adds methods and associated functions to a named struct, enum or primitive type. Generic impls are written `impl<T> Pair<T> { ... }`; every impl type parameter must appear in the target type. Impl targets are matched structurally against concrete receiver types: `impl Has for Pair<i64>` implements the trait only for `Pair<i64>`, while `impl<T> Has for Pair<T>` covers every `Pair<T>`. Disjoint impl targets may define methods with the same name (for example `impl Pair<i64> { fn first(&self) -> i64 }` and `impl Pair<String> { fn first(&self) -> usize }`); calls resolve by the concrete receiver type. Overlapping impl targets for the same trait or method name are rejected as conflicts.
+- `Self` means the impl target type in type annotations and expressions: `Self::origin()`, `Self::Some(x)`, `Self { ... }`, and `Self::Variant { ... }` work inside impls and trait defaults. In a trait impl, a method signature may spell `Self` or the concrete target type; both are accepted as matching the trait declaration. Using `Self` outside an impl/trait context is a compile error.
+- Receivers are `self` (by value), `&self` (shared borrow) or `&mut self` (mutable borrow), and must be the first parameter. Without a `self` parameter the function is an associated function called as `Type::name(...)` (for example `Point::new(3, 4)`). Calling an associated function with `.` or an instance method with `Type::` is a compile error.
+- Method calls resolve at compile time by receiver type and method name and compile to direct calls under the method's qualified symbol. Generic impl arguments are inferred from the receiver type; generic associated-function arguments are inferred from the expected type, a turbofish (`Pair::<i64>::new(1, 2)`), or constructor arguments (`Pair::new(1, 2)` infers `T = i64`). Generic methods accept a turbofish on the method call (`value.convert::<U>(...)`) or infer type parameters from their arguments.
+- A trait declares required methods ending in `;` and optional default methods with a body. A trait impl must implement every required method with a matching signature (parameter types, receiver, return type, generic parameter count and bounds); extra methods, missing methods, duplicate trait impls, duplicate method names on one type, and conflicting signatures are diagnosed. Default methods are instantiated for each implementing type and may be overridden.
+- Trait bounds are supported on generic functions, methods and impls: `fn f<T: Scored + Label>(x: &T)`, `impl<T: Scored> Wrapper<T>`. Bounds are checked against the full concrete instantiation when a generic function or method is created, so `impl Has for Pair<i64>` satisfies the bound for `Pair<i64>` but not for `Pair<String>`; missing impls produce `type X does not implement trait 'Y'` diagnostics at call sites. `Copy` is not a trait, so use `T: Trait` for traits and rely on monomorphization for operator/field requirements. Because generic bodies are still type-checked per concrete instantiation, inherent methods available on the concrete type remain callable inside a generic body even if they are not part of the declared bound; the bound controls which instantiations are accepted.
+- Dispatch is static and monomorphized; there is no vtable or trait-object representation. Generic trait declarations (`trait Foo<T>`), associated types, trait objects (`dyn Trait`), supertraits and negative impls are rejected or not implemented yet. A type cannot implement two traits that define the same method name because method lookup by `(type, name)` must be unambiguous.
+- Methods are checked by the borrow checker: `&mut self` cannot be called through `&T`, through a shared reference to the receiver, or on a constant; variables need `let mut`. Calling `&mut self` on a temporary value is allowed and mutates only that temporary. `self` moves a non-`Copy` receiver and cannot be called on a reference; arguments follow the same borrow rules as functions. Argument borrows stay active during the receiver check, so calls that alias the receiver with their own arguments (such as `s.m(&mut s)`, `s.m(&s)`, or by-value `s.m(&mut s)`) are rejected. Primitive-type methods with `&self`/`&mut self` cannot dereference `self` in expressions (FLUX has no dereference operator), and `mut self` receivers are not supported. Methods are not available inside `gpu fn` kernels.
+- All items and methods are globally visible in this milestone; `pub`/private visibility and module paths arrive with the module system.
 
 ## Functions, generics, and comptime
 
-- Functions are checked and compiled per concrete instantiation. Generic functions `fn add<T>(a: T, b: T) -> T` are monomorphized for each type used. Type arguments are given with turbofish `add::<i64>(1, 2)` or inferred from argument types. There are no trait bounds: a generic body is checked against each concrete instantiation, so `+` works for types that support `+`.
+- Functions are checked and compiled per concrete instantiation. Generic functions `fn add<T>(a: T, b: T) -> T` are monomorphized for each type used. Type arguments are given with turbofish `add::<i64>(1, 2)` or inferred from argument types. Generic functions, methods and impls accept trait bounds such as `fn f<T: Scored>(x: &T)`; because bodies are checked per concrete instantiation, other requirements (operators, fields) are also checked on the instantiated types.
 - Generic structs `struct Pair<T> { a: T, b: T }` are monomorphized: `Pair::<i64> { a: 1, b: 2 }` or by expected type from a `let` annotation/function parameter.
 - `comptime fn` calls and pure constant expressions are evaluated by FLUX's own constant evaluator for `const` declarations, array lengths, and repeat counts `[value; N]`. Comptime functions support parameters, arithmetic, comparisons, `if`/`else`, and recursion. The evaluator has a step budget to stop runaway evaluation.
 - Functions without an explicit return type return `()`; falling off the end is allowed only for unit functions. Missing a return value in a non-unit function is a compile error.
-- No closures, function pointers as values, variadics, default arguments, or overloading.
+- No closures, function pointers as values, variadics, default arguments, or function/method overloading.
 
 ## Structs
 

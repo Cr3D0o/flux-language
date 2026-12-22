@@ -498,6 +498,12 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn check_receiver(&self, recv: &Expr, access: Access, state: &mut State, report: bool, fn_name: &str) -> Result<(), CompileError> {
+        if matches!(recv.kind, ExprKind::Var(_)) && self.local_of(recv).is_none() && access == Access::Mutate {
+            if report {
+                return self.err("cannot mutably borrow a constant".to_string(), recv.span);
+            }
+            return Ok(());
+        }
         if let (Ty::Ref(_, ref_mut), ExprKind::Var(_)) = (self.ty(recv), &recv.kind) {
             if let Some(b) = self.local_of(recv) {
                 return match access {
@@ -511,6 +517,31 @@ impl<'a> BorrowChecker<'a> {
 
     fn check_method(&self, e: &Expr, receiver: &Expr, args: &[Expr], state: &mut State, report: bool, fn_name: &str) -> Result<(), CompileError> {
         let info = self.prog.call_info.get(&e.id).cloned().unwrap_or(CallInfo { kind: CallKind::Method(BuiltinMethod::Len), ret: Ty::Unit });
+        if let CallKind::Fn(target) = info.kind.clone() {
+            let Some(&idx) = self.prog.fn_by_name.get(&target) else { return Ok(()) };
+            let inst = self.prog.functions[idx].clone();
+            if !inst.params.first().map(|(n, _)| n == "self").unwrap_or(false) {
+                return Ok(());
+            }
+            let self_pty = inst.params[0].1.clone();
+            state.push_scope();
+            for (i, a) in args.iter().enumerate() {
+                let pt = inst.params.get(i + 1).map(|(_, t)| t.clone()).unwrap_or(Ty::Unit);
+                if let Ty::Ref(_, pm) = pt {
+                    self.check_ref_arg(a, pm, state, report, fn_name)?;
+                } else {
+                    self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                }
+            }
+            // Keep argument loans active while checking the receiver so a call
+            // cannot alias its own receiver (for example s.m(&mut s)).
+            let res = match self_pty {
+                Ty::Ref(_, pm) => self.check_receiver(receiver, if pm { Access::Mutate } else { Access::Read }, state, report, fn_name),
+                _ => self.check_expr(receiver, Mode::Value, state, report, fn_name),
+            };
+            state.pop_scope();
+            return res;
+        }
         let CallKind::Method(m) = info.kind else { return Ok(()) };
         match m {
             BuiltinMethod::Len | BuiltinMethod::ToString | BuiltinMethod::Capacity
@@ -762,12 +793,22 @@ impl<'a> BorrowChecker<'a> {
                 }
                 Ok(())
             }
-            ExprKind::EnumPath { .. } => Ok(()),
-            ExprKind::EnumTupleLit { args, .. } => {
-                for a in args {
-                    self.check_expr(a, Mode::Value, state, report, fn_name)?;
+            ExprKind::EnumPath { .. } => {
+                if self.prog.call_info.contains_key(&e.id) {
+                    self.check_call(e, &[], state, report, fn_name)
+                } else {
+                    Ok(())
                 }
-                Ok(())
+            }
+            ExprKind::EnumTupleLit { args, .. } => {
+                if self.prog.call_info.contains_key(&e.id) {
+                    self.check_call(e, args, state, report, fn_name)
+                } else {
+                    for a in args {
+                        self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                    }
+                    Ok(())
+                }
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.check_expr(scrutinee, Mode::Value, state, report, fn_name)?;

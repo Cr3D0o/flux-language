@@ -131,8 +131,9 @@ impl Checker {
         let env: HashMap<String, Ty> = HashMap::new();
         for idx in 0..n {
             let is_extern = self.fn_templates[idx].is_extern;
+            let is_method = self.fn_templates[idx].is_method;
             let decl = self.fn_templates[idx].decl.clone();
-            if is_extern || decl.type_params.is_empty() {
+            if !is_method && (is_extern || decl.type_params.is_empty()) {
                 self.instantiate(idx, &env)?;
             }
         }
@@ -641,11 +642,29 @@ impl Checker {
                 elem
             }
             ExprKind::StructLit { name, type_args, fields } => {
-                let Some(&tidx) = self.struct_by_name.get(name) else {
+                let self_sid = if name == "Self" {
+                    match ctx.type_env.get("Self").cloned() {
+                        Some(Ty::Struct(id)) => Some(id),
+                        Some(_) => return Err(CompileError::new("'Self' is not a struct in this context", span)),
+                        None => return Err(CompileError::new("'Self' is only available inside an impl or trait definition", span)),
+                    }
+                } else {
+                    None
+                };
+                let tidx = if let Some(sid0) = self_sid {
+                    if !type_args.is_empty() {
+                        return Err(CompileError::new("'Self' does not take type arguments", span));
+                    }
+                    self.out.structs[sid0 as usize].template
+                } else if let Some(&tidx) = self.struct_by_name.get(name) {
+                    tidx
+                } else {
                     return Err(CompileError::new(format!("unknown struct '{name}'"), span));
                 };
                 let tmpl = self.struct_templates[tidx].clone();
-                let sid: u32 = if !type_args.is_empty() {
+                let sid: u32 = if let Some(sid0) = self_sid {
+                    sid0
+                } else if !type_args.is_empty() {
                     let targs = self.resolve_type_args(type_args, ctx)?;
                     let id = self.instantiate_struct(tidx, targs, span)?;
                     if let Some(Ty::Struct(expected_id)) = expected {
@@ -690,21 +709,100 @@ impl Checker {
                 Ty::Struct(sid)
             }
             ExprKind::EnumPath { enum_name, type_args, variant } => {
-                let eid = self.resolve_enum_for_expr(enum_name, type_args, expected, ctx, span)?;
-                let inst = self.out.enums[eid as usize].clone();
-                let Some(v) = inst.variants.iter().find(|v| v.name == *variant) else {
-                    return Err(CompileError::new(format!("enum '{}' has no variant '{}'", inst.name, variant), span));
-                };
-                if v.shape != VariantShape::Unit {
-                    return Err(CompileError::new(format!("variant '{}::{}' expects payload values", inst.name, variant), span));
+                if enum_name == "Self" && matches!(ctx.type_env.get("Self"), Some(Ty::Enum(_))) {
+                    let Some(Ty::Enum(eid)) = ctx.type_env.get("Self").cloned() else { unreachable!() };
+                    if !type_args.is_empty() {
+                        return Err(CompileError::new("'Self' does not take type arguments", span));
+                    }
+                    let inst = self.out.enums[eid as usize].clone();
+                    if let Some(v) = inst.variants.iter().find(|v| v.name == *variant) {
+                        if v.shape != VariantShape::Unit {
+                            return Err(CompileError::new(format!("variant '{}::{}' expects payload values", inst.name, variant), span));
+                        }
+                        Ty::Enum(eid)
+                    } else if let Some(ret) = self.try_check_associated_call(e, enum_name, type_args, variant, &[], expected, ctx, span)? {
+                        ret
+                    } else {
+                        return Err(CompileError::new(format!("enum '{}' has no variant '{}'", inst.name, variant), span));
+                    }
+                } else if let Some(&tidx) = self.enum_by_name.get(enum_name) {
+                    let tmpl = self.enum_templates[tidx].clone();
+                    if tmpl.variants.iter().any(|v| v.name == *variant) {
+                        let eid = self.resolve_enum_for_expr(enum_name, type_args, expected, ctx, span)?;
+                        let inst = self.out.enums[eid as usize].clone();
+                        let v = inst.variants.iter().find(|v| v.name == *variant).unwrap();
+                        if v.shape != VariantShape::Unit {
+                            return Err(CompileError::new(format!("variant '{}::{}' expects payload values", inst.name, variant), span));
+                        }
+                        Ty::Enum(eid)
+                    } else if let Some(ret) = self.try_check_associated_call(e, enum_name, type_args, variant, &[], expected, ctx, span)? {
+                        ret
+                    } else {
+                        return Err(CompileError::new(format!("enum '{}' has no variant '{}'", tmpl.name, variant), span));
+                    }
+                } else if let Some(ret) = self.try_check_associated_call(e, enum_name, type_args, variant, &[], expected, ctx, span)? {
+                    ret
+                } else if self.struct_by_name.contains_key(enum_name) || is_primitive_type_name(enum_name) {
+                    return Err(CompileError::new(format!("type '{enum_name}' has no associated function '{variant}'"), span));
+                } else {
+                    return Err(CompileError::new(format!("unknown enum or type '{enum_name}'"), span));
                 }
-                Ty::Enum(eid)
             }
             ExprKind::EnumTupleLit { enum_name, type_args, variant, args } => {
-                self.check_enum_tuple_lit(enum_name, type_args, variant, args, expected, ctx, span)?
+                if enum_name == "Self" && matches!(ctx.type_env.get("Self"), Some(Ty::Enum(_))) {
+                    let Some(Ty::Enum(eid)) = ctx.type_env.get("Self").cloned() else { unreachable!() };
+                    if !type_args.is_empty() {
+                        return Err(CompileError::new("'Self' does not take type arguments", span));
+                    }
+                    let inst = self.out.enums[eid as usize].clone();
+                    if let Some(v) = inst.variants.iter().find(|v| v.name == *variant) {
+                        if v.shape != VariantShape::Tuple {
+                            return Err(CompileError::new(format!("variant '{}::{}' is not a tuple variant", inst.name, variant), span));
+                        }
+                        if v.fields.len() != args.len() {
+                            return Err(CompileError::new(format!("variant '{}::{}' expects {} values, got {}", inst.name, variant, v.fields.len(), args.len()), span));
+                        }
+                        for (i, (arg, (_, fty))) in args.iter().zip(v.fields.iter()).enumerate() {
+                            let aty = self.check_expr(arg, Some(fty), false, ctx)?;
+                            if !ty_matches(&aty, fty) {
+                                return Err(CompileError::new(format!("variant '{}::{}' field {} expects {} but got {}", inst.name, variant, i, display_ty(fty), display_ty(&aty)), arg.span));
+                            }
+                        }
+                        Ty::Enum(eid)
+                    } else if let Some(ret) = self.try_check_associated_call(e, enum_name, type_args, variant, args, expected, ctx, span)? {
+                        ret
+                    } else {
+                        return Err(CompileError::new(format!("enum '{}' has no variant '{}'", inst.name, variant), span));
+                    }
+                } else if let Some(&tidx) = self.enum_by_name.get(enum_name) {
+                    let tmpl = self.enum_templates[tidx].clone();
+                    if tmpl.variants.iter().any(|v| v.name == *variant) {
+                        self.check_enum_tuple_lit(enum_name, type_args, variant, args, expected, ctx, span)?
+                    } else if let Some(ret) = self.try_check_associated_call(e, enum_name, type_args, variant, args, expected, ctx, span)? {
+                        ret
+                    } else {
+                        return Err(CompileError::new(format!("enum '{}' has no variant '{}'", tmpl.name, variant), span));
+                    }
+                } else if let Some(ret) = self.try_check_associated_call(e, enum_name, type_args, variant, args, expected, ctx, span)? {
+                    ret
+                } else if self.struct_by_name.contains_key(enum_name) || is_primitive_type_name(enum_name) {
+                    return Err(CompileError::new(format!("type '{enum_name}' has no associated function '{variant}'"), span));
+                } else {
+                    return Err(CompileError::new(format!("unknown enum or type '{enum_name}'"), span));
+                }
             }
             ExprKind::EnumNamedLit { enum_name, type_args, variant, fields } => {
-                let eid = self.resolve_enum_for_expr(enum_name, type_args, expected, ctx, span)?;
+                let eid = if enum_name == "Self" {
+                    let Some(Ty::Enum(eid)) = ctx.type_env.get("Self").cloned() else {
+                        return Err(CompileError::new("'Self::...' is only available for enum impls and traits implemented for enums", span));
+                    };
+                    if !type_args.is_empty() {
+                        return Err(CompileError::new("'Self' does not take type arguments", span));
+                    }
+                    eid
+                } else {
+                    self.resolve_enum_for_expr(enum_name, type_args, expected, ctx, span)?
+                };
                 let inst = self.out.enums[eid as usize].clone();
                 let Some(v) = inst.variants.iter().find(|v| v.name == *variant) else {
                     return Err(CompileError::new(format!("enum '{}' has no variant '{}'", inst.name, variant), span));
@@ -1609,6 +1707,7 @@ impl Checker {
                 }
             }
         }
+        self.validate_trait_bounds(&decl, &fenv, span)?;
         let inst_idx = self.instantiate(tidx, &fenv)?;
         let inst = self.out.functions[inst_idx].clone();
         if args.len() != inst.params.len() {
@@ -1694,6 +1793,16 @@ impl Checker {
                                     }
                                 }
                             }
+                        } else if let Some(&tidx) = self.enum_by_name.get(n) {
+                            if let Ty::Enum(eid) = actual {
+                                let inst = self.out.enums[*eid as usize].clone();
+                                let tmpl = self.enum_templates[tidx].clone();
+                                if inst.template == tidx && inst.type_args.len() == args.len() && args.len() == tmpl.type_params.len() {
+                                    for (a, act) in args.iter().zip(inst.type_args.iter()) {
+                                        self.infer_pattern(a, act, tp, binds, span)?;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1730,22 +1839,506 @@ impl Checker {
         }
     }
 
+    fn owner_name_of_ty(&self, ty: &Ty) -> Option<String> {
+        Some(match ty {
+            Ty::Struct(id) => {
+                let inst = &self.out.structs[*id as usize];
+                self.struct_templates[inst.template].name.clone()
+            }
+            Ty::Enum(id) => {
+                let inst = &self.out.enums[*id as usize];
+                self.enum_templates[inst.template].name.clone()
+            }
+            Ty::Bool => "bool".to_string(),
+            Ty::I32 => "i32".to_string(),
+            Ty::I64 => "i64".to_string(),
+            Ty::U64 => "u64".to_string(),
+            Ty::Usize => "usize".to_string(),
+            Ty::F32 => "f32".to_string(),
+            Ty::F64 => "f64".to_string(),
+            Ty::Str => "str".to_string(),
+            Ty::String => "String".to_string(),
+            Ty::Bytes => "Bytes".to_string(),
+            _ => return None,
+        })
+    }
+
+    fn target_te_matches_ty(&self, te: &TypeExpr, impl_params: &[String], ty: &Ty, binds: &mut HashMap<String, Ty>) -> bool {
+        match &te.kind {
+            TypeExprKind::Named(n, args) => {
+                if args.is_empty() && impl_params.iter().any(|p| p == n) {
+                    if let Some(prev) = binds.get(n) {
+                        return prev == ty;
+                    }
+                    binds.insert(n.clone(), ty.clone());
+                    return true;
+                }
+                if args.is_empty() {
+                    let prim = match n.as_str() {
+                        "unit" | "()" => Some(Ty::Unit),
+                        "bool" => Some(Ty::Bool),
+                        "i32" => Some(Ty::I32),
+                        "i64" => Some(Ty::I64),
+                        "u64" => Some(Ty::U64),
+                        "usize" => Some(Ty::Usize),
+                        "f32" => Some(Ty::F32),
+                        "f64" => Some(Ty::F64),
+                        "str" => Some(Ty::Str),
+                        "String" => Some(Ty::String),
+                        "Bytes" => Some(Ty::Bytes),
+                        _ => None,
+                    };
+                    if let Some(p) = prim {
+                        return *ty == p;
+                    }
+                }
+                match ty {
+                    Ty::Vec(inner) if n == "Vec" && args.len() == 1 => self.target_te_matches_ty(&args[0], impl_params, inner, binds),
+                    Ty::GpuBuf(inner) if n == "GpuBuf" && args.len() == 1 => self.target_te_matches_ty(&args[0], impl_params, inner, binds),
+                    Ty::Task(inner) if n == "Task" && args.len() == 1 => self.target_te_matches_ty(&args[0], impl_params, inner, binds),
+                    Ty::Struct(id) => {
+                        let inst = self.out.structs[*id as usize].clone();
+                        let tmpl = self.struct_templates[inst.template].clone();
+                        tmpl.name == *n && inst.type_args.len() == args.len()
+                            && args.iter().zip(inst.type_args.iter()).all(|(a, t)| self.target_te_matches_ty(a, impl_params, t, binds))
+                    }
+                    Ty::Enum(id) => {
+                        let inst = self.out.enums[*id as usize].clone();
+                        let tmpl = self.enum_templates[inst.template].clone();
+                        tmpl.name == *n && inst.type_args.len() == args.len()
+                            && args.iter().zip(inst.type_args.iter()).all(|(a, t)| self.target_te_matches_ty(a, impl_params, t, binds))
+                    }
+                    _ => false,
+                }
+            }
+            TypeExprKind::Ref(m, inner) => match ty {
+                Ty::Ref(t, tm) => m == tm && self.target_te_matches_ty(inner, impl_params, t, binds),
+                _ => false,
+            },
+            TypeExprKind::Ptr(m, inner) => match ty {
+                Ty::Ptr(t, tm) => m == tm && self.target_te_matches_ty(inner, impl_params, t, binds),
+                _ => false,
+            },
+            TypeExprKind::Slice(inner) => match ty {
+                Ty::Slice(t, _) => self.target_te_matches_ty(inner, impl_params, t, binds),
+                _ => false,
+            },
+            TypeExprKind::Array(inner, len_expr) => match ty {
+                Ty::Array(t, n) => {
+                    let cv = match eval_const_expr(len_expr, &self.out.const_vals, &self.comptime_fns) {
+                        Ok(v) => v,
+                        Err(_) => return false,
+                    };
+                    matches!(cv, ConstVal::Int(i) if i >= 0 && i as usize == *n)
+                        && self.target_te_matches_ty(inner, impl_params, t, binds)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn find_method(&self, owner: &str, name: &str, owner_ty: &Ty) -> Option<MethodEntry> {
+        let list = self.methods.get(&(owner.to_string(), name.to_string()))?;
+        for e in list {
+            let mut binds: HashMap<String, Ty> = HashMap::new();
+            if self.target_te_matches_ty(&e.target_te, &e.impl_params, owner_ty, &mut binds)
+                && e.impl_params.iter().all(|p| binds.contains_key(p))
+            {
+                return Some(e.clone());
+            }
+        }
+        None
+    }
+
+    fn trait_impl_exists_for_ty(&self, trait_name: &str, ty: &Ty) -> bool {
+        let Some(owner) = self.owner_name_of_ty(ty) else { return false };
+        self.trait_impls.iter().any(|ti| {
+            ti.trait_name == trait_name && ti.owner == owner && {
+                let mut binds: HashMap<String, Ty> = HashMap::new();
+                self.target_te_matches_ty(&ti.target_te, &ti.impl_params, ty, &mut binds)
+                    && ti.impl_params.iter().all(|p| binds.contains_key(p))
+            }
+        })
+    }
+
+    fn resolve_impl_env(&mut self, entry: &MethodEntry, owner_ty: &Ty, span: Span) -> Result<HashMap<String, Ty>, CompileError> {
+        let tp_index: HashMap<String, usize> = entry.impl_params.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+        let mut binds: Vec<Option<Ty>> = vec![None; entry.impl_params.len()];
+        self.infer_pattern(&entry.target_te, owner_ty, &tp_index, &mut binds, span)?;
+        let mut fenv = HashMap::new();
+        for (i, tp) in entry.impl_params.iter().enumerate() {
+            match &binds[i] {
+                Some(t) => { fenv.insert(tp.clone(), t.clone()); }
+                None => return Err(CompileError::new(format!("cannot infer impl type parameter '{tp}' from {}", self.describe_ty(owner_ty)), span)),
+            }
+        }
+        fenv.insert("Self".to_string(), owner_ty.clone());
+        let resolved = self.resolve_type(&entry.target_te, &fenv, false)?;
+        if &resolved != owner_ty {
+            return Err(CompileError::new(format!("method target type does not match {}", self.describe_ty(owner_ty)), span));
+        }
+        Ok(fenv)
+    }
+
+    fn describe_ty(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::Struct(id) => self.out.structs[*id as usize].name.clone(),
+            Ty::Enum(id) => self.out.enums[*id as usize].name.clone(),
+            Ty::Ref(inner, mutable) => format!("&{}{}", if *mutable { "mut " } else { "" }, self.describe_ty(inner)),
+            Ty::Ptr(inner, mutable) => format!("*{}{}", if *mutable { "mut " } else { "const " }, self.describe_ty(inner)),
+            _ => display_ty(ty),
+        }
+    }
+
+    fn validate_trait_bounds(&self, decl: &FnDecl, fenv: &HashMap<String, Ty>, span: Span) -> Result<(), CompileError> {
+        for (tp, bounds) in decl.type_params.iter().zip(decl.type_bounds.iter()) {
+            if bounds.is_empty() {
+                continue;
+            }
+            let Some(ty) = fenv.get(tp) else {
+                return Err(CompileError::new(format!("missing type argument for '{tp}'"), span));
+            };
+            for tr in bounds {
+                if !self.trait_decls.contains_key(tr) {
+                    return Err(CompileError::new(format!("unknown trait '{tr}' in trait bound"), span));
+                }
+                if !self.trait_impl_exists_for_ty(tr, ty) {
+                    return Err(CompileError::new(format!("type {} does not implement trait '{}'", self.describe_ty(ty), tr), span));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_owner_ty_for_name(&mut self, name: &str, type_args: &[TypeExpr], expected: Option<&Ty>, ctx: &mut FnCtx, span: Span) -> Result<Option<Ty>, CompileError> {
+        if let Some(&tidx) = self.struct_by_name.get(name) {
+            let tmpl = self.struct_templates[tidx].clone();
+            let sid = if !type_args.is_empty() {
+                let targs = self.resolve_type_args(type_args, ctx)?;
+                let id = self.instantiate_struct(tidx, targs, span)?;
+                if let Some(Ty::Struct(eid)) = expected {
+                    if *eid != id {
+                        return Err(CompileError::new("associated function type arguments do not match the expected struct type", span));
+                    }
+                }
+                id
+            } else if let Some(Ty::Struct(eid)) = expected {
+                if self.out.structs[*eid as usize].template == tidx {
+                    *eid
+                } else {
+                    return Err(CompileError::new(format!("expected struct '{}' but found associated call on '{name}'", self.out.structs[*eid as usize].name), span));
+                }
+            } else if tmpl.type_params.is_empty() {
+                self.instantiate_struct(tidx, vec![], span)?
+            } else {
+                return Err(CompileError::new(format!("type '{}' needs type arguments; write {}::<...>::... or add a type annotation", name, name), span));
+            };
+            return Ok(Some(Ty::Struct(sid)));
+        }
+        if let Some(&tidx) = self.enum_by_name.get(name) {
+            let tmpl = self.enum_templates[tidx].clone();
+            let eid = if !type_args.is_empty() {
+                let targs = self.resolve_type_args(type_args, ctx)?;
+                let id = self.instantiate_enum(tidx, targs, span)?;
+                if let Some(Ty::Enum(eeid)) = expected {
+                    if *eeid != id {
+                        return Err(CompileError::new("associated function type arguments do not match the expected enum type", span));
+                    }
+                }
+                id
+            } else if let Some(Ty::Enum(eeid)) = expected {
+                if self.out.enums[*eeid as usize].template == tidx {
+                    *eeid
+                } else {
+                    return Err(CompileError::new(format!("expected enum '{}' but found associated call on '{name}'", self.out.enums[*eeid as usize].name), span));
+                }
+            } else if tmpl.type_params.is_empty() {
+                self.instantiate_enum(tidx, vec![], span)?
+            } else {
+                return Err(CompileError::new(format!("type '{}' needs type arguments; write {}::<...>::... or add a type annotation", name, name), span));
+            };
+            return Ok(Some(Ty::Enum(eid)));
+        }
+        let prim = match name {
+            "i64" => Some(Ty::I64),
+            "i32" => Some(Ty::I32),
+            "u64" => Some(Ty::U64),
+            "usize" => Some(Ty::Usize),
+            "bool" => Some(Ty::Bool),
+            "f32" => Some(Ty::F32),
+            "f64" => Some(Ty::F64),
+            "str" => Some(Ty::Str),
+            "String" => Some(Ty::String),
+            "Bytes" => Some(Ty::Bytes),
+            _ => None,
+        };
+        if let Some(t) = prim {
+            if !type_args.is_empty() {
+                return Err(CompileError::new(format!("type '{name}' does not take type arguments"), span));
+            }
+            return Ok(Some(t));
+        }
+        Ok(None)
+    }
+
+    fn check_user_method_call(&mut self, e: &Expr, recv_ty: &Ty, peeled: &Ty, name: &str, type_args: &[TypeExpr], args: &[Expr], ctx: &mut FnCtx) -> Result<Option<Ty>, CompileError> {
+        let span = e.span;
+        let Some(owner_name) = self.owner_name_of_ty(peeled) else { return Ok(None) };
+        let Some(entry) = self.find_method(&owner_name, name, peeled) else {
+            if self.methods.contains_key(&(owner_name.clone(), name.to_string())) {
+                return Err(CompileError::new(format!("method '{}' is not implemented for type {}", name, self.describe_ty(peeled)), span));
+            }
+            return Ok(None);
+        };
+        if !entry.has_self {
+            return Err(CompileError::new(format!("associated function '{}' must be called as {}::{}(...)", name, owner_name, name), span));
+        }
+        let decl = self.fn_templates[entry.fn_tidx].decl.clone();
+        let n_impl = entry.impl_params.len();
+        let method_tps = decl.type_params[n_impl..].to_vec();
+        let mut fenv = self.resolve_impl_env(&entry, peeled, span)?;
+        let mut arg_tys: Option<Vec<Ty>> = None;
+        if !type_args.is_empty() {
+            if type_args.len() != method_tps.len() {
+                return Err(CompileError::new(format!("method '{name}' expects {} type arguments, got {}", method_tps.len(), type_args.len()), span));
+            }
+            let resolved = self.resolve_type_args(type_args, ctx)?;
+            for (p, t) in method_tps.iter().zip(resolved.iter()) {
+                fenv.insert(p.clone(), t.clone());
+            }
+        } else if !method_tps.is_empty() {
+            if args.len() + 1 != decl.params.len() {
+                return Err(CompileError::new(format!("method '{name}' expects {} arguments, got {}", decl.params.len() - 1, args.len()), span));
+            }
+            let tp_index: HashMap<String, usize> = method_tps.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+            let mut binds: Vec<Option<Ty>> = vec![None; method_tps.len()];
+            let mut tys = Vec::new();
+            for (i, a) in args.iter().enumerate() {
+                let at = self.check_expr(a, None, true, ctx)?;
+                self.infer_pattern(&decl.params[i + 1].ty, &at, &tp_index, &mut binds, span)?;
+                tys.push(at);
+            }
+            for (i, tp) in method_tps.iter().enumerate() {
+                match &binds[i] {
+                    Some(t) => { fenv.insert(tp.clone(), t.clone()); }
+                    None => return Err(CompileError::new(format!("cannot infer type parameter '{tp}' for method '{name}'; use a turbofish like .{name}::<...>()"), span)),
+                }
+            }
+            arg_tys = Some(tys);
+        }
+        self.validate_trait_bounds(&decl, &fenv, span)?;
+        let inst_idx = self.instantiate(entry.fn_tidx, &fenv)?;
+        let inst = self.out.functions[inst_idx].clone();
+        if args.len() + 1 != inst.params.len() {
+            return Err(CompileError::new(format!("method '{name}' expects {} arguments, got {}", inst.params.len() - 1, args.len()), span));
+        }
+        let self_pt = &inst.params[0].1;
+        match self_pt {
+            Ty::Ref(inner, want_mut) => match recv_ty {
+                Ty::Ref(rinner, rm) => {
+                    if rinner != inner {
+                        return Err(CompileError::new(format!("method '{name}' receiver has type {}, expected {}", display_ty(recv_ty), display_ty(self_pt)), span));
+                    }
+                    if *want_mut && !*rm {
+                        return Err(CompileError::new(format!("cannot call '&mut self' method '{name}' through a shared reference"), span));
+                    }
+                }
+                other => {
+                    if other != inner.as_ref() {
+                        return Err(CompileError::new(format!("method '{name}' receiver has type {}, expected {}", display_ty(recv_ty), display_ty(self_pt)), span));
+                    }
+                }
+            },
+            other => {
+                if matches!(recv_ty, Ty::Ref(_, _)) {
+                    return Err(CompileError::new(format!("cannot call by-value method '{name}' on a reference; pass an owned value"), span));
+                }
+                if !ty_matches(recv_ty, other) {
+                    return Err(CompileError::new(format!("method '{name}' receiver has type {}, expected {}", display_ty(recv_ty), display_ty(other)), span));
+                }
+            }
+        }
+        for (i, a) in args.iter().enumerate() {
+            let pt = &inst.params[i + 1].1;
+            let at = if let Some(ref tys) = arg_tys {
+                tys[i].clone()
+            } else {
+                self.check_expr(a, Some(pt), true, ctx)?
+            };
+            if !ty_matches(&at, pt) {
+                return Err(CompileError::new(format!("argument {} to method '{name}' has type {}, expected {}", i + 1, display_ty(&at), display_ty(pt)), a.span));
+            }
+        }
+        let ret = inst.ret.clone();
+        self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Fn(inst.name.clone()), ret: ret.clone() });
+        Ok(Some(ret))
+    }
+
+    fn try_check_associated_call(&mut self, e: &Expr, type_name: &str, type_args: &[TypeExpr], assoc_name: &str, args: &[Expr], expected: Option<&Ty>, ctx: &mut FnCtx, span: Span) -> Result<Option<Ty>, CompileError> {
+        let owner_ty = if type_name == "Self" {
+            let Some(t) = ctx.type_env.get("Self").cloned() else {
+                return Err(CompileError::new("'Self' is only available inside an impl or trait definition", span));
+            };
+            if !type_args.is_empty() {
+                return Err(CompileError::new("'Self' does not take type arguments", span));
+            }
+            t
+        } else {
+            let owner_res = self.resolve_owner_ty_for_name(type_name, type_args, expected, ctx, span);
+            match owner_res {
+                Ok(Some(t)) => t,
+                Ok(None) => return Ok(None),
+                Err(err) => {
+                    let generic_owner = self.struct_by_name.get(type_name).map(|&i| !self.struct_templates[i].type_params.is_empty()).unwrap_or(false)
+                        || self.enum_by_name.get(type_name).map(|&i| !self.enum_templates[i].type_params.is_empty()).unwrap_or(false);
+                    if type_args.is_empty() && generic_owner {
+                        if let Some(entries) = self.methods.get(&(type_name.to_string(), assoc_name.to_string())).cloned() {
+                            let mut saw_self_method = false;
+                            for entry in entries {
+                                if entry.has_self {
+                                    saw_self_method = true;
+                                    continue;
+                                }
+                                let decl = self.fn_templates[entry.fn_tidx].decl.clone();
+                                let n_impl = entry.impl_params.len();
+                                let method_tps = decl.type_params[n_impl..].to_vec();
+                                if !method_tps.is_empty() || args.len() != decl.params.len() {
+                                    continue;
+                                }
+                                let tp_index: HashMap<String, usize> = entry.impl_params.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+                                let mut binds: Vec<Option<Ty>> = vec![None; entry.impl_params.len()];
+                                let mut arg_tys = Vec::new();
+                                let mut inferred_ok = true;
+                                for (i, a) in args.iter().enumerate() {
+                                    let at = self.check_expr(a, None, true, ctx)?;
+                                    if self.infer_pattern(&decl.params[i].ty, &at, &tp_index, &mut binds, span).is_err() {
+                                        inferred_ok = false;
+                                        break;
+                                    }
+                                    arg_tys.push(at);
+                                }
+                                let mut fenv: HashMap<String, Ty> = HashMap::new();
+                                if inferred_ok {
+                                    for (i, tp) in entry.impl_params.iter().enumerate() {
+                                        match &binds[i] {
+                                            Some(t) => { fenv.insert(tp.clone(), t.clone()); }
+                                            None => { inferred_ok = false; break; }
+                                        }
+                                    }
+                                }
+                                if inferred_ok {
+                                    if let Ok(target) = self.resolve_type(&entry.target_te, &fenv, false) {
+                                        let mut check_binds = HashMap::new();
+                                        if !self.target_te_matches_ty(&entry.target_te, &entry.impl_params, &target, &mut check_binds) {
+                                            continue;
+                                        }
+                                        fenv.insert("Self".to_string(), target.clone());
+                                        self.validate_trait_bounds(&decl, &fenv, span)?;
+                                        let inst_idx = self.instantiate(entry.fn_tidx, &fenv)?;
+                                        let inst = self.out.functions[inst_idx].clone();
+                                        if args.len() != inst.params.len() {
+                                            return Err(CompileError::new(format!("associated function '{}::{}' expects {} arguments, got {}", type_name, assoc_name, inst.params.len(), args.len()), span));
+                                        }
+                                        for (i, a) in args.iter().enumerate() {
+                                            let pt = &inst.params[i].1;
+                                            if !ty_matches(&arg_tys[i], pt) {
+                                                return Err(CompileError::new(format!("argument {} to '{}::{}' has type {}, expected {}", i + 1, type_name, assoc_name, self.describe_ty(&arg_tys[i]), self.describe_ty(pt)), a.span));
+                                            }
+                                        }
+                                        let ret = inst.ret.clone();
+                                        self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Fn(inst.name.clone()), ret: ret.clone() });
+                                        return Ok(Some(ret));
+                                    }
+                                }
+                            }
+                            if saw_self_method {
+                                return Err(CompileError::new(format!("method '{assoc_name}' requires a receiver; call it as value.{assoc_name}(...)"), span));
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        };
+        let owner_name = self.owner_name_of_ty(&owner_ty).unwrap_or_else(|| type_name.to_string());
+        let Some(entry) = self.find_method(&owner_name, assoc_name, &owner_ty) else {
+            if self.methods.contains_key(&(owner_name.clone(), assoc_name.to_string())) {
+                return Err(CompileError::new(format!("associated function '{}::{}' is not implemented for type {}", type_name, assoc_name, self.describe_ty(&owner_ty)), span));
+            }
+            return Ok(None);
+        };
+        if entry.has_self {
+            return Err(CompileError::new(format!("method '{assoc_name}' requires a receiver; call it as value.{assoc_name}(...)"), span));
+        }
+        let decl = self.fn_templates[entry.fn_tidx].decl.clone();
+        let n_impl = entry.impl_params.len();
+        let method_tps = decl.type_params[n_impl..].to_vec();
+        let mut fenv = self.resolve_impl_env(&entry, &owner_ty, span)?;
+        let mut arg_tys: Option<Vec<Ty>> = None;
+        if !method_tps.is_empty() {
+            if args.len() != decl.params.len() {
+                return Err(CompileError::new(format!("associated function '{}::{}' expects {} arguments, got {}", type_name, assoc_name, decl.params.len(), args.len()), span));
+            }
+            let tp_index: HashMap<String, usize> = method_tps.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+            let mut binds: Vec<Option<Ty>> = vec![None; method_tps.len()];
+            let mut tys = Vec::new();
+            for (i, a) in args.iter().enumerate() {
+                let at = self.check_expr(a, None, true, ctx)?;
+                self.infer_pattern(&decl.params[i].ty, &at, &tp_index, &mut binds, span)?;
+                tys.push(at);
+            }
+            for (i, tp) in method_tps.iter().enumerate() {
+                match &binds[i] {
+                    Some(t) => { fenv.insert(tp.clone(), t.clone()); }
+                    None => return Err(CompileError::new(format!("cannot infer type parameter '{tp}' for '{}::{}'", type_name, assoc_name), span)),
+                }
+            }
+            arg_tys = Some(tys);
+        }
+        self.validate_trait_bounds(&decl, &fenv, span)?;
+        let inst_idx = self.instantiate(entry.fn_tidx, &fenv)?;
+        let inst = self.out.functions[inst_idx].clone();
+        if args.len() != inst.params.len() {
+            return Err(CompileError::new(format!("associated function '{}::{}' expects {} arguments, got {}", type_name, assoc_name, inst.params.len(), args.len()), span));
+        }
+        for (i, a) in args.iter().enumerate() {
+            let pt = &inst.params[i].1;
+            let at = if let Some(ref tys) = arg_tys {
+                tys[i].clone()
+            } else {
+                self.check_expr(a, Some(pt), true, ctx)?
+            };
+            if !ty_matches(&at, pt) {
+                return Err(CompileError::new(format!("argument {} to '{}::{}' has type {}, expected {}", i + 1, type_name, assoc_name, self.describe_ty(&at), self.describe_ty(pt)), a.span));
+            }
+        }
+        let ret = inst.ret.clone();
+        self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Fn(inst.name.clone()), ret: ret.clone() });
+        Ok(Some(ret))
+    }
+
     fn check_method_call(&mut self, e: &Expr, receiver: &Expr, name: &str, type_args: &[TypeExpr], args: &[Expr], ctx: &mut FnCtx) -> Result<Ty, CompileError> {
         let span = e.span;
-        if !type_args.is_empty() {
-            return Err(CompileError::new("builtin methods do not take type arguments", span));
-        }
         let recv_ty = self.check_expr(receiver, None, false, ctx)?;
         let mut peeled = recv_ty.clone();
         while let Ty::Ref(inner, _) = peeled {
             peeled = *inner;
         }
         if ctx.in_kernel {
+            if !type_args.is_empty() {
+                return Err(CompileError::new("builtin methods do not take type arguments", span));
+            }
             if name == "len" && args.is_empty() && matches!(peeled, Ty::Slice(_, _)) {
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(BuiltinMethod::Len), ret: Ty::Usize });
                 return Ok(Ty::Usize);
             }
             return Err(CompileError::new("only slice.len() is supported as a method inside gpu functions", span));
+        }
+        if let Some(ret) = self.check_user_method_call(e, &recv_ty, &peeled, name, type_args, args, ctx)? {
+            return Ok(ret);
+        }
+        if !type_args.is_empty() {
+            return Err(CompileError::new("builtin methods do not take type arguments", span));
         }
         let set = |this: &mut Self, m: BuiltinMethod, ret: Ty| {
             this.out.call_info.insert(e.id, CallInfo { kind: CallKind::Method(m), ret: ret.clone() });
@@ -2809,13 +3402,16 @@ impl Checker {
         }
     }
 
-    fn check_pattern(&mut self, pat: &Pattern, expected: &Ty, ctx: &mut FnCtx, out: &mut HashMap<String, BindingId>) -> Result<(), CompileError> {
+    fn check_pattern(&mut self, pat: &Pattern, expected: &Ty, borrowed: bool, ctx: &mut FnCtx, out: &mut HashMap<String, BindingId>) -> Result<(), CompileError> {
         let span = pat.span();
         match pat {
             Pattern::Wildcard { .. } => Ok(()),
             Pattern::Binding { name, .. } => {
                 if out.contains_key(name) {
                     return Err(CompileError::new(format!("identifier '{name}' is bound more than once in this pattern"), span));
+                }
+                if borrowed && !is_copy_ty(expected, &self.out.structs, &self.out.enums) {
+                    return Err(CompileError::new(format!("cannot copy non-Copy value of type {} out of a borrowed match; match an owned value or use '_'", display_ty(expected)), span));
                 }
                 let bid = self.alloc_binding(name, expected.clone(), false, false, span);
                 ctx.scopes.last_mut().unwrap().insert(name.clone(), bid);
@@ -2842,17 +3438,23 @@ impl Checker {
                 };
                 let inst = self.out.enums[*eid as usize].clone();
                 if let Some(en) = enum_name {
-                    let Some(&tidx) = self.enum_by_name.get(en) else {
-                        return Err(CompileError::new(format!("unknown enum '{en}' in pattern"), span));
-                    };
-                    if inst.template != tidx {
-                        return Err(CompileError::new(format!("pattern for enum '{}' does not match matched value of type {}", en, inst.name), span));
-                    }
-                    if !type_args.is_empty() {
-                        let targs = self.resolve_type_args(type_args, ctx)?;
-                        let pid = self.instantiate_enum(tidx, targs, span)?;
-                        if pid != *eid {
-                            return Err(CompileError::new("enum pattern type arguments do not match matched value type", span));
+                    if en == "Self" {
+                        if !type_args.is_empty() {
+                            return Err(CompileError::new("'Self' does not take type arguments", span));
+                        }
+                    } else {
+                        let Some(&tidx) = self.enum_by_name.get(en) else {
+                            return Err(CompileError::new(format!("unknown enum '{en}' in pattern"), span));
+                        };
+                        if inst.template != tidx {
+                            return Err(CompileError::new(format!("pattern for enum '{}' does not match matched value of type {}", en, inst.name), span));
+                        }
+                        if !type_args.is_empty() {
+                            let targs = self.resolve_type_args(type_args, ctx)?;
+                            let pid = self.instantiate_enum(tidx, targs, span)?;
+                            if pid != *eid {
+                                return Err(CompileError::new("enum pattern type arguments do not match matched value type", span));
+                            }
                         }
                     }
                 }
@@ -2866,7 +3468,7 @@ impl Checker {
                             return Err(CompileError::new(format!("variant '{}::{}' expects {} pattern fields, got {}", inst.name, variant, v.fields.len(), pats.len()), span));
                         }
                         for (p, (_, fty)) in pats.iter().zip(v.fields.iter()) {
-                            self.check_pattern(p, fty, ctx, out)?;
+                            self.check_pattern(p, fty, borrowed, ctx, out)?;
                         }
                         Ok(())
                     }
@@ -2879,7 +3481,7 @@ impl Checker {
                             let Some((_, fty)) = v.fields.iter().find(|(n, _)| n == fname) else {
                                 return Err(CompileError::new(format!("variant '{}::{}' has no field '{fname}'", inst.name, variant), p.span()));
                             };
-                            self.check_pattern(p, fty, ctx, out)?;
+                            self.check_pattern(p, fty, borrowed, ctx, out)?;
                         }
                         if seen.len() != v.fields.len() {
                             for (fname, _) in &v.fields {
@@ -2899,12 +3501,18 @@ impl Checker {
     }
 
     fn check_match_expr(&mut self, e: &Expr, scrutinee: &Expr, arms: &[MatchArm], expected: Option<&Ty>, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
-        let sty = self.check_expr(scrutinee, None, false, ctx)?;
+        let raw_sty = self.check_expr(scrutinee, None, false, ctx)?;
+        let mut sty = raw_sty.clone();
+        let mut borrowed = false;
+        while let Ty::Ref(inner, _) = sty {
+            borrowed = true;
+            sty = *inner;
+        }
         if type_contains_ref(&sty) {
             return Err(CompileError::new("cannot match on a reference value; match the referenced value instead", scrutinee.span));
         }
         if !(sty == Ty::Bool || sty.is_int() || matches!(sty, Ty::Enum(_))) {
-            return Err(CompileError::new(format!("cannot match on value of type {}; supported: integers, bool, and enums", display_ty(&sty)), scrutinee.span));
+            return Err(CompileError::new(format!("cannot match on value of type {}; supported: integers, bool, and enums", display_ty(&raw_sty)), scrutinee.span));
         }
         if arms.is_empty() {
             return Err(CompileError::new("match expression must have at least one arm", e.span));
@@ -2913,15 +3521,15 @@ impl Checker {
         let mut arm_maps: Vec<HashMap<String, BindingId>> = Vec::new();
         let mut result_ty: Option<Ty> = None;
         for arm in arms {
-            if arm.guard.is_some() && !scrutinee_copy {
+            if arm.guard.is_some() && !borrowed && !scrutinee_copy {
                 return Err(CompileError::new(
-                    "match guards on a non-Copy enum value are not supported yet; match Copy values or move the payload inside the arm",
+                    "match guards on a non-Copy enum value are not supported yet; match Copy values or borrow the value with match &value",
                     arm.span,
                 ));
             }
             ctx.push_scope();
             let mut bindings = HashMap::new();
-            self.check_pattern(&arm.pattern, &sty, ctx, &mut bindings)?;
+            self.check_pattern(&arm.pattern, &sty, borrowed, ctx, &mut bindings)?;
             if let Some(g) = &arm.guard {
                 let gt = self.check_expr(g, Some(&Ty::Bool), false, ctx)?;
                 if gt != Ty::Bool {

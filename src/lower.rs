@@ -959,13 +959,23 @@ impl<'a> FnLower<'a> {
             ExprKind::GpuCall { args, .. } => self.lower_gpu(e, args),
             ExprKind::SchedCall { args, .. } => self.lower_sched(e, args),
             ExprKind::StructLit { fields, .. } => self.lower_struct_lit(e, fields),
-            ExprKind::EnumPath { variant, .. } => self.lower_enum_lit(e, variant, Vec::new()),
-            ExprKind::EnumTupleLit { variant, args, .. } => {
-                let mut vals = Vec::new();
-                for (i, a) in args.iter().enumerate() {
-                    vals.push((i, self.lower_value(a)?));
+            ExprKind::EnumPath { variant, .. } => {
+                if self.checked.call_info.contains_key(&e.id) {
+                    self.lower_call(e, "associated", &[])
+                } else {
+                    self.lower_enum_lit(e, variant, Vec::new())
                 }
-                self.lower_enum_lit(e, variant, vals)
+            }
+            ExprKind::EnumTupleLit { variant, args, .. } => {
+                if self.checked.call_info.contains_key(&e.id) {
+                    self.lower_call(e, "associated", args)
+                } else {
+                    let mut vals = Vec::new();
+                    for (i, a) in args.iter().enumerate() {
+                        vals.push((i, self.lower_value(a)?));
+                    }
+                    self.lower_enum_lit(e, variant, vals)
+                }
             }
             ExprKind::EnumNamedLit { variant, fields, .. } => {
                 let ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(Ty::Unit);
@@ -1607,13 +1617,13 @@ impl<'a> FnLower<'a> {
         Ok(())
     }
 
-    fn bind_pattern(&mut self, pat: &Pattern, base: &Place, ty: &Ty, bindings: &HashMap<String, BindingId>) -> Result<(), CompileError> {
+    fn bind_pattern(&mut self, pat: &Pattern, base: &Place, ty: &Ty, borrowed: bool, bindings: &HashMap<String, BindingId>) -> Result<(), CompileError> {
         if self.cur.is_none() {
             return Ok(());
         }
         match pat {
             Pattern::Wildcard { .. } => {
-                if is_aggregate(ty) && needs_drop(ty, &self.checked.structs, &self.checked.enums) {
+                if !borrowed && is_aggregate(ty) && needs_drop(ty, &self.checked.structs, &self.checked.enums) {
                     self.emit_drop_value(base.ptr, ty);
                 }
             }
@@ -1669,7 +1679,7 @@ impl<'a> FnLower<'a> {
                     let (_, fty) = &v.fields[fi];
                     let fp = self.addr(base.ptr, lay.variant_fields[vi][fi]);
                     let sub_place = Place { ptr: fp, ty: fty.clone(), owner: Owner::None };
-                    self.bind_pattern(sub, &sub_place, fty, bindings)?;
+                    self.bind_pattern(sub, &sub_place, fty, borrowed, bindings)?;
                 }
             }
         }
@@ -1680,13 +1690,25 @@ impl<'a> FnLower<'a> {
         if self.cur.is_none() {
             return Ok(Value::Unit);
         }
-        let sty = self.checked.expr_ty.get(&scrutinee.id).cloned().unwrap_or(Ty::Unit);
+        let raw_sty = self.checked.expr_ty.get(&scrutinee.id).cloned().unwrap_or(Ty::Unit);
+        let mut sty = raw_sty.clone();
+        let mut borrowed = false;
+        while let Ty::Ref(inner, _) = sty {
+            borrowed = true;
+            sty = *inner;
+        }
         let result_ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(Ty::Unit);
         let sv = self.lower_value(scrutinee)?;
         if self.cur.is_none() {
             return Ok(Value::Unit);
         }
-        let sptr = if is_aggregate(&sty) {
+        let sptr = if borrowed {
+            let (op, _) = Self::as_scalar(sv)?;
+            match op {
+                Operand::Val(v) => v,
+                _ => return Err(CompileError::new("internal lowering error: borrowed match scrutinee is not a pointer", scrutinee.span)),
+            }
+        } else if is_aggregate(&sty) {
             let sp = Self::as_place(sv)?;
             let (sz, al) = (size_of(&sty, &self.checked.structs, &self.checked.enums), align_of(&sty, &self.checked.structs, &self.checked.enums));
             let slot = self.new_alloca(sz.max(1), al.max(1), None);
@@ -1731,7 +1753,7 @@ impl<'a> FnLower<'a> {
             self.switch(body_bbs[ai].0);
             self.cleanup_scopes.push(Vec::new());
             let bindings = self.checked.pattern_bindings.get(&e.id).and_then(|v| v.get(ai)).cloned().unwrap_or_default();
-            self.bind_pattern(&arm.pattern, &base, &sty, &bindings)?;
+            self.bind_pattern(&arm.pattern, &base, &sty, borrowed, &bindings)?;
             if self.cur.is_none() {
                 self.cleanup_scopes.pop();
                 continue;
@@ -1914,6 +1936,90 @@ impl<'a> FnLower<'a> {
             }
             CallKind::Builtin(b) => self.lower_builtin(e, b, args, info.ret),
             CallKind::Method(_) | CallKind::Gpu(_) | CallKind::Sched(_) => Err(CompileError::new(format!("internal error: unexpected call kind for '{name}'"), e.span)),
+        }
+    }
+
+    fn lower_user_method(&mut self, e: &Expr, receiver: &Expr, args: &[Expr], target: &str, ret_ty: &Ty) -> Result<Value, CompileError> {
+        let idx = *self.checked.fn_by_name.get(target).ok_or_else(|| CompileError::new(format!("internal error: missing method function '{target}'"), e.span))?;
+        let inst = self.checked.functions[idx].clone();
+        let mut call_args: Vec<Operand> = Vec::new();
+        let mut sret_place: Option<Place> = None;
+        if is_aggregate(ret_ty) {
+            let p = self.make_temp(ret_ty);
+            call_args.push(Operand::Val(p.ptr));
+            sret_place = Some(p);
+        }
+        if inst.params.is_empty() {
+            return Err(CompileError::new("internal lowering error: method has no self parameter", e.span));
+        }
+        let recv_raw_ty = self.checked.expr_ty[&receiver.id].clone();
+        let self_pty = inst.params[0].1.clone();
+        let recv_op = if matches!(self_pty, Ty::Ref(_, _)) {
+            let ptr = if matches!(recv_raw_ty, Ty::Ref(_, _)) {
+                let (op, _) = Self::as_scalar(self.lower_value(receiver)?)?;
+                match op {
+                    Operand::Val(v) => v,
+                    _ => return Err(CompileError::new("internal error: reference receiver is not a pointer", receiver.span)),
+                }
+            } else if is_aggregate(&recv_raw_ty) {
+                self.lower_place_any(receiver)?.ptr
+            } else if match &receiver.kind {
+                ExprKind::Var(_) => matches!(self.checked.var_res.get(&receiver.id), Some(VarRes::Local(_))),
+                ExprKind::Field { .. } | ExprKind::Index { .. } => true,
+                _ => false,
+            } {
+                self.lower_place(receiver)?.ptr
+            } else {
+                let (op, irty) = Self::as_scalar(self.lower_value(receiver)?)?;
+                let slot = self.alloc_scalar_slot(&recv_raw_ty);
+                self.store(Operand::Val(slot), op, irty);
+                slot
+            };
+            Operand::Val(ptr)
+        } else {
+            let v = self.lower_value(receiver)?;
+            if is_aggregate(&self_pty) {
+                let p = Self::as_place(v)?;
+                let (sz, al) = (size_of(&self_pty, &self.checked.structs, &self.checked.enums), align_of(&self_pty, &self.checked.structs, &self.checked.enums));
+                let slot = self.new_alloca(sz.max(1), al.max(1), None);
+                self.memcpy(slot, p.ptr, sz);
+                self.kill_place(&p);
+                Operand::Val(slot)
+            } else {
+                Self::as_scalar(v)?.0
+            }
+        };
+        call_args.push(recv_op);
+        let mut arg_vals = Vec::new();
+        for a in args {
+            arg_vals.push(self.lower_value(a)?);
+        }
+        for (i, (_, pty)) in inst.params.iter().enumerate().skip(1) {
+            let v = std::mem::replace(&mut arg_vals[i - 1], Value::Unit);
+            if matches!(pty, Ty::Ref(_, _)) {
+                let (op, _) = Self::as_scalar(v)?;
+                call_args.push(op);
+            } else if is_aggregate(pty) {
+                let p = Self::as_place(v)?;
+                let (sz, al) = (size_of(pty, &self.checked.structs, &self.checked.enums), align_of(pty, &self.checked.structs, &self.checked.enums));
+                let slot = self.new_alloca(sz.max(1), al.max(1), None);
+                self.memcpy(slot, p.ptr, sz);
+                self.kill_place(&p);
+                call_args.push(Operand::Val(slot));
+            } else {
+                let (op, _) = Self::as_scalar(v)?;
+                call_args.push(op);
+            }
+        }
+        let ret_ir = if is_aggregate(ret_ty) { IrTy::Unit } else { ir_scalar_ty(ret_ty).unwrap_or(IrTy::Unit) };
+        let dst = if ret_ir == IrTy::Unit { None } else { Some(self.fresh()) };
+        self.emit(Inst::Call { dst, callee: target.to_string(), args: call_args, ret: ret_ir });
+        if let Some(p) = sret_place {
+            Ok(Value::Place(p))
+        } else if ret_ir == IrTy::Unit {
+            Ok(Value::Unit)
+        } else {
+            Ok(Value::Scalar(Operand::Val(dst.unwrap()), ret_ir))
         }
     }
 
@@ -2501,6 +2607,9 @@ impl<'a> FnLower<'a> {
 
     fn lower_method(&mut self, e: &Expr, receiver: &Expr, args: &[Expr]) -> Result<Value, CompileError> {
         let info = self.checked.call_info.get(&e.id).cloned().ok_or_else(|| CompileError::new("internal error: missing method info", e.span))?;
+        if let CallKind::Fn(target) = info.kind.clone() {
+            return self.lower_user_method(e, receiver, args, &target, &info.ret);
+        }
         let CallKind::Method(m) = info.kind else { return Err(CompileError::new("internal error: not a method call", e.span)); };
         let ret_ty = info.ret.clone();
         let recv_raw_ty = self.checked.expr_ty[&receiver.id].clone();

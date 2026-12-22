@@ -14,6 +14,8 @@ pub enum Item {
     GpuFn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Impl(ImplDecl),
+    Trait(TraitDecl),
     Const(ConstDecl),
     ExternFn(ExternFnDecl),
 }
@@ -22,6 +24,7 @@ pub enum Item {
 pub struct FnDecl {
     pub name: String,
     pub type_params: Vec<String>,
+    pub type_bounds: Vec<Vec<String>>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
@@ -70,6 +73,30 @@ pub enum VariantPayloadDecl {
     Unit,
     Tuple(Vec<TypeExpr>),
     Named(Vec<FieldDecl>),
+}
+
+#[derive(Clone, Debug)]
+pub struct ImplDecl {
+    pub type_params: Vec<String>,
+    pub type_bounds: Vec<Vec<String>>,
+    pub trait_name: Option<String>,
+    pub target: TypeExpr,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitDecl {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub methods: Vec<TraitMethodDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitMethodDecl {
+    pub decl: FnDecl,
+    pub has_default: bool,
 }
 
 #[derive(Clone, Debug)]

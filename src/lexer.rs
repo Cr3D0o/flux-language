@@ -8,7 +8,7 @@ pub enum TokenKind {
     Str(String),
     // Keywords
     Fn, Let, Mut, Return, If, Else, While, For, In, Loop, Break, Continue,
-    Struct, Enum, Const, Comptime, As, True, False, Unsafe, Extern, Gpu, Spawn, Match,
+    Struct, Enum, Trait, Impl, Const, Comptime, As, True, False, Unsafe, Extern, Gpu, Spawn, Match,
     // Punctuation
     Plus, Minus, Star, Slash, Percent, Amp, Pipe, Caret, Bang,
     Lt, Gt, Eq, EqEq, Ne, Le, Ge, AndAnd, OrOr, Shl, Shr,
@@ -103,6 +103,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
                 "continue" => TokenKind::Continue,
                 "struct" => TokenKind::Struct,
                 "enum" => TokenKind::Enum,
+                "trait" => TokenKind::Trait,
+                "impl" => TokenKind::Impl,
                 "match" => TokenKind::Match,
                 "const" => TokenKind::Const,
                 "comptime" => TokenKind::Comptime,

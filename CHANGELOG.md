@@ -12,10 +12,19 @@ change language or CLI behaviour without compatibility guarantees.
 - Runtime test `tests/runtime/language_enums_match.flux` and compile-fail coverage for non-exhaustive/unreachable matches, wrong payload types and use-after-move of matched enum values.
 
 - Guard safety: non-Copy moves inside a match guard are rejected, guard temporaries drop cleanup on both true and false branches, and pattern reachability now uses a usefulness matrix (catching nested unreachable patterns). Added regression tests for these cases.
+- User-defined methods and `impl` blocks: inherent impls, trait impls (`impl Trait for Type`), `self`/`&self`/`&mut self` receivers, associated functions (`Type::func(...)`, including inference of generic owner arguments from expected type or constructor arguments), generic impls and generic methods with turbofish or argument inference, and `Self` type resolution.
+- Native traits: trait declarations with required and default methods, signature validation for trait impls, duplicate/missing/extra method diagnostics, static dispatch through monomorphized qualified method templates, and trait bounds on generic functions/methods/impls (`<T: Trait + ...>`) checked at instantiation.
+- Borrowed pattern matching for `match self`/`match &value` on enums, integers and booleans: reads the borrowed value without moving or dropping it, allows guards, and rejects binding non-Copy payloads out of borrowed values.
+- Runtime tests `tests/runtime/language_methods_traits.flux` and `tests/runtime/language_enum_methods.flux`; compile-fail tests for trait/impl diagnostics, method receiver errors, wrong impl targets, unused impl parameters, borrowed non-Copy pattern bindings and signature mismatches.
+
+- Audit hardening: method-call borrow checking keeps argument loans active through the receiver check, rejecting self-aliasing calls (`s.m(&mut s)`, shared receiver + mutable argument, by-value receiver + mutable argument) that could previously cause double-frees. Constants can be receivers for `&self` methods via a temporary spill, while `&mut self` on a constant is rejected.
+- Trait impls and method entries now match concrete target types structurally (`impl Has for Pair<i64>` no longer satisfies `Pair<String>`; generic impls cover all substitutions). Disjoint specialized impl targets may share method names and resolve by receiver type; overlapping impls (including nested generic overlaps such as `Pair<T>` vs `Pair<Vec<U>>`) are diagnosed via structural pattern unification. `Self` works in expression paths (`Self::func`, `Self::Variant`, `Self { ... }`) and trait signatures accept either `Self` or the concrete target type.
+- Added `tests/runtime/language_method_specialization.flux` and compile-fail regressions for receiver/argument aliasing, specialized trait bound mismatches, overlapping trait impls, const mutable receivers and `Self` outside impls.
 
 ### Limits
 
-- Tuple types/patterns, or-patterns, rest patterns and enum/`match` inside GPU kernels are not implemented yet. Match guards on non-Copy enum scrutinees are rejected. Enums use a 4-byte tag (not byte-packed).
+- Tuple types/patterns, or-patterns, rest patterns and enum/`match` inside GPU kernels are not implemented yet. Match guards on owned non-Copy enum scrutinees are rejected; borrowed matches restrict bindings to `Copy` payloads. Enums use a 4-byte tag (not byte-packed).
+- Traits use static dispatch only in this milestone: no trait objects/`dyn Trait`, generic trait declarations, associated types or supertraits. Generic bodies are checked per instantiation, so trait bounds constrain which concrete instantiations are accepted but do not hide inherent methods of the concrete type inside a generic body. Methods and items are globally visible until the module/visibility milestone.
 
 ## 0.2.0 — 2026-12-21
 
