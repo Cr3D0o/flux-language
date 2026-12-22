@@ -13,6 +13,7 @@ pub enum Item {
     ComptimeFn(FnDecl),
     GpuFn(FnDecl),
     Struct(StructDecl),
+    Enum(EnumDecl),
     Const(ConstDecl),
     ExternFn(ExternFnDecl),
 }
@@ -47,6 +48,28 @@ pub struct FieldDecl {
     pub name: String,
     pub ty: TypeExpr,
     pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub variants: Vec<EnumVariantDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumVariantDecl {
+    pub name: String,
+    pub payload: VariantPayloadDecl,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum VariantPayloadDecl {
+    Unit,
+    Tuple(Vec<TypeExpr>),
+    Named(Vec<FieldDecl>),
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +170,10 @@ pub enum ExprKind {
     Field { base: Box<Expr>, name: String },
     Index { base: Box<Expr>, index: Box<Expr> },
     StructLit { name: String, type_args: Vec<TypeExpr>, fields: Vec<(String, Expr)> },
+    EnumPath { enum_name: String, type_args: Vec<TypeExpr>, variant: String },
+    EnumTupleLit { enum_name: String, type_args: Vec<TypeExpr>, variant: String, args: Vec<Expr> },
+    EnumNamedLit { enum_name: String, type_args: Vec<TypeExpr>, variant: String, fields: Vec<(String, Expr)> },
+    Match { scrutinee: Box<Expr>, arms: Vec<MatchArm> },
     ArrayLit(Vec<Expr>),
     ArrayRepeat(Box<Expr>, Box<Expr>),
     Block(Block),
@@ -159,6 +186,39 @@ pub enum ExprKind {
     Break,
     Continue,
     Spawn(Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Pattern {
+    Wildcard { span: Span },
+    Binding { name: String, span: Span },
+    Bool { value: bool, span: Span },
+    Int { value: i128, span: Span },
+    Path { enum_name: Option<String>, type_args: Vec<TypeExpr>, variant: String, fields: PatternFields, span: Span },
+}
+
+#[derive(Clone, Debug)]
+pub enum PatternFields {
+    Unit,
+    Tuple(Vec<Pattern>),
+    Named(Vec<(String, Pattern)>),
+}
+
+impl Pattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Pattern::Wildcard { span } | Pattern::Binding { span, .. } | Pattern::Bool { span, .. }
+            | Pattern::Int { span, .. } | Pattern::Path { span, .. } => *span,
+        }
+    }
 }
 
 impl Expr {

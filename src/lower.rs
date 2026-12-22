@@ -307,12 +307,12 @@ impl<'a> FnLower<'a> {
 
     fn make_temp(&mut self, ty: &Ty) -> Place {
         let (sz, al) = if is_aggregate(ty) {
-            (size_of(ty, &self.checked.structs), align_of(ty, &self.checked.structs))
+            (size_of(ty, &self.checked.structs, &self.checked.enums), align_of(ty, &self.checked.structs, &self.checked.enums))
         } else {
             scalar_size_align(ty)
         };
         let ptr = self.new_alloca(sz.max(1), al.max(1), None);
-        if needs_drop(ty, &self.checked.structs) {
+        if needs_drop(ty, &self.checked.structs, &self.checked.enums) {
             let flag = self.new_flag(1);
             self.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr, ty: ty.clone(), flag });
             Place { ptr, ty: ty.clone(), owner: Owner::Flag(flag) }
@@ -322,14 +322,14 @@ impl<'a> FnLower<'a> {
     }
 
     fn make_temp_with_zero_flag(&mut self, ty: &Ty) -> (Val, Option<Val>) {
-        let (sz, al) = (size_of(ty, &self.checked.structs), align_of(ty, &self.checked.structs));
+        let (sz, al) = (size_of(ty, &self.checked.structs, &self.checked.enums), align_of(ty, &self.checked.structs, &self.checked.enums));
         let ptr = self.new_alloca(sz.max(1), al.max(1), None);
-        let flag = if needs_drop(ty, &self.checked.structs) { Some(self.new_flag(0)) } else { None };
+        let flag = if needs_drop(ty, &self.checked.structs, &self.checked.enums) { Some(self.new_flag(0)) } else { None };
         (ptr, flag)
     }
 
     fn register_escaped_temp(&mut self, ptr: Val, ty: &Ty) -> Place {
-        if needs_drop(ty, &self.checked.structs) {
+        if needs_drop(ty, &self.checked.structs, &self.checked.enums) {
             let flag = self.new_flag(1);
             self.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr, ty: ty.clone(), flag });
             Place { ptr, ty: ty.clone(), owner: Owner::Flag(flag) }
@@ -436,9 +436,9 @@ impl<'a> FnLower<'a> {
             }
             Ty::Vec(elem) => {
                 let data = self.load(Operand::Val(ptr), IrTy::Ptr);
-                if needs_drop(elem, &self.checked.structs) {
+                if needs_drop(elem, &self.checked.structs, &self.checked.enums) {
                     let len = self.load_i64(ptr, 8);
-                    let (esize, _) = (size_of(elem, &self.checked.structs), align_of(elem, &self.checked.structs));
+                    let (esize, _) = (size_of(elem, &self.checked.structs, &self.checked.enums), align_of(elem, &self.checked.structs, &self.checked.enums));
                     let idx_slot = self.new_alloca(8, 8, Some(IrTy::I64));
                     self.store(Operand::Val(idx_slot), Operand::int(0), IrTy::I64);
                     let cond_bb = self.new_block();
@@ -471,8 +471,8 @@ impl<'a> FnLower<'a> {
                 self.store_i64(ptr, 16, Operand::int(0));
             }
             Ty::Array(elem, n) => {
-                if *n > 0 && needs_drop(elem, &self.checked.structs) {
-                    let esz = size_of(elem, &self.checked.structs);
+                if *n > 0 && needs_drop(elem, &self.checked.structs, &self.checked.enums) {
+                    let esz = size_of(elem, &self.checked.structs, &self.checked.enums);
                     let idx_slot = self.new_alloca(8, 8, Some(IrTy::I64));
                     self.store(Operand::Val(idx_slot), Operand::int(0), IrTy::I64);
                     let cond_bb = self.new_block();
@@ -499,14 +499,49 @@ impl<'a> FnLower<'a> {
             Ty::Struct(id) => {
                 let inst = &self.checked.structs[*id as usize];
                 let fields = inst.fields.clone();
-                let lay = layout(ty, &self.checked.structs);
+                let lay = layout(ty, &self.checked.structs, &self.checked.enums);
                 for (i, (_, fty)) in fields.iter().enumerate() {
-                    if needs_drop(fty, &self.checked.structs) {
+                    if needs_drop(fty, &self.checked.structs, &self.checked.enums) {
                         let off = lay.fields[i];
                         let fp = self.addr(ptr, off);
                         self.emit_drop_value(fp, fty);
                     }
                 }
+            }
+            Ty::Enum(id) => {
+                let inst = self.checked.enums[*id as usize].clone();
+                let lay = layout(ty, &self.checked.structs, &self.checked.enums);
+                let tag = self.load(Operand::Val(ptr), IrTy::I32);
+                let cont_bb = self.new_block();
+                for (vi, v) in inst.variants.iter().enumerate() {
+                    let any_drop = v.fields.iter().any(|(_, t)| needs_drop(t, &self.checked.structs, &self.checked.enums));
+                    if !any_drop || self.cur.is_none() {
+                        continue;
+                    }
+                    let eq = self.cmp(CmpOp::Eq, Operand::Val(tag), Operand::int(vi as i128), IrTy::I32);
+                    let v_bb = self.new_block();
+                    let next_bb = self.new_block();
+                    self.terminate(Term::CondBr { cond: eq, t: v_bb, f: next_bb });
+                    self.switch(v_bb);
+                    for (fi, (_, fty)) in v.fields.iter().enumerate() {
+                        if needs_drop(fty, &self.checked.structs, &self.checked.enums) {
+                            let off = lay.variant_fields[vi][fi];
+                            let fp = self.addr(ptr, off);
+                            self.emit_drop_value(fp, fty);
+                            if self.cur.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    if self.cur.is_some() {
+                        self.terminate(Term::Br(cont_bb));
+                    }
+                    self.switch(next_bb);
+                }
+                if self.cur.is_some() {
+                    self.terminate(Term::Br(cont_bb));
+                }
+                self.switch(cont_bb);
             }
             _ => {}
         }
@@ -539,7 +574,7 @@ impl<'a> FnLower<'a> {
                 }
                 let p = Self::as_place(v)?;
                 let sret = self.sret.unwrap();
-                let size = size_of(&self.ret_ty, &self.checked.structs);
+                let size = size_of(&self.ret_ty, &self.checked.structs, &self.checked.enums);
                 self.memcpy(sret, p.ptr, size);
                 self.kill_place(&p);
                 self.emit_cleanup_until(0);
@@ -585,11 +620,11 @@ impl<'a> FnLower<'a> {
                 let bid = *self.checked.let_binding.get(&stmt.id).ok_or_else(|| CompileError::new("internal error: missing let binding", stmt.span))?;
                 match (&v, is_aggregate(&ty)) {
                     (Value::Place(p), true) => {
-                        let (sz, al) = (size_of(&ty, &self.checked.structs), align_of(&ty, &self.checked.structs));
+                        let (sz, al) = (size_of(&ty, &self.checked.structs, &self.checked.enums), align_of(&ty, &self.checked.structs, &self.checked.enums));
                         let slot = self.new_alloca(sz.max(1), al.max(1), None);
                         self.memcpy(slot, p.ptr, sz);
                         self.kill_place(p);
-                        let flag = if needs_drop(&ty, &self.checked.structs) {
+                        let flag = if needs_drop(&ty, &self.checked.structs, &self.checked.enums) {
                             let fl = self.new_flag(1);
                             self.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr: slot, ty: ty.clone(), flag: fl });
                             Some(fl)
@@ -641,11 +676,11 @@ impl<'a> FnLower<'a> {
         let val = tail.unwrap_or(Value::Unit);
         let ty = self.value_ty(&val);
         if let Value::Place(p) = &val {
-            if is_aggregate(&p.ty) && !is_copy_ty(&p.ty, &self.checked.structs) && needs_drop(&p.ty, &self.checked.structs) {
+            if is_aggregate(&p.ty) && !is_copy_ty(&p.ty, &self.checked.structs, &self.checked.enums) && needs_drop(&p.ty, &self.checked.structs, &self.checked.enums) {
                 // Escape the owned result to the outer scope before inner
                 // cleanup runs. The inner owner is killed so it will not be
                 // dropped twice.
-                let (sz, al) = (size_of(&p.ty, &self.checked.structs), align_of(&p.ty, &self.checked.structs));
+                let (sz, al) = (size_of(&p.ty, &self.checked.structs, &self.checked.enums), align_of(&p.ty, &self.checked.structs, &self.checked.enums));
                 let esc = self.new_alloca(sz.max(1), al.max(1), None);
                 let src = p.ptr;
                 let pty = p.ty.clone();
@@ -656,7 +691,7 @@ impl<'a> FnLower<'a> {
                 let newp = self.register_escaped_temp(esc, &pty);
                 return Ok(BlockOutcome { value: Some(Value::Place(newp)), terminated: false });
             }
-            if is_aggregate(&p.ty) && !is_copy_ty(&p.ty, &self.checked.structs) && !needs_drop(&p.ty, &self.checked.structs) {
+            if is_aggregate(&p.ty) && !is_copy_ty(&p.ty, &self.checked.structs, &self.checked.enums) && !needs_drop(&p.ty, &self.checked.structs, &self.checked.enums) {
                 // Task handles have no destructor; their stack slot stays valid
                 // for the whole function, so ownership can pass through.
                 let pty = p.ty.clone();
@@ -698,7 +733,7 @@ impl<'a> FnLower<'a> {
                     return Err(CompileError::new("internal lowering error: constant used as a place", e.span));
                 };
                 let loc = self.binding_locs.get(bid).cloned().ok_or_else(|| CompileError::new("internal lowering error: missing binding slot", e.span))?;
-                let owner = if needs_drop(&ty, &self.checked.structs) { Owner::Binding(*bid) } else { Owner::None };
+                let owner = if needs_drop(&ty, &self.checked.structs, &self.checked.enums) { Owner::Binding(*bid) } else { Owner::None };
                 Ok(Place { ptr: loc.ptr, ty, owner })
             }
             ExprKind::Field { base, .. } => {
@@ -715,7 +750,7 @@ impl<'a> FnLower<'a> {
                     (bp.ptr, bp.ty)
                 };
                 let fidx = *self.checked.field_index.get(&e.id).ok_or_else(|| CompileError::new("internal lowering error: missing field index", e.span))?;
-                let off = field_offset(&peeled, fidx, &self.checked.structs);
+                let off = field_offset(&peeled, fidx, &self.checked.structs, &self.checked.enums);
                 let ptr = self.addr(base_ptr, off);
                 Ok(Place { ptr, ty, owner: Owner::None })
             }
@@ -749,7 +784,7 @@ impl<'a> FnLower<'a> {
                 };
                 let (iop, ity) = Self::as_scalar(self.lower_value(index)?)?;
                 let idx_i64 = self.to_index_i64(iop, ity, &self.checked.expr_ty[&index.id].clone());
-                let elem_size = size_of(&elem_ty, &self.checked.structs);
+                let elem_size = size_of(&elem_ty, &self.checked.structs, &self.checked.enums);
                 match &peeled {
                     Ty::Vec(_) => {
                         let ok = self.emit_bounds_check(idx_i64.clone(), Operand::Val(len));
@@ -924,6 +959,28 @@ impl<'a> FnLower<'a> {
             ExprKind::GpuCall { args, .. } => self.lower_gpu(e, args),
             ExprKind::SchedCall { args, .. } => self.lower_sched(e, args),
             ExprKind::StructLit { fields, .. } => self.lower_struct_lit(e, fields),
+            ExprKind::EnumPath { variant, .. } => self.lower_enum_lit(e, variant, Vec::new()),
+            ExprKind::EnumTupleLit { variant, args, .. } => {
+                let mut vals = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    vals.push((i, self.lower_value(a)?));
+                }
+                self.lower_enum_lit(e, variant, vals)
+            }
+            ExprKind::EnumNamedLit { variant, fields, .. } => {
+                let ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(Ty::Unit);
+                let Ty::Enum(eid) = ty else { return Err(CompileError::new("internal lowering error: enum literal without enum type", e.span)); };
+                let inst = self.checked.enums[eid as usize].clone();
+                let v = inst.variants.iter().find(|v| v.name == *variant).ok_or_else(|| CompileError::new("internal error: unknown enum variant", e.span))?;
+                let mut vals = Vec::new();
+                for (fname, fexpr) in fields {
+                    let idx = v.fields.iter().position(|(n, _)| n == fname).ok_or_else(|| CompileError::new("internal error: unknown variant field", fexpr.span))?;
+                    let val = self.lower_value(fexpr)?;
+                    vals.push((idx, val));
+                }
+                self.lower_enum_lit(e, variant, vals)
+            }
+            ExprKind::Match { scrutinee, arms } => self.lower_match(e, scrutinee, arms),
             ExprKind::ArrayLit(elems) => self.lower_array_lit(elems, &ty),
             ExprKind::ArrayRepeat(value, _) => self.lower_array_repeat(value, &ty),
             ExprKind::Block(b) => {
@@ -1165,8 +1222,8 @@ impl<'a> FnLower<'a> {
             let lp = self.lower_place(lhs)?;
             if is_aggregate(&lty) {
                 let p = Self::as_place(rv)?;
-                let sz = size_of(&lty, &self.checked.structs);
-                if needs_drop(&lty, &self.checked.structs) {
+                let sz = size_of(&lty, &self.checked.structs, &self.checked.enums);
+                if needs_drop(&lty, &self.checked.structs, &self.checked.enums) {
                     self.emit_drop_value(lp.ptr, &lty);
                 }
                 self.memcpy(lp.ptr, p.ptr, sz);
@@ -1334,7 +1391,7 @@ impl<'a> FnLower<'a> {
         };
         if is_aggregate(result_ty) {
             let p = Self::as_place(v)?;
-            let sz = size_of(result_ty, &self.checked.structs);
+            let sz = size_of(result_ty, &self.checked.structs, &self.checked.enums);
             self.memcpy(slot, p.ptr, sz);
             self.kill_place(&p);
             if let Some(fl) = flag {
@@ -1440,13 +1497,13 @@ impl<'a> FnLower<'a> {
             vals.push((idx, v));
         }
         let p = self.make_temp(&ty);
-        let lay = layout(&ty, &self.checked.structs);
+        let lay = layout(&ty, &self.checked.structs, &self.checked.enums);
         for (idx, v) in vals {
             let (_, fty) = &inst.fields[idx];
             let fp = self.addr(p.ptr, lay.fields[idx]);
             if is_aggregate(fty) {
                 let sp = Self::as_place(v)?;
-                let sz = size_of(fty, &self.checked.structs);
+                let sz = size_of(fty, &self.checked.structs, &self.checked.enums);
                 self.memcpy(fp, sp.ptr, sz);
                 self.kill_place(&sp);
             } else {
@@ -1457,6 +1514,280 @@ impl<'a> FnLower<'a> {
         Ok(Value::Place(p))
     }
 
+    fn lower_enum_lit(&mut self, e: &Expr, variant: &str, vals: Vec<(usize, Value)>) -> Result<Value, CompileError> {
+        let ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(Ty::Unit);
+        let Ty::Enum(eid) = ty.clone() else {
+            return Err(CompileError::new("internal lowering error: enum literal without enum type", e.span));
+        };
+        let inst = self.checked.enums[eid as usize].clone();
+        let vi = inst.variants.iter().position(|v| v.name == variant)
+            .ok_or_else(|| CompileError::new(format!("internal error: unknown variant '{variant}'"), e.span))?;
+        let v = inst.variants[vi].clone();
+        let p = self.make_temp(&ty);
+        let lay = layout(&ty, &self.checked.structs, &self.checked.enums);
+        self.store(Operand::Val(p.ptr), Operand::int(vi as i128), IrTy::I32);
+        for (idx, val) in vals {
+            let (_, fty) = &v.fields[idx];
+            let fp = self.addr(p.ptr, lay.variant_fields[vi][idx]);
+            if is_aggregate(fty) {
+                let sp = Self::as_place(val)?;
+                let sz = size_of(fty, &self.checked.structs, &self.checked.enums);
+                self.memcpy(fp, sp.ptr, sz);
+                self.kill_place(&sp);
+            } else {
+                let (op, irty) = Self::as_scalar(val)?;
+                self.store(Operand::Val(fp), op, irty);
+            }
+        }
+        Ok(Value::Place(p))
+    }
+
+    fn emit_pattern_test(&mut self, pat: &Pattern, base: &Place, ty: &Ty, ok_bb: Val, fail_bb: Val) -> Result<(), CompileError> {
+        if self.cur.is_none() {
+            return Ok(());
+        }
+        match pat {
+            Pattern::Wildcard { .. } | Pattern::Binding { .. } => {
+                self.terminate(Term::Br(ok_bb));
+            }
+            Pattern::Bool { value, .. } => {
+                let v = self.load(Operand::Val(base.ptr), IrTy::Bool);
+                let c = self.cmp(CmpOp::Eq, Operand::Val(v), Operand::Const(Const::Bool(*value)), IrTy::Bool);
+                self.terminate(Term::CondBr { cond: c, t: ok_bb, f: fail_bb });
+            }
+            Pattern::Int { value, .. } => {
+                let irty = ir_scalar_ty(ty).ok_or_else(|| CompileError::new("internal error: integer pattern on non-scalar type", pat.span()))?;
+                let v = self.load(Operand::Val(base.ptr), irty);
+                let c = self.cmp(CmpOp::Eq, Operand::Val(v), Operand::int(*value), irty);
+                self.terminate(Term::CondBr { cond: c, t: ok_bb, f: fail_bb });
+            }
+            Pattern::Path { variant, fields, .. } => {
+                let Ty::Enum(eid) = ty else {
+                    return Err(CompileError::new("internal lowering error: enum pattern on non-enum type", pat.span()));
+                };
+                let inst = self.checked.enums[*eid as usize].clone();
+                let vi = inst.variants.iter().position(|v| v.name == *variant)
+                    .ok_or_else(|| CompileError::new("internal lowering error: unknown variant in pattern", pat.span()))?;
+                let v = inst.variants[vi].clone();
+                let lay = layout(ty, &self.checked.structs, &self.checked.enums);
+                let tag = self.load(Operand::Val(base.ptr), IrTy::I32);
+                let c = self.cmp(CmpOp::Eq, Operand::Val(tag), Operand::int(vi as i128), IrTy::I32);
+                let after_bb = self.new_block();
+                self.terminate(Term::CondBr { cond: c, t: after_bb, f: fail_bb });
+                self.switch(after_bb);
+                let mut subs: Vec<(usize, &Pattern)> = Vec::new();
+                match fields {
+                    PatternFields::Unit => {}
+                    PatternFields::Tuple(ps) => {
+                        for (i, p) in ps.iter().enumerate() {
+                            subs.push((i, p));
+                        }
+                    }
+                    PatternFields::Named(fs) => {
+                        for (fname, p) in fs {
+                            let idx = v.fields.iter().position(|(n, _)| n == fname)
+                                .ok_or_else(|| CompileError::new("internal lowering error: unknown pattern field", p.span()))?;
+                            subs.push((idx, p));
+                        }
+                    }
+                }
+                for (fi, sub) in subs {
+                    let (_, fty) = &v.fields[fi];
+                    let fp = self.addr(base.ptr, lay.variant_fields[vi][fi]);
+                    let sub_place = Place { ptr: fp, ty: fty.clone(), owner: Owner::None };
+                    let sub_ok = self.new_block();
+                    self.emit_pattern_test(sub, &sub_place, fty, sub_ok, fail_bb)?;
+                    self.switch(sub_ok);
+                }
+                if self.cur.is_some() {
+                    self.terminate(Term::Br(ok_bb));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_pattern(&mut self, pat: &Pattern, base: &Place, ty: &Ty, bindings: &HashMap<String, BindingId>) -> Result<(), CompileError> {
+        if self.cur.is_none() {
+            return Ok(());
+        }
+        match pat {
+            Pattern::Wildcard { .. } => {
+                if is_aggregate(ty) && needs_drop(ty, &self.checked.structs, &self.checked.enums) {
+                    self.emit_drop_value(base.ptr, ty);
+                }
+            }
+            Pattern::Binding { name, span } => {
+                let bid = *bindings.get(name).ok_or_else(|| CompileError::new("internal lowering error: missing pattern binding", *span))?;
+                if is_aggregate(ty) {
+                    let (sz, al) = (size_of(ty, &self.checked.structs, &self.checked.enums), align_of(ty, &self.checked.structs, &self.checked.enums));
+                    let slot = self.new_alloca(sz.max(1), al.max(1), None);
+                    self.memcpy(slot, base.ptr, sz);
+                    let flag = if needs_drop(ty, &self.checked.structs, &self.checked.enums) {
+                        let fl = self.new_flag(1);
+                        self.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr: slot, ty: ty.clone(), flag: fl });
+                        Some(fl)
+                    } else {
+                        None
+                    };
+                    self.binding_locs.insert(bid, BindingLoc { ptr: slot, ty: ty.clone(), flag, mutable: false });
+                } else {
+                    let irty = ir_scalar_ty(ty).ok_or_else(|| CompileError::new("internal lowering error: unknown pattern binding type", *span))?;
+                    let v = self.load(Operand::Val(base.ptr), irty);
+                    let slot = self.alloc_scalar_slot(ty);
+                    self.store(Operand::Val(slot), Operand::Val(v), irty);
+                    self.binding_locs.insert(bid, BindingLoc { ptr: slot, ty: ty.clone(), flag: None, mutable: false });
+                }
+            }
+            Pattern::Bool { .. } | Pattern::Int { .. } => {}
+            Pattern::Path { variant, fields, .. } => {
+                let Ty::Enum(eid) = ty else {
+                    return Err(CompileError::new("internal lowering error: enum pattern on non-enum type", pat.span()));
+                };
+                let inst = self.checked.enums[*eid as usize].clone();
+                let vi = inst.variants.iter().position(|v| v.name == *variant)
+                    .ok_or_else(|| CompileError::new("internal lowering error: unknown variant in pattern", pat.span()))?;
+                let v = inst.variants[vi].clone();
+                let lay = layout(ty, &self.checked.structs, &self.checked.enums);
+                let mut subs: Vec<(usize, &Pattern)> = Vec::new();
+                match fields {
+                    PatternFields::Unit => {}
+                    PatternFields::Tuple(ps) => {
+                        for (i, p) in ps.iter().enumerate() {
+                            subs.push((i, p));
+                        }
+                    }
+                    PatternFields::Named(fs) => {
+                        for (fname, p) in fs {
+                            let idx = v.fields.iter().position(|(n, _)| n == fname)
+                                .ok_or_else(|| CompileError::new("internal lowering error: unknown pattern field", p.span()))?;
+                            subs.push((idx, p));
+                        }
+                    }
+                }
+                for (fi, sub) in subs {
+                    let (_, fty) = &v.fields[fi];
+                    let fp = self.addr(base.ptr, lay.variant_fields[vi][fi]);
+                    let sub_place = Place { ptr: fp, ty: fty.clone(), owner: Owner::None };
+                    self.bind_pattern(sub, &sub_place, fty, bindings)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_match(&mut self, e: &Expr, scrutinee: &Expr, arms: &[MatchArm]) -> Result<Value, CompileError> {
+        if self.cur.is_none() {
+            return Ok(Value::Unit);
+        }
+        let sty = self.checked.expr_ty.get(&scrutinee.id).cloned().unwrap_or(Ty::Unit);
+        let result_ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(Ty::Unit);
+        let sv = self.lower_value(scrutinee)?;
+        if self.cur.is_none() {
+            return Ok(Value::Unit);
+        }
+        let sptr = if is_aggregate(&sty) {
+            let sp = Self::as_place(sv)?;
+            let (sz, al) = (size_of(&sty, &self.checked.structs, &self.checked.enums), align_of(&sty, &self.checked.structs, &self.checked.enums));
+            let slot = self.new_alloca(sz.max(1), al.max(1), None);
+            self.memcpy(slot, sp.ptr, sz);
+            self.kill_place(&sp);
+            slot
+        } else {
+            let (op, irty) = Self::as_scalar(sv)?;
+            let slot = self.alloc_scalar_slot(&sty);
+            self.store(Operand::Val(slot), op, irty);
+            slot
+        };
+        let base = Place { ptr: sptr, ty: sty.clone(), owner: Owner::None };
+        let mut slot: Option<Val> = None;
+        let mut flag: Option<Val> = None;
+        if is_aggregate(&result_ty) {
+            let (ptr, fl) = self.make_temp_with_zero_flag(&result_ty);
+            slot = Some(ptr);
+            flag = fl;
+        } else if result_ty != Ty::Unit && result_ty != Ty::Never {
+            let (sz, al) = scalar_size_align(&result_ty);
+            let irty = ir_scalar_ty(&result_ty).unwrap_or(IrTy::I64);
+            slot = Some(self.new_alloca(sz, al, Some(irty)));
+        }
+        let merge_bb = self.new_block();
+        let first_test = self.new_block();
+        self.terminate(Term::Br(first_test));
+        let mut fail_bb = first_test;
+        let mut body_bbs: Vec<(Val, Val)> = Vec::new();
+        for arm in arms.iter() {
+            let next_fail = self.new_block();
+            let body_bb = self.new_block();
+            self.switch(fail_bb);
+            self.emit_pattern_test(&arm.pattern, &base, &sty, body_bb, next_fail)?;
+            body_bbs.push((body_bb, next_fail));
+            fail_bb = next_fail;
+        }
+        self.switch(fail_bb);
+        self.terminate(Term::Unreachable);
+        let mut any_reaches = false;
+        for (ai, arm) in arms.iter().enumerate() {
+            self.switch(body_bbs[ai].0);
+            self.cleanup_scopes.push(Vec::new());
+            let bindings = self.checked.pattern_bindings.get(&e.id).and_then(|v| v.get(ai)).cloned().unwrap_or_default();
+            self.bind_pattern(&arm.pattern, &base, &sty, &bindings)?;
+            if self.cur.is_none() {
+                self.cleanup_scopes.pop();
+                continue;
+            }
+            if let Some(g) = &arm.guard {
+                let (go, _) = self.lower_scalar(g)?;
+                if self.cur.is_none() {
+                    self.cleanup_scopes.pop();
+                    continue;
+                }
+                let proceed_bb = self.new_block();
+                let guard_fail_bb = self.new_block();
+                let guard_entries = self.cleanup_scopes.last().cloned().unwrap_or_default();
+                self.terminate(Term::CondBr { cond: go, t: proceed_bb, f: guard_fail_bb });
+                self.switch(guard_fail_bb);
+                self.emit_cleanup_entries(guard_entries);
+                if self.cur.is_some() {
+                    self.terminate(Term::Br(body_bbs[ai].1));
+                }
+                self.switch(proceed_bb);
+            }
+            let v = self.lower_value(&arm.body)?;
+            if self.cur.is_none() {
+                self.cleanup_scopes.pop();
+                continue;
+            }
+            self.store_if_result(&result_ty, slot, flag, Some(v))?;
+            self.finish_scope();
+            if self.cur.is_some() {
+                self.terminate(Term::Br(merge_bb));
+                any_reaches = true;
+            }
+        }
+        if !any_reaches {
+            self.cur = None;
+            return Ok(Value::Unit);
+        }
+        self.switch(merge_bb);
+        if result_ty == Ty::Unit || result_ty == Ty::Never {
+            return Ok(Value::Unit);
+        }
+        if is_aggregate(&result_ty) {
+            let ptr = slot.unwrap();
+            if let Some(fl) = flag {
+                self.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr, ty: result_ty.clone(), flag: fl });
+                Ok(Value::Place(Place { ptr, ty: result_ty, owner: Owner::Flag(fl) }))
+            } else {
+                Ok(Value::Place(Place { ptr, ty: result_ty, owner: Owner::None }))
+            }
+        } else {
+            let irty = ir_scalar_ty(&result_ty).unwrap_or(IrTy::I64);
+            let v = self.load(Operand::Val(slot.unwrap()), irty);
+            Ok(Value::Scalar(Operand::Val(v), irty))
+        }
+    }
+
     fn lower_array_lit(&mut self, elems: &[Expr], ty: &Ty) -> Result<Value, CompileError> {
         let Ty::Array(elem_ty, _) = ty else { return Err(CompileError::new("internal error: array literal without array type", Span::default())); };
         let mut vals = Vec::new();
@@ -1464,7 +1795,7 @@ impl<'a> FnLower<'a> {
             vals.push((self.lower_value(el)?, self.checked.expr_ty[&el.id].clone()));
         }
         let p = self.make_temp(ty);
-        let esz = size_of(elem_ty, &self.checked.structs);
+        let esz = size_of(elem_ty, &self.checked.structs, &self.checked.enums);
         for (i, (v, ety)) in vals.into_iter().enumerate() {
             let ep = self.addr(p.ptr, i as u64 * esz);
             if is_aggregate(&ety) {
@@ -1484,7 +1815,7 @@ impl<'a> FnLower<'a> {
         let n = *n;
         let v = self.lower_value(value)?;
         let p = self.make_temp(ty);
-        let esz = size_of(elem_ty, &self.checked.structs);
+        let esz = size_of(elem_ty, &self.checked.structs, &self.checked.enums);
         if n == 0 {
             return Ok(Value::Place(p));
         }
@@ -1556,7 +1887,7 @@ impl<'a> FnLower<'a> {
                         call_args.push(op);
                     } else if is_aggregate(pty) {
                         let p = Self::as_place(v)?;
-                        let (sz, al) = (size_of(pty, &self.checked.structs), align_of(pty, &self.checked.structs));
+                        let (sz, al) = (size_of(pty, &self.checked.structs, &self.checked.enums), align_of(pty, &self.checked.structs, &self.checked.enums));
                         let slot = self.new_alloca(sz.max(1), al.max(1), None);
                         self.memcpy(slot, p.ptr, sz);
                         self.kill_place(&p);
@@ -1588,8 +1919,8 @@ impl<'a> FnLower<'a> {
 
     fn spill_arg(&mut self, expr: &Expr, ty: &Ty) -> Result<Val, CompileError> {
         let val = self.lower_value(expr)?;
-        let sz = size_of(ty, &self.checked.structs);
-        let al = align_of(ty, &self.checked.structs);
+        let sz = size_of(ty, &self.checked.structs, &self.checked.enums);
+        let al = align_of(ty, &self.checked.structs, &self.checked.enums);
         if is_aggregate(ty) {
             let p = Self::as_place(val)?;
             let tmp = self.new_alloca(sz.max(1), al.max(1), None);
@@ -1698,8 +2029,8 @@ impl<'a> FnLower<'a> {
                 let (n, nty) = self.lower_scalar(&args[0])?;
                 let n64 = self.to_index_i64(n, nty, &self.checked.expr_ty[&args[0].id].clone());
                 let Ty::Vec(elem) = &ret_ty else { return Err(CompileError::new("internal error: vec_with_capacity return type", e.span)); };
-                let esz = size_of(elem, &self.checked.structs);
-                let eal = align_of(elem, &self.checked.structs);
+                let esz = size_of(elem, &self.checked.structs, &self.checked.enums);
+                let eal = align_of(elem, &self.checked.structs, &self.checked.enums);
                 let p = self.make_temp(&ret_ty);
                 let data = self
                     .extern_call(
@@ -1913,8 +2244,8 @@ impl<'a> FnLower<'a> {
                     Ty::Deque(t) | Ty::Queue(t) | Ty::PriorityQueue(t) | Ty::LinkedList(t) => (**t).clone(),
                     _ => return Err(CompileError::new("internal error: collection constructor return type", e.span)),
                 };
-                let esz = size_of(&elem, &self.checked.structs);
-                let eal = align_of(&elem, &self.checked.structs);
+                let esz = size_of(&elem, &self.checked.structs, &self.checked.enums);
+                let eal = align_of(&elem, &self.checked.structs, &self.checked.enums);
                 let with_cap = matches!(b, Builtin::DequeWithCapacity | Builtin::QueueWithCapacity);
                 let cap = if with_cap { self.lower_usize_arg(&args[0])? } else { Operand::int(0) };
                 let p = self.make_temp(&ret_ty);
@@ -2247,7 +2578,7 @@ impl<'a> FnLower<'a> {
                 let extra = self.lower_usize_arg(&args[0])?;
                 match &peeled {
                     Ty::Vec(elem) => {
-                        let esz = size_of(elem, &self.checked.structs);
+                        let esz = size_of(elem, &self.checked.structs, &self.checked.enums);
                         self.extern_call("__flux_vec_reserve_more", vec![IrTy::Ptr, IrTy::I64, IrTy::I64], IrTy::Unit, vec![Operand::Val(rp), extra, Operand::int(esz as i128)], IrTy::Unit);
                     }
                     Ty::String => {
@@ -2272,7 +2603,7 @@ impl<'a> FnLower<'a> {
                 let rp = recv_ptr(self)?;
                 match &peeled {
                     Ty::Vec(elem) => {
-                        let esz = size_of(elem, &self.checked.structs);
+                        let esz = size_of(elem, &self.checked.structs, &self.checked.enums);
                         self.extern_call("__flux_vec_shrink_to_fit", vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(rp), Operand::int(esz as i128)], IrTy::Unit);
                     }
                     Ty::String => {
@@ -2296,8 +2627,8 @@ impl<'a> FnLower<'a> {
                 };
                 let rp = recv_ptr(self)?;
                 let ev = self.lower_value(&args[0])?;
-                let esz = size_of(&elem, &self.checked.structs);
-                let eal = align_of(&elem, &self.checked.structs);
+                let esz = size_of(&elem, &self.checked.structs, &self.checked.enums);
+                let eal = align_of(&elem, &self.checked.structs, &self.checked.enums);
                 let (elem_ptr, elem_scalar) = if is_aggregate(&elem) {
                     let p = Self::as_place(ev)?;
                     // Always spill the element to a fresh temporary first. If
@@ -2306,7 +2637,7 @@ impl<'a> FnLower<'a> {
                     // copying the element.
                     let tmp = self.new_alloca(esz.max(1), eal.max(1), None);
                     self.memcpy(tmp, p.ptr, esz);
-                    if needs_drop(&elem, &self.checked.structs) {
+                    if needs_drop(&elem, &self.checked.structs, &self.checked.enums) {
                         self.kill_place(&p);
                     }
                     (Some(tmp), None)
@@ -2409,7 +2740,7 @@ impl<'a> FnLower<'a> {
                 Ty::Vec(elem) => {
                     let rp = recv_ptr(self)?;
                     let def = self.spill_arg(&args[0], elem)?;
-                    let esz = size_of(elem, &self.checked.structs);
+                    let esz = size_of(elem, &self.checked.structs, &self.checked.enums);
                     let (out_ptr, out_slot) = self.make_out(elem)?;
                     self.extern_call(
                         "__flux_vec_pop_or",
@@ -2441,7 +2772,7 @@ impl<'a> FnLower<'a> {
                 let rp = recv_ptr(self)?;
                 let idx = self.lower_usize_arg(&args[0])?;
                 let val = self.spill_arg(&args[1], elem)?;
-                let esz = size_of(elem, &self.checked.structs);
+                let esz = size_of(elem, &self.checked.structs, &self.checked.enums);
                 self.extern_call(
                     "__flux_vec_insert",
                     vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64],
@@ -2455,7 +2786,7 @@ impl<'a> FnLower<'a> {
                 let Ty::Vec(elem) = &peeled else { return Err(CompileError::new("internal error: remove on non-Vec", e.span)); };
                 let rp = recv_ptr(self)?;
                 let idx = self.lower_usize_arg(&args[0])?;
-                let esz = size_of(elem, &self.checked.structs);
+                let esz = size_of(elem, &self.checked.structs, &self.checked.enums);
                 let (out_ptr, out_slot) = self.make_out(elem)?;
                 let name = if m == BuiltinMethod::RemoveAt { "__flux_vec_remove" } else { "__flux_vec_swap_remove" };
                 self.extern_call(
@@ -2685,7 +3016,7 @@ impl<'a> FnLower<'a> {
                 let Ty::GpuBuf(elem) = &ret_ty else { return Err(CompileError::new("internal error: gpu.alloc return type", e.span)); };
                 let (n, nty) = self.lower_scalar(&args[0])?;
                 let n64 = self.to_index_i64(n, nty, &self.checked.expr_ty[&args[0].id].clone());
-                let esz = size_of(elem, &self.checked.structs);
+                let esz = size_of(elem, &self.checked.structs, &self.checked.enums);
                 // Pass element count and element size separately; the runtime
                 // checks for multiplication overflow and records the element
                 // count for host read/write bounds checks.
@@ -2757,7 +3088,7 @@ impl<'a> FnLower<'a> {
                 let bp = Self::as_place(self.lower_value(&args[0])?)?;
                 let handle = self.load(Operand::Val(bp.ptr), IrTy::I64);
                 let (data, len, elem) = self.collection_ref_data(&args[1])?;
-                let esz = size_of(&elem, &self.checked.structs);
+                let esz = size_of(&elem, &self.checked.structs, &self.checked.enums);
                 let name = if g == GpuBuiltin::Upload { "__flux_gpu_upload" } else { "__flux_gpu_download" };
                 self.extern_call(
                     name,
@@ -3118,7 +3449,7 @@ impl<'a> FnLower<'a> {
     }
 
     fn par_elem_layout(&self, elem: &Ty) -> (u64, u64) {
-        let esz = size_of(elem, &self.checked.structs);
+        let esz = size_of(elem, &self.checked.structs, &self.checked.enums);
         let fl = if matches!(elem, Ty::F32 | Ty::F64) { 1u64 } else { 0u64 };
         (esz, fl)
     }
@@ -3297,7 +3628,7 @@ fn lower_function(checked: &CheckedProgram, fn_idx: usize, module: &mut IrModule
         if is_aggregate(pty) {
             let v = fl.fresh();
             params.push(IrParam { name: format!("p{i}_{pname}"), ty: IrTy::Ptr, val: v });
-            let flag = if needs_drop(pty, &checked.structs) { Some(fl.new_flag(1)) } else { None };
+            let flag = if needs_drop(pty, &checked.structs, &checked.enums) { Some(fl.new_flag(1)) } else { None };
             fl.binding_locs.insert(*bid, BindingLoc { ptr: v, ty: pty.clone(), flag, mutable: false });
             if let Some(flg) = flag {
                 fl.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr: v, ty: pty.clone(), flag: flg });

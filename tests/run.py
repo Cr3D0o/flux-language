@@ -218,6 +218,7 @@ def main():
             print("  builds:", [b1.returncode, b2.returncode, b3.returncode], "outputs:", [getattr(r, 'stdout', None) for r in (r1, r2, r3)], "cache:", len(entries), len(entries3), "\n  stderr:", b1.stderr[:400], b2.stderr[:400], b3.stderr[:400])
     # CPU-only runtime checks.
     runtime_expected = (
+        ("language_enums_match.flux", "2\n12\n12\n0\n14\n3\n10\n30\n12\n12\n4\n8\n0\n-1\n4\n2\n10\n20"),
         ("nested_spawn.flux", "42"),
         ("repeated_spawn.flux", "40000"),
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),

@@ -10,6 +10,7 @@ A program is a sequence of top-level items:
 - `comptime fn name(params) -> ReturnType { ... }` — compile-time function, usable in `const` expressions and array lengths
 - `gpu fn name(params) { ... }` — GPU kernel (see [GPU.md](GPU.md))
 - `struct Name<T, ...> { field: Type, ... }` — struct
+- `enum Name<T, ...> { Unit, Tuple(Type, ...), Named { field: Type, ... } }` — tagged union / algebraic data type
 - `const NAME: Type = expr;` — compile-time constant
 - `extern "C" fn name(params) -> ReturnType;` — C ABI declaration
 
@@ -35,6 +36,7 @@ Comments: `// line comments`. Identifiers are ASCII letters, digits, and `_`, no
 | `Bytes` | Owned byte buffer with inline `{ptr, len, cap}` layout (24 bytes); `get` returns an `i64` in `0..=255`, `push_byte` stores the low 8 bits. |
 | `[T; N]` | Fixed-size array; `N` is a compile-time constant; `Copy` if `T` is `Copy`; movable/dropped by value |
 | `struct` | Named product type with fields; generic structs are monomorphized; `Copy` iff all fields are `Copy`; no recursive structs |
+| `enum` | Native tagged union with unit, tuple-payload and named-field variants; generic enums are monomorphized; `Copy` iff every variant field is `Copy`; 4-byte tag plus aligned payload; no direct recursive enums |
 | `&T`, `&mut T` | References; allowed as function parameters, local borrow bindings, call arguments, and cast to raw pointers. `&T` is `Copy`; `&mut T` is move-only. No reference fields, arrays, `Vec` elements, or return values. |
 | `*T`, `*mut T` | Raw pointers; created with `&place as *T` / `&mut place as *mut T`; read/write only with `ptr_read`/`ptr_write` inside `unsafe` |
 | `Task<T>` | Handle returned by `spawn`; move-only; consumed by `join` |
@@ -83,6 +85,32 @@ continue;
 ```
 
 `if` without `else` has unit type and requires unit branches. `if` with both branches can produce a value. `break`/`continue` are only valid in loops. `for` evaluates the end bound once before the loop. A literal start bound (`0`) takes the end bound's integer type; otherwise both bounds must have the same integer type. The loop variable is not mutable.
+
+## Enums and pattern matching
+
+```flux
+enum Option<T> { None, Some(T) }
+enum Shape { Circle(i64), Rect { w: i64, h: i64 }, Empty }
+
+let x = Option::Some(7);          // type inferred as Option<i64>
+let y: Option<i64> = Option::None;
+let a = match x {
+    Option::None => 0,
+    Option::Some(v) => v * 2,
+};
+let b = match Shape::Rect { w: 3, h: 4 } {
+    Shape::Circle(r) => 3 * r * r,
+    Shape::Rect { w, h } => w * h,
+    Shape::Empty if false => -1,
+    Shape::Empty => 0,
+};
+```
+
+- Enum values are constructed as `Enum::Variant`, `Enum::Variant(args...)` or `Enum::Variant { field: value, ... }`. Generic enums take a turbofish `Option::<i64>::Some(1)` or infer type arguments from an expected type or a tuple-variant argument (`Option::Some(7)` infers `Option<i64>`).
+- `match scrutinee { pattern (if guard)? => body, ... }` supports enum patterns (including nested enum patterns and shorthand field bindings), integer patterns (including negative literals), `bool` patterns, wildcard `_`, and variable bindings. Bindings are immutable in the arm.
+- Exhaustiveness and arm reachability are checked with a structural pattern matrix over bools, enums and integer wildcards; missing cases and unreachable nested arm patterns are compile errors. Guards do not count toward exhaustiveness.
+- Matching consumes a non-Copy scrutinee, moves non-Copy payload fields into bindings, and drops unmatched payload fields of the selected variant exactly once. Guards require a `Copy` scrutinee in this milestone, and moving a non-Copy binding inside a guard is rejected so failed guards cannot leave later arms with moved values; temporaries created by a guard are dropped on both the true and false edges.
+- Tuple types/patterns, or-patterns (`A | B`), `..` rest patterns, and enum/`match` inside `gpu fn` are not implemented yet.
 
 ## Functions, generics, and comptime
 
@@ -259,4 +287,4 @@ See [GPU.md](GPU.md) for the full description. In short:
 
 ## Not supported yet
 
-Enums and `match`; traits, interfaces, and generic bounds; closures and function values; user-defined `impl` methods; modules, imports, visibility; `for` over iterators or ranges as values; tuple types; enums with payloads; pattern matching/destructuring; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/file I/O APIs (only `time_ns` and the Part 8 in-memory collections, algorithms, numeric, hashing, compression, and explicit GPU transfer APIs); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; package manager or per-item dependency incremental compilation (the driver has a whole-program native-build cache keyed by exact LLVM IR; set `FLUXC_CACHE_DIR`, or an empty value to disable); atomics, mutexes/rwlocks, barriers, typed channels, `async`/`await` and owned-value transfer across tasks (current concurrency is `spawn`/`join`/`cancel` with Copy scalar arguments/results, parallel loops/builtins, `i64` channels and pool shutdown).
+Traits, interfaces, and generic bounds; closures and function values; user-defined `impl` methods; modules, imports, visibility; `for` over iterators or ranges as values; tuple types/patterns; or-patterns and rest patterns; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/file I/O APIs (only `time_ns` and the Part 8 in-memory collections, algorithms, numeric, hashing, compression, and explicit GPU transfer APIs); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; package manager or per-item dependency incremental compilation (the driver has a whole-program native-build cache keyed by exact LLVM IR; set `FLUXC_CACHE_DIR`, or an empty value to disable); atomics, mutexes/rwlocks, barriers, typed channels, `async`/`await` and owned-value transfer across tasks (current concurrency is `spawn`/`join`/`cancel` with Copy scalar arguments/results, parallel loops/builtins, `i64` channels and pool shutdown).

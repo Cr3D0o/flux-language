@@ -25,6 +25,7 @@ pub enum Ty {
     Ptr(Box<Ty>, bool),
     Slice(Box<Ty>, bool),
     Struct(u32),
+    Enum(u32),
     GpuBuf(Box<Ty>),
     GpuShared(Box<Ty>),
     Task(Box<Ty>),
@@ -86,15 +87,16 @@ pub fn is_int_ty(ty: &Ty) -> bool {
     ty.is_int()
 }
 
-pub fn is_copy_ty(ty: &Ty, structs: &[StructInstance]) -> bool {
+pub fn is_copy_ty(ty: &Ty, structs: &[StructInstance], enums: &[EnumInstance]) -> bool {
     match ty {
         Ty::Unit | Ty::Never | Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64 => true,
         Ty::Str | Ty::Ptr(_, _) => true,
         // Shared references are Copy. Mutable references are move-only so two
         // live `&mut` handles to the same place cannot be copied (aliasing).
         Ty::Ref(_, mutable) => !*mutable,
-        Ty::Array(inner, _) => is_copy_ty(inner, structs),
-        Ty::Struct(id) => structs[*id as usize].fields.iter().all(|(_, t)| is_copy_ty(t, structs)),
+        Ty::Array(inner, _) => is_copy_ty(inner, structs, enums),
+        Ty::Struct(id) => structs[*id as usize].fields.iter().all(|(_, t)| is_copy_ty(t, structs, enums)),
+        Ty::Enum(id) => enums[*id as usize].variants.iter().all(|v| v.fields.iter().all(|(_, t)| is_copy_ty(t, structs, enums))),
         Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::GpuShared(_) | Ty::Task(_) | Ty::Slice(_, _)
         | Ty::HashMap(_, _) | Ty::HashSet(_) | Ty::Deque(_) | Ty::Queue(_) | Ty::PriorityQueue(_)
         | Ty::LinkedList(_) | Ty::Bytes => false,
@@ -120,6 +122,7 @@ pub fn mangle_ty(ty: &Ty) -> String {
         Ty::Ptr(t, m) => format!("{}_{}", if *m { "ptrmut" } else { "ptr" }, mangle_ty(t)),
         Ty::Slice(t, m) => format!("{}_{}", if *m { "slicemut" } else { "slice" }, mangle_ty(t)),
         Ty::Struct(id) => format!("struct_{id}"),
+        Ty::Enum(id) => format!("enum_{id}"),
         Ty::GpuBuf(t) => format!("gpubuf_{}", mangle_ty(t)),
         Ty::GpuShared(t) => format!("gpushared_{}", mangle_ty(t)),
         Ty::Task(t) => format!("task_{}", mangle_ty(t)),
@@ -152,6 +155,7 @@ pub fn display_ty(ty: &Ty) -> String {
         Ty::Ptr(t, m) => format!("*{}{}", if *m { "mut " } else { "" }, display_ty(t)),
         Ty::Slice(t, m) => format!("&{}{}", if *m { "mut " } else { "" }, display_ty(t)),
         Ty::Struct(id) => format!("struct#{id}"),
+        Ty::Enum(id) => format!("enum#{id}"),
         Ty::GpuBuf(t) => format!("GpuBuf<{}>", display_ty(t)),
         Ty::GpuShared(t) => format!("Threadgroup<{}>", display_ty(t)),
         Ty::Task(t) => format!("Task<{}>", display_ty(t)),
@@ -397,6 +401,30 @@ pub struct StructInstance {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VariantShape {
+    Unit,
+    Tuple,
+    Named,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantInfo {
+    pub name: String,
+    pub shape: VariantShape,
+    pub fields: Vec<(String, Ty)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumInstance {
+    pub id: u32,
+    pub template: usize,
+    pub name: String,
+    pub type_args: Vec<Ty>,
+    pub variants: Vec<VariantInfo>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug)]
 pub struct FnInstance {
     pub name: String,
@@ -438,6 +466,7 @@ pub struct KernelInfo {
 #[derive(Clone, Debug)]
 pub struct CheckedProgram {
     pub structs: Vec<StructInstance>,
+    pub enums: Vec<EnumInstance>,
     pub functions: Vec<FnInstance>,
     pub fn_by_name: HashMap<String, usize>,
     pub functions_needed: Vec<String>,
@@ -452,6 +481,7 @@ pub struct CheckedProgram {
     pub call_info: HashMap<NodeId, CallInfo>,
     pub field_index: HashMap<NodeId, usize>,
     pub struct_lit_ty: HashMap<NodeId, u32>,
+    pub pattern_bindings: HashMap<NodeId, Vec<HashMap<String, BindingId>>>,
     pub let_binding: HashMap<NodeId, BindingId>,
     pub for_binding: HashMap<NodeId, BindingId>,
     pub spawn_info: HashMap<NodeId, SpawnInfo>,
@@ -498,6 +528,10 @@ pub struct Checker {
     struct_by_name: HashMap<String, usize>,
     struct_inst_by_key: HashMap<(usize, Vec<Ty>), u32>,
     structs_in_progress: HashSet<(usize, Vec<Ty>)>,
+    enum_templates: Vec<EnumDecl>,
+    enum_by_name: HashMap<String, usize>,
+    enum_inst_by_key: HashMap<(usize, Vec<Ty>), u32>,
+    enums_in_progress: HashSet<(usize, Vec<Ty>)>,
     fn_templates: Vec<FnTemplate>,
     fn_template_by_name: HashMap<String, usize>,
     comptime_fns: HashMap<String, FnDecl>,
@@ -532,6 +566,7 @@ impl Checker {
         Self {
             out: CheckedProgram {
                 structs: Vec::new(),
+                enums: Vec::new(),
                 functions: Vec::new(),
                 fn_by_name: HashMap::new(),
                 functions_needed: Vec::new(),
@@ -546,6 +581,7 @@ impl Checker {
                 call_info: HashMap::new(),
                 field_index: HashMap::new(),
                 struct_lit_ty: HashMap::new(),
+                pattern_bindings: HashMap::new(),
                 let_binding: HashMap::new(),
                 for_binding: HashMap::new(),
                 spawn_info: HashMap::new(),
@@ -558,6 +594,10 @@ impl Checker {
             struct_by_name: HashMap::new(),
             struct_inst_by_key: HashMap::new(),
             structs_in_progress,
+            enum_templates: Vec::new(),
+            enum_by_name: HashMap::new(),
+            enum_inst_by_key: HashMap::new(),
+            enums_in_progress: HashSet::new(),
             fn_templates: Vec::new(),
             fn_template_by_name: HashMap::new(),
             comptime_fns: HashMap::new(),
@@ -606,6 +646,47 @@ impl Checker {
                     let idx = self.struct_templates.len();
                     self.struct_templates.push(s.clone());
                     self.struct_by_name.insert(s.name.clone(), idx);
+                }
+                Item::Enum(e) => {
+                    if !self.all_names.insert(e.name.clone()) {
+                        return Err(CompileError::new(format!("duplicate item name '{}'", e.name), e.span));
+                    }
+                    if self.enum_by_name.contains_key(&e.name) {
+                        return Err(CompileError::new(format!("duplicate enum '{}'", e.name), e.span));
+                    }
+                    if e.variants.is_empty() {
+                        return Err(CompileError::new(format!("enum '{}' must have at least one variant", e.name), e.span));
+                    }
+                    let mut tp = HashSet::new();
+                    for p in &e.type_params {
+                        if !tp.insert(p.clone()) {
+                            return Err(CompileError::new(format!("duplicate type parameter '{p}'"), e.span));
+                        }
+                    }
+                    let mut vnames = HashSet::new();
+                    for v in &e.variants {
+                        if !vnames.insert(v.name.clone()) {
+                            return Err(CompileError::new(format!("duplicate variant '{}' in enum '{}'", v.name, e.name), v.span));
+                        }
+                        if let VariantPayloadDecl::Named(fields) = &v.payload {
+                            if fields.is_empty() {
+                                return Err(CompileError::new(format!("named variant '{}' must have at least one field", v.name), v.span));
+                            }
+                            let mut fnames = HashSet::new();
+                            for f in fields {
+                                if !fnames.insert(f.name.clone()) {
+                                    return Err(CompileError::new(format!("duplicate field '{}' in variant '{}'", f.name, v.name), f.span));
+                                }
+                            }
+                        } else if let VariantPayloadDecl::Tuple(tys) = &v.payload {
+                            if tys.is_empty() {
+                                return Err(CompileError::new(format!("tuple variant '{}' must have at least one field", v.name), v.span));
+                            }
+                        }
+                    }
+                    let idx = self.enum_templates.len();
+                    self.enum_templates.push(e.clone());
+                    self.enum_by_name.insert(e.name.clone(), idx);
                 }
                 Item::Fn(f) => self.collect_fn(f.clone(), false)?,
                 Item::ExternFn(e) => {
@@ -763,6 +844,74 @@ impl Checker {
         Ok(id)
     }
 
+    fn instantiate_enum(&mut self, template_idx: usize, args: Vec<Ty>, span: Span) -> Result<u32, CompileError> {
+        let tmpl = self.enum_templates[template_idx].clone();
+        if tmpl.type_params.len() != args.len() {
+            return Err(CompileError::new(
+                format!("enum '{}' expects {} type arguments, got {}", tmpl.name, tmpl.type_params.len(), args.len()),
+                span,
+            ));
+        }
+        let key = (template_idx, args.clone());
+        if let Some(id) = self.enum_inst_by_key.get(&key) {
+            return Ok(*id);
+        }
+        if !self.enums_in_progress.insert(key.clone()) {
+            return Err(CompileError::new(format!("recursive enum '{}' has infinite size; use an owned indirection such as Vec", tmpl.name), span));
+        }
+        let mut env = HashMap::new();
+        for (p, a) in tmpl.type_params.iter().zip(args.iter()) {
+            env.insert(p.clone(), a.clone());
+        }
+        let mut variants = Vec::new();
+        for v in &tmpl.variants {
+            let mut fields = Vec::new();
+            match &v.payload {
+                VariantPayloadDecl::Unit => {}
+                VariantPayloadDecl::Tuple(tys) => {
+                    for (i, te) in tys.iter().enumerate() {
+                        let t = self.resolve_type(te, &env, false)?;
+                        if type_contains_ref(&t) {
+                            return Err(CompileError::new("enum variant fields cannot contain references in this version of FLUX", te.span));
+                        }
+                        if matches!(t, Ty::Never | Ty::Unit) {
+                            return Err(CompileError::new("enum variant fields must have a sized, non-unit type", te.span));
+                        }
+                        fields.push((i.to_string(), t));
+                    }
+                }
+                VariantPayloadDecl::Named(fs) => {
+                    for f in fs {
+                        let t = self.resolve_type(&f.ty, &env, false)?;
+                        if type_contains_ref(&t) {
+                            return Err(CompileError::new("enum variant fields cannot contain references in this version of FLUX", f.span));
+                        }
+                        if matches!(t, Ty::Never | Ty::Unit) {
+                            return Err(CompileError::new("enum variant fields must have a sized, non-unit type", f.span));
+                        }
+                        fields.push((f.name.clone(), t));
+                    }
+                }
+            }
+            let shape = match v.payload {
+                VariantPayloadDecl::Unit => VariantShape::Unit,
+                VariantPayloadDecl::Tuple(_) => VariantShape::Tuple,
+                VariantPayloadDecl::Named(_) => VariantShape::Named,
+            };
+            variants.push(VariantInfo { name: v.name.clone(), shape, fields });
+        }
+        self.enums_in_progress.remove(&key);
+        let id = self.out.enums.len() as u32;
+        let name = if tmpl.type_params.is_empty() {
+            tmpl.name.clone()
+        } else {
+            format!("{}<{}>", tmpl.name, args.iter().map(display_ty).collect::<Vec<_>>().join(", "))
+        };
+        self.out.enums.push(EnumInstance { id, template: template_idx, name, type_args: args, variants, span });
+        self.enum_inst_by_key.insert(key, id);
+        Ok(id)
+    }
+
     // --------------------------------------------------------------- types
 
     fn resolve_type(&mut self, te: &TypeExpr, env: &HashMap<String, Ty>, allow_slice: bool) -> Result<Ty, CompileError> {
@@ -879,6 +1028,14 @@ impl Checker {
                         return Err(CompileError::new("PriorityQueue element type must be numeric", span));
                     }
                     return Ok(Ty::PriorityQueue(Box::new(t)));
+                }
+                if let Some(&tidx) = self.enum_by_name.get(name) {
+                    let resolved_args = args
+                        .iter()
+                        .map(|a| self.resolve_type(a, env, false))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let id = self.instantiate_enum(tidx, resolved_args, span)?;
+                    return Ok(Ty::Enum(id));
                 }
                 if let Some(&tidx) = self.struct_by_name.get(name) {
                     let resolved_args = args
@@ -1012,7 +1169,7 @@ pub fn check_program(program: &Program) -> Result<CheckedProgram, CompileError> 
         match item {
             Item::Fn(d) | Item::ComptimeFn(d) | Item::GpuFn(d) => block_max_id(&d.body, &mut max_id),
             Item::Const(cd) => expr_max_id(&cd.value, &mut max_id),
-            Item::Struct(_) | Item::ExternFn(_) => {}
+            Item::Struct(_) | Item::Enum(_) | Item::ExternFn(_) => {}
         }
     }
     c.next_node = max_id.saturating_add(1);
@@ -1048,15 +1205,24 @@ fn expr_max_id(e: &Expr, m: &mut NodeId) {
             expr_max_id(lhs, m);
             expr_max_id(rhs, m);
         }
-        ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } | ExprKind::ArrayLit(args) => {
+        ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } | ExprKind::ArrayLit(args)
+        | ExprKind::EnumTupleLit { args, .. } => {
             for a in args { expr_max_id(a, m); }
         }
+        ExprKind::EnumPath { .. } => {}
         ExprKind::MethodCall { receiver, args, .. } => {
             expr_max_id(receiver, m);
             for a in args { expr_max_id(a, m); }
         }
-        ExprKind::StructLit { fields, .. } => {
+        ExprKind::StructLit { fields, .. } | ExprKind::EnumNamedLit { fields, .. } => {
             for (_, v) in fields { expr_max_id(v, m); }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_max_id(scrutinee, m);
+            for arm in arms {
+                if let Some(g) = &arm.guard { expr_max_id(g, m); }
+                expr_max_id(&arm.body, m);
+            }
         }
         ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Loop { body: b } => block_max_id(b, m),
         ExprKind::While { cond, body } => {

@@ -20,11 +20,12 @@ struct State {
     moved: HashSet<BindingId>,
     loans: Vec<Loan>,
     scope_depth: usize,
+    in_guard: bool,
 }
 
 impl State {
     fn new() -> Self {
-        Self { moved: HashSet::new(), loans: Vec::new(), scope_depth: 1 }
+        Self { moved: HashSet::new(), loans: Vec::new(), scope_depth: 1, in_guard: false }
     }
     fn push_scope(&mut self) {
         self.scope_depth += 1;
@@ -74,7 +75,7 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn is_copy(&self, ty: &Ty) -> bool {
-        is_copy_ty(ty, &self.prog.structs)
+        is_copy_ty(ty, &self.prog.structs, &self.prog.enums)
     }
 
     fn local_of(&self, e: &Expr) -> Option<BindingId> {
@@ -157,6 +158,12 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn move_binding(&self, b: BindingId, state: &mut State, report: bool, span: Span) -> Result<(), CompileError> {
+        if state.in_guard {
+            if report {
+                return self.err(format!("cannot move '{}' inside a match guard because the guard may fail and later arms still need it", self.bname(b)), span);
+            }
+            return Ok(());
+        }
         if state.moved.contains(&b) {
             if report {
                 return self.err(format!("use of moved value '{}'", self.bname(b)), span);
@@ -749,10 +756,42 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::MethodCall { receiver, args, .. } => self.check_method(e, receiver, args, state, report, fn_name),
             ExprKind::GpuCall { args, .. } => self.check_gpu(e, args, state, report, fn_name),
             ExprKind::SchedCall { args, .. } => self.check_sched(e, args, state, report, fn_name),
-            ExprKind::StructLit { fields, .. } => {
+            ExprKind::StructLit { fields, .. } | ExprKind::EnumNamedLit { fields, .. } => {
                 for (_, fe) in fields {
                     self.check_expr(fe, Mode::Value, state, report, fn_name)?;
                 }
+                Ok(())
+            }
+            ExprKind::EnumPath { .. } => Ok(()),
+            ExprKind::EnumTupleLit { args, .. } => {
+                for a in args {
+                    self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                }
+                Ok(())
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_expr(scrutinee, Mode::Value, state, report, fn_name)?;
+                let before = state.clone();
+                let mut merged = before.clone();
+                for (ai, arm) in arms.iter().enumerate() {
+                    let mut arm_state = before.clone();
+                    arm_state.push_scope();
+                    if let Some(map) = self.prog.pattern_bindings.get(&e.id).and_then(|v| v.get(ai)) {
+                        for &bid in map.values() {
+                            arm_state.moved.remove(&bid);
+                        }
+                    }
+                    if let Some(g) = &arm.guard {
+                        let saved_guard = arm_state.in_guard;
+                        arm_state.in_guard = true;
+                        self.check_expr(g, Mode::Value, &mut arm_state, report, fn_name)?;
+                        arm_state.in_guard = saved_guard;
+                    }
+                    self.check_expr(&arm.body, Mode::Value, &mut arm_state, report, fn_name)?;
+                    arm_state.pop_scope();
+                    merged.moved.extend(arm_state.moved.iter().copied());
+                }
+                *state = merged;
                 Ok(())
             }
             ExprKind::ArrayLit(elems) => {

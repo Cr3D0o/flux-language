@@ -3,6 +3,20 @@
 All notable changes to FLUX are recorded here. Versions are pre-1.0 and may
 change language or CLI behaviour without compatibility guarantees.
 
+## Unreleased — Part 11 language expansion
+
+### Added
+
+- Native enums: unit, tuple-payload, named-field, generic and nested enum declarations and construction; monomorphized `EnumInstance` types; 4-byte tag plus aligned payload layout; active-variant recursive destruction; `Copy` analysis and move checking.
+- `match` expressions and patterns: enum (including nested) patterns, integer/negative-integer literals, booleans, wildcards, variable bindings, named-field shorthand and guards. Exhaustiveness checking uses a structural pattern matrix; unreachable arms are diagnosed. Lowering emits branch chains with single scrutinee evaluation, pattern-binding materialization and ownership-aware payload moves/drops.
+- Runtime test `tests/runtime/language_enums_match.flux` and compile-fail coverage for non-exhaustive/unreachable matches, wrong payload types and use-after-move of matched enum values.
+
+- Guard safety: non-Copy moves inside a match guard are rejected, guard temporaries drop cleanup on both true and false branches, and pattern reachability now uses a usefulness matrix (catching nested unreachable patterns). Added regression tests for these cases.
+
+### Limits
+
+- Tuple types/patterns, or-patterns, rest patterns and enum/`match` inside GPU kernels are not implemented yet. Match guards on non-Copy enum scrutinees are rejected. Enums use a 4-byte tag (not byte-packed).
+
 ## 0.2.0 — 2026-12-21
 
 Final performance engineering release (Part 10): audit, measured optimisations,

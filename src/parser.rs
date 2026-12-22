@@ -85,6 +85,7 @@ impl Parser {
                     items.push(Item::GpuFn(self.fn_decl_after_keyword()?));
                 }
                 TokenKind::Struct => items.push(Item::Struct(self.struct_decl()?)),
+                TokenKind::Enum => items.push(Item::Enum(self.enum_decl()?)),
                 TokenKind::Const => items.push(Item::Const(self.const_decl()?)),
                 TokenKind::Extern => items.push(Item::ExternFn(self.extern_decl()?)),
                 _ => return self.err(format!("expected item, found {:?}", self.peek())),
@@ -165,6 +166,53 @@ impl Parser {
         self.expect(&TokenKind::RBrace, "'}'")?;
         let _ = self.eat(&TokenKind::Semi);
         Ok(StructDecl { name, type_params, fields, span })
+    }
+
+    fn enum_decl(&mut self) -> Result<EnumDecl, CompileError> {
+        let span = self.span();
+        self.expect(&TokenKind::Enum, "'enum'")?;
+        let name = self.ident()?;
+        let type_params = self.type_param_names()?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut variants = Vec::new();
+        while !self.at(&TokenKind::RBrace) {
+            let vspan = self.span();
+            let vname = self.ident()?;
+            let payload = if self.eat(&TokenKind::LParen) {
+                let mut tys = Vec::new();
+                while !self.at(&TokenKind::RParen) {
+                    tys.push(self.type_expr()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "')'")?;
+                VariantPayloadDecl::Tuple(tys)
+            } else if self.eat(&TokenKind::LBrace) {
+                let mut fields = Vec::new();
+                while !self.at(&TokenKind::RBrace) {
+                    let fspan = self.span();
+                    let fname = self.ident()?;
+                    self.expect(&TokenKind::Colon, "':'")?;
+                    let ty = self.type_expr()?;
+                    fields.push(FieldDecl { name: fname, ty, span: fspan });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace, "'}'")?;
+                VariantPayloadDecl::Named(fields)
+            } else {
+                VariantPayloadDecl::Unit
+            };
+            variants.push(EnumVariantDecl { name: vname, payload, span: vspan });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        let _ = self.eat(&TokenKind::Semi);
+        Ok(EnumDecl { name, type_params, variants, span })
     }
 
     fn const_decl(&mut self) -> Result<ConstDecl, CompileError> {
@@ -258,24 +306,30 @@ impl Parser {
         false
     }
 
+    fn generic_arg_list_after_lt(&mut self) -> Result<Vec<TypeExpr>, CompileError> {
+        let mut args = Vec::new();
+        loop {
+            args.push(self.type_expr()?);
+            if self.eat(&TokenKind::Comma) {
+                if self.at(&TokenKind::Gt) {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if !self.eat_gt() {
+            return self.err("expected '>' after type arguments");
+        }
+        Ok(args)
+    }
+
     fn type_args_turbofish(&mut self) -> Result<Vec<TypeExpr>, CompileError> {
         let mut args = Vec::new();
         if self.at(&TokenKind::ColonColon) && matches!(self.peek_at(1), TokenKind::Lt) {
             self.bump();
             self.bump();
-            loop {
-                args.push(self.type_expr()?);
-                if self.eat(&TokenKind::Comma) {
-                    if self.at(&TokenKind::Gt) {
-                        break;
-                    }
-                    continue;
-                }
-                break;
-            }
-            if !self.eat_gt() {
-                return self.err("expected '>' after type arguments");
-            }
+            args = self.generic_arg_list_after_lt()?;
         }
         Ok(args)
     }
@@ -528,7 +582,22 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.bump();
-                let type_args = self.type_args_turbofish()?;
+                let mut type_args = Vec::new();
+                if self.at(&TokenKind::ColonColon) {
+                    if matches!(self.peek_at(1), TokenKind::Lt) {
+                        self.bump();
+                        self.bump();
+                        type_args = self.generic_arg_list_after_lt()?;
+                        if self.eat(&TokenKind::ColonColon) {
+                            let variant = self.ident()?;
+                            return self.enum_variant_expr(name, type_args, variant, span);
+                        }
+                    } else {
+                        self.bump();
+                        let variant = self.ident()?;
+                        return self.enum_variant_expr(name, Vec::new(), variant, span);
+                    }
+                }
                 if self.at(&TokenKind::LParen) {
                     self.bump();
                     let args = self.call_args_after_lparen()?;
@@ -589,6 +658,7 @@ impl Parser {
                 Ok(Expr::new(self.fresh_id(), ExprKind::Block(b), span))
             }
             TokenKind::If => self.if_expr(),
+            TokenKind::Match => self.match_expr(),
             TokenKind::While => {
                 self.bump();
                 let cond = self.expr_no_struct()?;
@@ -645,6 +715,153 @@ impl Parser {
         }
     }
 
+    fn enum_variant_expr(&mut self, enum_name: String, type_args: Vec<TypeExpr>, variant: String, span: Span) -> Result<Expr, CompileError> {
+        if self.at(&TokenKind::LParen) {
+            self.bump();
+            let args = self.call_args_after_lparen()?;
+            Ok(Expr::new(
+                self.fresh_id(),
+                ExprKind::EnumTupleLit { enum_name, type_args, variant, args },
+                span,
+            ))
+        } else if self.at(&TokenKind::LBrace) && !self.no_struct_lit {
+            self.bump();
+            let mut fields = Vec::new();
+            while !self.at(&TokenKind::RBrace) {
+                let fname = self.ident()?;
+                self.expect(&TokenKind::Colon, "':'")?;
+                let value = self.expr()?;
+                fields.push((fname, value));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace, "'}'")?;
+            Ok(Expr::new(
+                self.fresh_id(),
+                ExprKind::EnumNamedLit { enum_name, type_args, variant, fields },
+                span,
+            ))
+        } else {
+            Ok(Expr::new(
+                self.fresh_id(),
+                ExprKind::EnumPath { enum_name, type_args, variant },
+                span,
+            ))
+        }
+    }
+
+    fn match_expr(&mut self) -> Result<Expr, CompileError> {
+        let span = self.span();
+        self.expect(&TokenKind::Match, "'match'")?;
+        let scrutinee = self.expr_no_struct()?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut arms = Vec::new();
+        while !self.at(&TokenKind::RBrace) {
+            let aspan = self.span();
+            let pattern = self.pattern()?;
+            let guard = if self.eat(&TokenKind::If) { Some(self.expr_no_struct()?) } else { None };
+            self.expect(&TokenKind::FatArrow, "'=>' after match pattern")?;
+            let body = self.expr()?;
+            arms.push(MatchArm { pattern, guard, body, span: aspan });
+            if !self.eat(&TokenKind::Comma) {
+                if self.at(&TokenKind::RBrace) {
+                    break;
+                }
+                if !arms.last().map(|a| is_block_like(&a.body)).unwrap_or(false) {
+                    return self.err("expected ',' or '}' after match arm");
+                }
+            }
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(Expr::new(self.fresh_id(), ExprKind::Match { scrutinee: Box::new(scrutinee), arms }, span))
+    }
+
+    fn pattern(&mut self) -> Result<Pattern, CompileError> {
+        let span = self.span();
+        match self.peek().clone() {
+            TokenKind::True => {
+                self.bump();
+                Ok(Pattern::Bool { value: true, span })
+            }
+            TokenKind::False => {
+                self.bump();
+                Ok(Pattern::Bool { value: false, span })
+            }
+            TokenKind::Int(v, _) => {
+                self.bump();
+                Ok(Pattern::Int { value: v, span })
+            }
+            TokenKind::Minus => {
+                self.bump();
+                match self.peek().clone() {
+                    TokenKind::Int(v, _) => {
+                        self.bump();
+                        Ok(Pattern::Int { value: -v, span })
+                    }
+                    _ => self.err("expected integer literal after '-' in pattern"),
+                }
+            }
+            TokenKind::Ident(name) => {
+                self.bump();
+                if name == "_" {
+                    return Ok(Pattern::Wildcard { span });
+                }
+                if self.at(&TokenKind::ColonColon) {
+                    let type_args = if matches!(self.peek_at(1), TokenKind::Lt) {
+                        self.bump();
+                        self.bump();
+                        let args = self.generic_arg_list_after_lt()?;
+                        self.expect(&TokenKind::ColonColon, "'::' before enum variant")?;
+                        args
+                    } else {
+                        self.bump();
+                        Vec::new()
+                    };
+                    let variant = self.ident()?;
+                    let fields = if self.eat(&TokenKind::LParen) {
+                        let mut pats = Vec::new();
+                        while !self.at(&TokenKind::RParen) {
+                            pats.push(self.pattern()?);
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&TokenKind::RParen, "')'")?;
+                        PatternFields::Tuple(pats)
+                    } else if self.eat(&TokenKind::LBrace) {
+                        let mut fields = Vec::new();
+                        while !self.at(&TokenKind::RBrace) {
+                            let fname = self.ident()?;
+                            let pat = if self.eat(&TokenKind::Colon) {
+                                self.pattern()?
+                            } else {
+                                Pattern::Binding { name: fname.clone(), span: self.span() }
+                            };
+                            fields.push((fname, pat));
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&TokenKind::RBrace, "'}'")?;
+                        PatternFields::Named(fields)
+                    } else {
+                        PatternFields::Unit
+                    };
+                    return Ok(Pattern::Path {
+                        enum_name: Some(name),
+                        type_args,
+                        variant,
+                        fields,
+                        span,
+                    });
+                }
+                Ok(Pattern::Binding { name, span })
+            }
+            other => self.err(format!("expected pattern, found {other:?}")),
+        }
+    }
+
     fn if_expr(&mut self) -> Result<Expr, CompileError> {
         let span = self.span();
         self.expect(&TokenKind::If, "'if'")?;
@@ -678,5 +895,6 @@ fn is_block_like(e: &Expr) -> bool {
             | ExprKind::For { .. }
             | ExprKind::Loop { .. }
             | ExprKind::Unsafe(_)
+            | ExprKind::Match { .. }
     )
 }

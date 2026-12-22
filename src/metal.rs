@@ -152,8 +152,17 @@ fn walk_expr<'a, V: AstVisitor<'a> + ?Sized>(v: &mut V, e: &'a Expr) -> bool {
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Assign { lhs, rhs, .. } => {
             walk_expr(v, lhs) && walk_expr(v, rhs)
         }
-        ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } => {
+        ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. }
+        | ExprKind::EnumTupleLit { args, .. } => {
             walk_exprs(v, args)
+        }
+        ExprKind::EnumPath { .. } => true,
+        ExprKind::EnumNamedLit { fields, .. } => fields.iter().all(|(_, f)| walk_expr(v, f)),
+        ExprKind::Match { scrutinee, arms } => {
+            walk_expr(v, scrutinee)
+                && arms.iter().all(|a| {
+                    a.guard.as_ref().map(|g| walk_expr(v, g)).unwrap_or(true) && walk_expr(v, &a.body)
+                })
         }
         ExprKind::MethodCall { receiver, args, .. } => {
             walk_expr(v, receiver) && walk_exprs(v, args)
@@ -225,7 +234,11 @@ fn hoist_node(kind: &ExprKind) -> HoistNode {
         | ExprKind::For { .. }
         | ExprKind::Loop { .. }
         | ExprKind::Unsafe(_)
-        | ExprKind::StructLit { .. } => HoistNode::Skip,
+        | ExprKind::StructLit { .. }
+        | ExprKind::EnumPath { .. }
+        | ExprKind::EnumTupleLit { .. }
+        | ExprKind::EnumNamedLit { .. }
+        | ExprKind::Match { .. } => HoistNode::Skip,
         ExprKind::Int(_, _)
         | ExprKind::Float(_, _)
         | ExprKind::Bool(_)
@@ -578,6 +591,10 @@ impl<'a> Msl<'a> {
             | ExprKind::Field { .. }
             | ExprKind::Index { .. }
             | ExprKind::StructLit { .. }
+            | ExprKind::EnumPath { .. }
+            | ExprKind::EnumTupleLit { .. }
+            | ExprKind::EnumNamedLit { .. }
+            | ExprKind::Match { .. }
             | ExprKind::ArrayLit(_)
             | ExprKind::ArrayRepeat(_, _)
             | ExprKind::Block(_)
@@ -663,6 +680,10 @@ impl<'a> Msl<'a> {
             | ExprKind::Field { .. }
             | ExprKind::Index { .. }
             | ExprKind::StructLit { .. }
+            | ExprKind::EnumPath { .. }
+            | ExprKind::EnumTupleLit { .. }
+            | ExprKind::EnumNamedLit { .. }
+            | ExprKind::Match { .. }
             | ExprKind::ArrayLit(_)
             | ExprKind::ArrayRepeat(_, _)
             | ExprKind::Block(_)
@@ -1870,6 +1891,10 @@ impl<'p> NarrowCheck<'p> {
             | ExprKind::SchedCall { .. }
             | ExprKind::Field { .. }
             | ExprKind::StructLit { .. }
+            | ExprKind::EnumPath { .. }
+            | ExprKind::EnumTupleLit { .. }
+            | ExprKind::EnumNamedLit { .. }
+            | ExprKind::Match { .. }
             | ExprKind::ArrayLit(_)
             | ExprKind::ArrayRepeat(_, _)
             | ExprKind::Block(_)

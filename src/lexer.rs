@@ -8,11 +8,11 @@ pub enum TokenKind {
     Str(String),
     // Keywords
     Fn, Let, Mut, Return, If, Else, While, For, In, Loop, Break, Continue,
-    Struct, Const, Comptime, As, True, False, Unsafe, Extern, Gpu, Spawn,
+    Struct, Enum, Const, Comptime, As, True, False, Unsafe, Extern, Gpu, Spawn, Match,
     // Punctuation
     Plus, Minus, Star, Slash, Percent, Amp, Pipe, Caret, Bang,
     Lt, Gt, Eq, EqEq, Ne, Le, Ge, AndAnd, OrOr, Shl, Shr,
-    Arrow, Dot, DotDot, Colon, ColonColon, Comma, Semi,
+    Arrow, FatArrow, Dot, DotDot, Colon, ColonColon, Comma, Semi,
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
     PlusEq, MinusEq, StarEq, SlashEq, PercentEq, AmpEq, PipeEq, CaretEq, ShlEq, ShrEq,
     Eof,
@@ -102,6 +102,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
                 "break" => TokenKind::Break,
                 "continue" => TokenKind::Continue,
                 "struct" => TokenKind::Struct,
+                "enum" => TokenKind::Enum,
+                "match" => TokenKind::Match,
                 "const" => TokenKind::Const,
                 "comptime" => TokenKind::Comptime,
                 "as" => TokenKind::As,
@@ -285,6 +287,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
         }
         let two_kind = match two {
             "->" => Some(TokenKind::Arrow),
+            "=>" => Some(TokenKind::FatArrow),
             "::" => Some(TokenKind::ColonColon),
             "==" => Some(TokenKind::EqEq),
             "!=" => Some(TokenKind::Ne),
