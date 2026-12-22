@@ -4,6 +4,13 @@ use crate::ast::*;
 use crate::consteval::{eval_const_expr, ConstVal};
 use crate::diag::{CompileError, Span};
 
+fn unresolved_const_name(message: &str) -> Option<String> {
+    message
+        .strip_prefix("unknown compile-time name '")
+        .and_then(|s| s.strip_suffix('\''))
+        .map(str::to_string)
+}
+
 pub type BindingId = u32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -742,6 +749,7 @@ impl Checker {
                     self.fn_templates.push(FnTemplate {
                         decl: FnDecl {
                             name: e.name.clone(),
+                            is_pub: e.is_pub,
                             type_params: vec![],
                             type_bounds: vec![],
                             params: e.params.clone(),
@@ -752,6 +760,12 @@ impl Checker {
                         is_extern: true,
                         is_method: false,
                     });
+                }
+                Item::Mod(_) | Item::Use(_) => {
+                    return Err(CompileError::new(
+                        "modules and use declarations must be expanded before semantic analysis",
+                        crate::diag::Span::default(),
+                    ));
                 }
                 Item::GpuFn(f) => {
                     if RESERVED_FNS.contains(&f.name.as_str()) {
@@ -1020,19 +1034,60 @@ impl Checker {
 
     fn eval_consts(&mut self) -> Result<(), CompileError> {
         let decls = self.const_decls.clone();
-        // Comptime functions can refer to constants declared anywhere, so first
-        // evaluate constants without function calls in declaration order. A
-        // second pass handles constants that call comptime functions.
+        // Constants may reference constants from imported or nested modules
+        // regardless of flattening or declaration order. Evaluate in passes;
+        // a constant whose expression names a still-pending constant is
+        // deferred until that dependency is available.
         let empty_env: HashMap<String, Ty> = HashMap::new();
+        let mut typed: Vec<Ty> = Vec::with_capacity(decls.len());
         for c in &decls {
             let ty = self.resolve_type(&c.ty, &empty_env, false)?;
             match ty {
                 Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64 => {}
                 _ => return Err(CompileError::new("constants must have a primitive integer, float, or bool type", c.span)),
             }
-            let val = self.eval_const_checked(&c.value, &ty)?;
-            self.out.const_vals.insert(c.name.clone(), val);
-            self.out.const_types.insert(c.name.clone(), ty);
+            typed.push(ty);
+        }
+        let mut pending: Vec<usize> = (0..decls.len()).collect();
+        while !pending.is_empty() {
+            let mut progressed = false;
+            let mut next_pending = Vec::new();
+            for &i in &pending {
+                let c = &decls[i];
+                match self.eval_const_checked(&c.value, &typed[i]) {
+                    Ok(val) => {
+                        self.out.const_vals.insert(c.name.clone(), val);
+                        self.out.const_types.insert(c.name.clone(), typed[i].clone());
+                        progressed = true;
+                    }
+                    Err(e) => {
+                        if let Some(name) = unresolved_const_name(&e.message) {
+                            if pending.iter().any(|&j| decls[j].name == name) {
+                                next_pending.push(i);
+                                continue;
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            if !progressed {
+                let i = next_pending[0];
+                let c = &decls[i];
+                match self.eval_const_checked(&c.value, &typed[i]) {
+                    Err(e) => {
+                        if let Some(name) = unresolved_const_name(&e.message) {
+                            return Err(CompileError::new(
+                                format!("cyclic or unresolved constant dependency involving '{}'", name),
+                                c.span,
+                            ));
+                        }
+                        return Err(e);
+                    }
+                    Ok(_) => unreachable!("deferred constant unexpectedly evaluated"),
+                }
+            }
+            pending = next_pending;
         }
         Ok(())
     }
@@ -1578,7 +1633,7 @@ pub fn check_program(program: &Program) -> Result<CheckedProgram, CompileError> 
             Item::Trait(t) => {
                 for m in &t.methods { block_max_id(&m.decl.body, &mut max_id); }
             }
-            Item::Struct(_) | Item::Enum(_) | Item::ExternFn(_) => {}
+            Item::Struct(_) | Item::Enum(_) | Item::ExternFn(_) | Item::Mod(_) | Item::Use(_) => {}
         }
     }
     c.next_node = max_id.saturating_add(1);

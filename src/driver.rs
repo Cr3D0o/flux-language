@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::diag::CompileError;
 use crate::gpu::{self, GpuBackend};
 use crate::profile::{self, PgoData};
-use crate::{llvm, lower, opt, parser, sema};
+use crate::{llvm, lower, modules, opt, sema};
 
 static RUNTIME_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libfluxrt.a"));
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -116,7 +116,18 @@ pub fn compile_source_with_options(
     instrument: bool,
     pgo: Option<&PgoData>,
 ) -> Result<CompileOutput, CompileError> {
-    let program = parser::parse_program(src)?;
+    compile_source_inner(src, None, opt_level, backend, instrument, pgo)
+}
+
+fn compile_source_inner(
+    src: &str,
+    source_path: Option<&Path>,
+    opt_level: u32,
+    backend: GpuBackend,
+    instrument: bool,
+    pgo: Option<&PgoData>,
+) -> Result<CompileOutput, CompileError> {
+    let program = modules::build_program(src, source_path)?;
     let checked = sema::check_program(&program)?;
     let gpu_program = gpu::compile(&checked, backend)?;
     let msl = if backend == GpuBackend::Metal {
@@ -461,7 +472,7 @@ pub fn build_file(path: &Path, out: &Path, flags: &BuildFlags) -> Result<(), Str
         Some(p) => Some(PgoData::from_file(p)?),
         None => None,
     };
-    let output = match compile_source_with_options(&src, flags.opt_level, backend, flags.profile, pgo.as_ref()) {
+    let output = match compile_source_inner(&src, Some(path), flags.opt_level, backend, flags.profile, pgo.as_ref()) {
         Ok(o) => o,
         Err(e) => {
             report_compile_error(path, &e);
@@ -533,7 +544,7 @@ pub fn check_file(path: &Path, opt_level: u32) -> Result<(), String> {
 pub fn check_file_with_backend(path: &Path, opt_level: u32, backend_arg: Option<&str>) -> Result<(), String> {
     let backend = resolve_backend(backend_arg)?;
     let src = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    match compile_source_with_backend(&src, opt_level, backend) {
+    match compile_source_inner(&src, Some(path), opt_level, backend, false, None) {
         Ok(o) => {
             eprintln!("ok: {} ({} functions, {} GPU kernels)", path.display(), o.function_count, o.gpu_kernel_count);
             Ok(())
@@ -575,7 +586,7 @@ pub fn run_file_with_options(
         Some(p) => Some(PgoData::from_file(p)?),
         None => None,
     };
-    let output = match compile_source_with_options(&src, opt_level, backend, profile_on, pgo.as_ref()) {
+    let output = match compile_source_inner(&src, Some(path), opt_level, backend, profile_on, pgo.as_ref()) {
         Ok(o) => o,
         Err(e) => {
             report_compile_error(path, &e);
@@ -659,7 +670,7 @@ pub fn profile_file(opts: &ProfileCliOptions) -> Result<i32, String> {
         Some(p) => Some(profile::load_profile(p)?),
         None => None,
     };
-    let output = match compile_source_with_options(&src, opts.opt_level, backend, true, pgo.as_ref()) {
+    let output = match compile_source_inner(&src, Some(opts.path), opts.opt_level, backend, true, pgo.as_ref()) {
         Ok(o) => o,
         Err(e) => {
             report_compile_error(opts.path, &e);

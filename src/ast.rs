@@ -18,11 +18,37 @@ pub enum Item {
     Trait(TraitDecl),
     Const(ConstDecl),
     ExternFn(ExternFnDecl),
+    Mod(ModDecl),
+    Use(UseDecl),
+}
+
+#[derive(Clone, Debug)]
+pub struct ModDecl {
+    pub name: String,
+    pub is_pub: bool,
+    pub inline: bool,
+    pub items: Vec<Item>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct UseDecl {
+    pub is_pub: bool,
+    pub tree: UseTree,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum UseTree {
+    Path { segments: Vec<String>, alias: Option<String> },
+    Group { prefix: Vec<String>, items: Vec<UseTree> },
+    Glob { prefix: Vec<String> },
 }
 
 #[derive(Clone, Debug)]
 pub struct FnDecl {
     pub name: String,
+    pub is_pub: bool,
     pub type_params: Vec<String>,
     pub type_bounds: Vec<Vec<String>>,
     pub params: Vec<Param>,
@@ -41,6 +67,7 @@ pub struct Param {
 #[derive(Clone, Debug)]
 pub struct StructDecl {
     pub name: String,
+    pub is_pub: bool,
     pub type_params: Vec<String>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
@@ -56,6 +83,7 @@ pub struct FieldDecl {
 #[derive(Clone, Debug)]
 pub struct EnumDecl {
     pub name: String,
+    pub is_pub: bool,
     pub type_params: Vec<String>,
     pub variants: Vec<EnumVariantDecl>,
     pub span: Span,
@@ -77,6 +105,7 @@ pub enum VariantPayloadDecl {
 
 #[derive(Clone, Debug)]
 pub struct ImplDecl {
+    pub is_pub: bool,
     pub type_params: Vec<String>,
     pub type_bounds: Vec<Vec<String>>,
     pub trait_name: Option<String>,
@@ -88,6 +117,7 @@ pub struct ImplDecl {
 #[derive(Clone, Debug)]
 pub struct TraitDecl {
     pub name: String,
+    pub is_pub: bool,
     pub type_params: Vec<String>,
     pub methods: Vec<TraitMethodDecl>,
     pub span: Span,
@@ -102,6 +132,7 @@ pub struct TraitMethodDecl {
 #[derive(Clone, Debug)]
 pub struct ConstDecl {
     pub name: String,
+    pub is_pub: bool,
     pub ty: TypeExpr,
     pub value: Expr,
     pub span: Span,
@@ -110,6 +141,7 @@ pub struct ConstDecl {
 #[derive(Clone, Debug)]
 pub struct ExternFnDecl {
     pub name: String,
+    pub is_pub: bool,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub span: Span,

@@ -70,45 +70,105 @@ impl Parser {
     }
 
     fn program(&mut self) -> Result<Program, CompileError> {
+        let items = self.item_list(false)?;
+        Ok(Program { items })
+    }
+
+    fn item_list(&mut self, in_braces: bool) -> Result<Vec<Item>, CompileError> {
         let mut items = Vec::new();
-        while !self.at(&TokenKind::Eof) {
-            match self.peek() {
-                TokenKind::Fn => items.push(Item::Fn(self.fn_decl()?)),
+        while !self.at(&TokenKind::Eof) && !(in_braces && self.at(&TokenKind::RBrace)) {
+            let mut is_pub = false;
+            if self.eat(&TokenKind::Pub) {
+                is_pub = true;
+            }
+            let item = match self.peek() {
+                TokenKind::Fn => Item::Fn(self.fn_decl_with_pub(is_pub)?),
                 TokenKind::Comptime => {
                     self.bump();
                     self.expect(&TokenKind::Fn, "'fn' after 'comptime'")?;
-                    items.push(Item::ComptimeFn(self.fn_decl_after_keyword()?));
+                    Item::ComptimeFn(self.fn_decl_after_keyword_pub(is_pub)?)
                 }
                 TokenKind::Gpu => {
                     self.bump();
                     self.expect(&TokenKind::Fn, "'fn' after 'gpu'")?;
-                    items.push(Item::GpuFn(self.fn_decl_after_keyword()?));
+                    Item::GpuFn(self.fn_decl_after_keyword_pub(is_pub)?)
                 }
-                TokenKind::Struct => items.push(Item::Struct(self.struct_decl()?)),
-                TokenKind::Enum => items.push(Item::Enum(self.enum_decl()?)),
-                TokenKind::Impl => items.push(Item::Impl(self.impl_decl()?)),
-                TokenKind::Trait => items.push(Item::Trait(self.trait_decl()?)),
-                TokenKind::Const => items.push(Item::Const(self.const_decl()?)),
-                TokenKind::Extern => items.push(Item::ExternFn(self.extern_decl()?)),
+                TokenKind::Struct => Item::Struct(self.struct_decl(is_pub)?),
+                TokenKind::Enum => Item::Enum(self.enum_decl(is_pub)?),
+                TokenKind::Impl => Item::Impl(self.impl_decl(is_pub)?),
+                TokenKind::Trait => Item::Trait(self.trait_decl(is_pub)?),
+                TokenKind::Const => Item::Const(self.const_decl(is_pub)?),
+                TokenKind::Extern => Item::ExternFn(self.extern_decl(is_pub)?),
+                TokenKind::Mod => Item::Mod(self.mod_decl(is_pub)?),
+                TokenKind::Use => Item::Use(self.use_decl(is_pub)?),
                 _ => return self.err(format!("expected item, found {:?}", self.peek())),
-            }
+            };
+            items.push(item);
         }
-        Ok(Program { items })
+        Ok(items)
     }
 
-    fn fn_decl(&mut self) -> Result<FnDecl, CompileError> {
+    fn mod_decl(&mut self, is_pub: bool) -> Result<ModDecl, CompileError> {
+        let span = self.span();
+        self.expect(&TokenKind::Mod, "'mod'")?;
+        let name = self.ident()?;
+        if self.eat(&TokenKind::Semi) {
+            return Ok(ModDecl { name, is_pub, inline: false, items: Vec::new(), span });
+        }
+        self.expect(&TokenKind::LBrace, "'{' or ';' after module name")?;
+        let items = self.item_list(true)?;
+        self.expect(&TokenKind::RBrace, "'}' after module")?;
+        Ok(ModDecl { name, is_pub, inline: true, items, span })
+    }
+
+    fn use_decl(&mut self, is_pub: bool) -> Result<UseDecl, CompileError> {
+        let span = self.span();
+        self.expect(&TokenKind::Use, "'use'")?;
+        let tree = self.use_tree(Vec::new())?;
+        self.expect(&TokenKind::Semi, "';' after use declaration")?;
+        Ok(UseDecl { is_pub, tree, span })
+    }
+
+    fn use_tree(&mut self, prefix: Vec<String>) -> Result<UseTree, CompileError> {
+        if self.eat(&TokenKind::Star) {
+            return Ok(UseTree::Glob { prefix });
+        }
+        if self.eat(&TokenKind::LBrace) {
+            let mut items = Vec::new();
+            while !self.at(&TokenKind::RBrace) {
+                items.push(self.use_tree(prefix.clone())?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace, "'}' in use group")?;
+            return Ok(UseTree::Group { prefix, items });
+        }
+        let mut segments = prefix;
+        segments.push(self.ident()?);
+        while self.eat(&TokenKind::ColonColon) {
+            if self.at(&TokenKind::LBrace) || self.at(&TokenKind::Star) {
+                return self.use_tree(segments);
+            }
+            segments.push(self.ident()?);
+        }
+        let alias = if self.eat(&TokenKind::As) { Some(self.ident()?) } else { None };
+        Ok(UseTree::Path { segments, alias })
+    }
+
+    fn fn_decl_with_pub(&mut self, is_pub: bool) -> Result<FnDecl, CompileError> {
         self.expect(&TokenKind::Fn, "'fn'")?;
-        self.fn_decl_after_keyword()
+        self.fn_decl_after_keyword_pub(is_pub)
     }
 
-    fn fn_decl_after_keyword(&mut self) -> Result<FnDecl, CompileError> {
+    fn fn_decl_after_keyword_pub(&mut self, is_pub: bool) -> Result<FnDecl, CompileError> {
         let span = self.span();
         let name = self.ident()?;
         let (type_params, type_bounds) = self.type_params_full()?;
         let params = self.param_list()?;
         let ret = if self.eat(&TokenKind::Arrow) { Some(self.type_expr()?) } else { None };
         let body = self.block()?;
-        Ok(FnDecl { name, type_params, type_bounds, params, ret, body, span })
+        Ok(FnDecl { name, is_pub, type_params, type_bounds, params, ret, body, span })
     }
 
     fn type_params_full(&mut self) -> Result<(Vec<String>, Vec<Vec<String>>), CompileError> {
@@ -184,7 +244,7 @@ impl Parser {
         Ok(params)
     }
 
-    fn trait_decl(&mut self) -> Result<TraitDecl, CompileError> {
+    fn trait_decl(&mut self, is_pub: bool) -> Result<TraitDecl, CompileError> {
         let span = self.span();
         self.expect(&TokenKind::Trait, "'trait'")?;
         let name = self.ident()?;
@@ -205,15 +265,15 @@ impl Parser {
                 (Block { stmts: vec![], tail: None, span: mspan }, false)
             };
             methods.push(TraitMethodDecl {
-                decl: FnDecl { name: mname, type_params: mtparams, type_bounds: mtbounds, params, ret, body, span: mspan },
+                decl: FnDecl { name: mname, is_pub: true, type_params: mtparams, type_bounds: mtbounds, params, ret, body, span: mspan },
                 has_default,
             });
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(TraitDecl { name, type_params, methods, span })
+        Ok(TraitDecl { name, is_pub, type_params, methods, span })
     }
 
-    fn impl_decl(&mut self) -> Result<ImplDecl, CompileError> {
+    fn impl_decl(&mut self, is_pub: bool) -> Result<ImplDecl, CompileError> {
         let span = self.span();
         self.expect(&TokenKind::Impl, "'impl'")?;
         let (type_params, type_bounds) = self.type_params_full()?;
@@ -232,14 +292,15 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RBrace) {
+            let method_pub = self.eat(&TokenKind::Pub);
             self.expect(&TokenKind::Fn, "'fn' in impl block")?;
-            methods.push(self.fn_decl_after_keyword()?);
+            methods.push(self.fn_decl_after_keyword_pub(method_pub)?);
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(ImplDecl { type_params, type_bounds, trait_name, target, methods, span })
+        Ok(ImplDecl { is_pub, type_params, type_bounds, trait_name, target, methods, span })
     }
 
-    fn struct_decl(&mut self) -> Result<StructDecl, CompileError> {
+    fn struct_decl(&mut self, is_pub: bool) -> Result<StructDecl, CompileError> {
         let span = self.span();
         self.expect(&TokenKind::Struct, "'struct'")?;
         let name = self.ident()?;
@@ -248,6 +309,7 @@ impl Parser {
         let mut fields = Vec::new();
         while !self.at(&TokenKind::RBrace) {
             let fspan = self.span();
+            let _field_pub = self.eat(&TokenKind::Pub);
             let fname = self.ident()?;
             self.expect(&TokenKind::Colon, "':'")?;
             let ty = self.type_expr()?;
@@ -258,10 +320,10 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         let _ = self.eat(&TokenKind::Semi);
-        Ok(StructDecl { name, type_params, fields, span })
+        Ok(StructDecl { name, is_pub, type_params, fields, span })
     }
 
-    fn enum_decl(&mut self) -> Result<EnumDecl, CompileError> {
+    fn enum_decl(&mut self, is_pub: bool) -> Result<EnumDecl, CompileError> {
         let span = self.span();
         self.expect(&TokenKind::Enum, "'enum'")?;
         let name = self.ident()?;
@@ -285,6 +347,7 @@ impl Parser {
                 let mut fields = Vec::new();
                 while !self.at(&TokenKind::RBrace) {
                     let fspan = self.span();
+                    let _field_pub = self.eat(&TokenKind::Pub);
                     let fname = self.ident()?;
                     self.expect(&TokenKind::Colon, "':'")?;
                     let ty = self.type_expr()?;
@@ -305,10 +368,10 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         let _ = self.eat(&TokenKind::Semi);
-        Ok(EnumDecl { name, type_params, variants, span })
+        Ok(EnumDecl { name, is_pub, type_params, variants, span })
     }
 
-    fn const_decl(&mut self) -> Result<ConstDecl, CompileError> {
+    fn const_decl(&mut self, is_pub: bool) -> Result<ConstDecl, CompileError> {
         let span = self.span();
         self.expect(&TokenKind::Const, "'const'")?;
         let name = self.ident()?;
@@ -317,10 +380,10 @@ impl Parser {
         self.expect(&TokenKind::Eq, "'='")?;
         let value = self.expr()?;
         self.expect(&TokenKind::Semi, "';'")?;
-        Ok(ConstDecl { name, ty, value, span })
+        Ok(ConstDecl { name, is_pub, ty, value, span })
     }
 
-    fn extern_decl(&mut self) -> Result<ExternFnDecl, CompileError> {
+    fn extern_decl(&mut self, is_pub: bool) -> Result<ExternFnDecl, CompileError> {
         let span = self.span();
         self.expect(&TokenKind::Extern, "'extern'")?;
         match self.bump().kind {
@@ -332,7 +395,7 @@ impl Parser {
         let params = self.param_list()?;
         let ret = if self.eat(&TokenKind::Arrow) { Some(self.type_expr()?) } else { None };
         self.expect(&TokenKind::Semi, "';'")?;
-        Ok(ExternFnDecl { name, params, ret, span })
+        Ok(ExternFnDecl { name, is_pub, params, ret, span })
     }
 
     // ----------------------------------------------------------------- types
@@ -675,22 +738,31 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.bump();
+                let mut segments = vec![name];
                 let mut type_args = Vec::new();
-                if self.at(&TokenKind::ColonColon) {
+                while self.at(&TokenKind::ColonColon) {
                     if matches!(self.peek_at(1), TokenKind::Lt) {
                         self.bump();
                         self.bump();
-                        type_args = self.generic_arg_list_after_lt()?;
-                        if self.eat(&TokenKind::ColonColon) {
-                            let variant = self.ident()?;
-                            return self.enum_variant_expr(name, type_args, variant, span);
+                        let ta = self.generic_arg_list_after_lt()?;
+                        if !type_args.is_empty() {
+                            return self.err("duplicate generic argument lists in path");
                         }
-                    } else {
+                        type_args = ta;
+                    } else if matches!(self.peek_at(1), TokenKind::Ident(_)) {
                         self.bump();
-                        let variant = self.ident()?;
-                        return self.enum_variant_expr(name, Vec::new(), variant, span);
+                        let seg = self.ident()?;
+                        segments.push(seg);
+                    } else {
+                        break;
                     }
                 }
+                if segments.len() > 1 {
+                    let variant = segments.pop().unwrap();
+                    let enum_name = segments.join("::");
+                    return self.enum_variant_expr(enum_name, type_args, variant, span);
+                }
+                let name = segments.pop().unwrap();
                 if self.at(&TokenKind::LParen) {
                     self.bump();
                     let args = self.call_args_after_lparen()?;
@@ -808,7 +880,16 @@ impl Parser {
         }
     }
 
-    fn enum_variant_expr(&mut self, enum_name: String, type_args: Vec<TypeExpr>, variant: String, span: Span) -> Result<Expr, CompileError> {
+    fn enum_variant_expr(&mut self, enum_name: String, mut type_args: Vec<TypeExpr>, variant: String, span: Span) -> Result<Expr, CompileError> {
+        if self.at(&TokenKind::ColonColon) && matches!(self.peek_at(1), TokenKind::Lt) {
+            self.bump();
+            self.bump();
+            let trailing = self.generic_arg_list_after_lt()?;
+            if !type_args.is_empty() {
+                return self.err("duplicate generic argument lists in path");
+            }
+            type_args = trailing;
+        }
         if self.at(&TokenKind::LParen) {
             self.bump();
             let args = self.call_args_after_lparen()?;
@@ -900,18 +981,28 @@ impl Parser {
                 if name == "_" {
                     return Ok(Pattern::Wildcard { span });
                 }
-                if self.at(&TokenKind::ColonColon) {
-                    let type_args = if matches!(self.peek_at(1), TokenKind::Lt) {
+                let mut segments = vec![name];
+                let mut type_args = Vec::new();
+                while self.at(&TokenKind::ColonColon) {
+                    if matches!(self.peek_at(1), TokenKind::Lt) {
                         self.bump();
                         self.bump();
                         let args = self.generic_arg_list_after_lt()?;
-                        self.expect(&TokenKind::ColonColon, "'::' before enum variant")?;
-                        args
-                    } else {
+                        if !type_args.is_empty() {
+                            return self.err("duplicate generic argument lists in pattern path");
+                        }
+                        type_args = args;
+                    } else if matches!(self.peek_at(1), TokenKind::Ident(_)) {
                         self.bump();
-                        Vec::new()
-                    };
-                    let variant = self.ident()?;
+                        let seg = self.ident()?;
+                        segments.push(seg);
+                    } else {
+                        break;
+                    }
+                }
+                if segments.len() > 1 {
+                    let variant = segments.pop().unwrap();
+                    let enum_name = segments.join("::");
                     let fields = if self.eat(&TokenKind::LParen) {
                         let mut pats = Vec::new();
                         while !self.at(&TokenKind::RParen) {
@@ -942,14 +1033,14 @@ impl Parser {
                         PatternFields::Unit
                     };
                     return Ok(Pattern::Path {
-                        enum_name: Some(name),
+                        enum_name: Some(enum_name),
                         type_args,
                         variant,
                         fields,
                         span,
                     });
                 }
-                Ok(Pattern::Binding { name, span })
+                Ok(Pattern::Binding { name: segments.pop().unwrap(), span })
             }
             other => self.err(format!("expected pattern, found {other:?}")),
         }

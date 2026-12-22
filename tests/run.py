@@ -222,6 +222,7 @@ def main():
         ("language_methods_traits.flux", "10\n20\n4\n7\n1\n8\n16\n8\n42\n9\n4\n4\n22"),
         ("language_enum_methods.flux", "12\n12\n0\n-1\nfalse\n105\n10"),
         ("language_method_specialization.flux", "3\n3\n9\n0\n3\n7\n2\n3"),
+        ("language_modules/main.flux", "12\n36\n7\n42\n36\n2\n15\n2\n22\n1\n5\n4\n6"),
         ("nested_spawn.flux", "42"),
         ("repeated_spawn.flux", "40000"),
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),
@@ -1474,6 +1475,12 @@ def main():
         r = run([str(FLUXC), "check", str(path)])
         ok = r.returncode != 0 and "error:" in r.stderr
         print(f"{'PASS' if ok else 'FAIL'} compile-fail {path.name}: {r.stderr.strip().splitlines()[0] if r.stderr.strip() else 'no diagnostic'}")
+        if not ok:
+            failures += 1
+    for path in sorted((ROOT / "tests" / "compile_fail" / "modules_cases").glob("*/main.flux")):
+        r = run([str(FLUXC), "check", str(path)])
+        ok = r.returncode != 0 and "error:" in r.stderr
+        print(f"{'PASS' if ok else 'FAIL'} compile-fail module {path.parent.name}: {r.stderr.strip().splitlines()[0] if r.stderr.strip() else 'no diagnostic'}")
         if not ok:
             failures += 1
     print(f"{failures} failure(s)")

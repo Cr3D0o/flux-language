@@ -1,6 +1,6 @@
 # FLUX Language Reference (v0.2.0)
 
-This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. The current development version is Part 11 (enums, pattern matching, methods and traits so far). Installation and platform status are in [INSTALL.md](INSTALL.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
+This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. The current development version is Part 11 (enums, pattern matching, methods and traits, and modules/imports so far). Installation and platform status are in [INSTALL.md](INSTALL.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Program structure
 
@@ -14,9 +14,11 @@ A program is a sequence of top-level items:
 - `impl [<T, ...>] Type { fn ... }` — inherent methods and associated functions; `impl Trait for Type { fn ... }` implements a trait
 - `trait Name { fn required(&self, ...) -> T; fn default(&self, ...) -> T { ... } }` — trait declaration with required and default methods
 - `const NAME: Type = expr;` — compile-time constant
-- `extern "C" fn name(params) -> ReturnType;` — C ABI declaration
+- `extern "C" fn name(params) -> ReturnType;` — C ABI declaration (crate root only)
+- `mod name { ... }` or `mod name;` — inline or file module; `pub mod` exports the module
+- `use path::{item, ...};` — module import (see Modules and imports)
 
-Every program must define `fn main() -> i32`. `return 0;` is the normal exit. There are no modules or imports yet; all items live in one file.
+Every program must define `fn main() -> i32` at the crate root. `return 0;` is the normal exit. Items can be grouped into modules and imported; see [Modules and imports](#modules-and-imports).
 
 Comments: `// line comments`. Identifiers are ASCII letters, digits, and `_`, not starting with a digit.
 
@@ -152,7 +154,39 @@ let d = print_score(&p);      // static dispatch: 18
 - Trait bounds are supported on generic functions, methods and impls: `fn f<T: Scored + Label>(x: &T)`, `impl<T: Scored> Wrapper<T>`. Bounds are checked against the full concrete instantiation when a generic function or method is created, so `impl Has for Pair<i64>` satisfies the bound for `Pair<i64>` but not for `Pair<String>`; missing impls produce `type X does not implement trait 'Y'` diagnostics at call sites. `Copy` is not a trait, so use `T: Trait` for traits and rely on monomorphization for operator/field requirements. Because generic bodies are still type-checked per concrete instantiation, inherent methods available on the concrete type remain callable inside a generic body even if they are not part of the declared bound; the bound controls which instantiations are accepted.
 - Dispatch is static and monomorphized; there is no vtable or trait-object representation. Generic trait declarations (`trait Foo<T>`), associated types, trait objects (`dyn Trait`), supertraits and negative impls are rejected or not implemented yet. A type cannot implement two traits that define the same method name because method lookup by `(type, name)` must be unambiguous.
 - Methods are checked by the borrow checker: `&mut self` cannot be called through `&T`, through a shared reference to the receiver, or on a constant; variables need `let mut`. Calling `&mut self` on a temporary value is allowed and mutates only that temporary. `self` moves a non-`Copy` receiver and cannot be called on a reference; arguments follow the same borrow rules as functions. Argument borrows stay active during the receiver check, so calls that alias the receiver with their own arguments (such as `s.m(&mut s)`, `s.m(&s)`, or by-value `s.m(&mut s)`) are rejected. Primitive-type methods with `&self`/`&mut self` cannot dereference `self` in expressions (FLUX has no dereference operator), and `mut self` receivers are not supported. Methods are not available inside `gpu fn` kernels.
-- All items and methods are globally visible in this milestone; `pub`/private visibility and module paths arrive with the module system.
+- Item and module visibility follows the module system below. `pub` is accepted on methods and struct fields, but method/field visibility is not enforced yet; methods and fields remain callable/accessible from other modules.
+
+## Modules and imports
+
+```flux
+// main.flux
+mod math;
+use math::{add, BASE};
+
+fn main() -> i32 {
+    println(add(BASE, 5));
+    0
+}
+```
+
+```flux
+// math.flux
+pub const BASE: i64 = 10;
+fn hidden() -> i64 { 1 }
+pub fn add(a: i64, b: i64) -> i64 { a + b + hidden() - hidden() }
+```
+
+- `mod name { items }` declares an inline module. `mod name;` loads a separate file: the compiler looks for `name.flux` or `name/mod.flux` next to the current module file (and, as a fallback, in parent module directories). Modules can be nested. Missing files and duplicate module declarations are diagnosed.
+- Every module has its own namespace. Declarations are rewritten to unique internal names during compilation; imports and qualified paths resolve to them with no runtime overhead.
+- `use path::item;` imports an item into the current module. Forms: `use path::item;`, `use path::item as alias;`, `use path::{a, b as c};`, and `use path::*;` (glob of accessible public items). Paths may start with `crate::` (crate root), `self::` (current module) or `super::` (parent module; repeatable, e.g. `super::super::item`). Ordinary paths resolve a child module of the current module, an imported module alias, or a crate-root child module.
+- `pub use ...;` re-exports the referenced public item or module under the current module (re-exported modules can be traversed in qualified paths and `use` paths); private items/modules cannot be re-exported. Imports are module-scope declarations only; `use` inside a function body is a syntax error.
+- Visibility: functions, structs, enums, traits, constants and modules are private by default and exported with `pub`. A private item is accessible in its defining module and that module's descendants; other modules must use a public item/module (directly or through `pub use`). Attempts to import or call private items or traverse private modules produce diagnostics such as `item 'hidden' in module 'util' is private` and `module 'outer::inner' is private`.
+- Qualified expressions work without imports: module functions (`math::add(1, 2)`), module constants (`util::ANSWER`), module types and associated calls (`shapes::Rect::new(1, 2)`), qualified struct literals (`geo::Point { x: 1 }`), and qualified enum variants (`geo::Shape::Pair(1, 2)`) are supported, including nested module paths such as `geo::inner::deep(7)`. Qualified enum patterns also work (`match s { geo::Shape::Dot => ..., geo::Shape::Pair(a, b) => ... }`). Type annotations and trait bounds still require a `use` import (qualified type names in type position are not parsed).
+- Constants are evaluated order-independently across modules: a constant may reference imported or nested-module constants declared later or in earlier/later modules. Cyclic or unresolved constant dependencies are diagnosed.
+- Explicit imports are resolved before glob imports regardless of source order, so local declarations and explicit imports win over glob names. When two glob imports provide the same name, the first glob wins; re-exports reject conflicting public names.
+- Circular module file dependencies and circular import dependencies are rejected with paths such as `circular module dependency: a -> b -> a` and `circular import dependency: a -> b -> a`.
+- Imports are resolved before type checking; conflicting imports for the same name in the same namespace (types vs values vs modules) and imports colliding with local declarations are diagnosed. All modules are compiled into one program with monomorphization, optimization and code generation unchanged.
+- Limitations: no package manifest/module-path configuration, no `use` inside functions, no aliasing of modules beyond `use path::module as alias`, no `pub` enforcement on struct fields or methods yet, `extern "C"` declarations only at the crate root, and diagnostics from external module files report line/column without the file name. GPU kernels inside modules are not verified.
 
 ## Functions, generics, and comptime
 
