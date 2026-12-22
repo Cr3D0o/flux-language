@@ -58,6 +58,29 @@ def run(cmd, env=None):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
 
 
+def msl_braced_block(text, open_brace):
+    """Return the body inside the brace at open_brace, tracking nested braces."""
+    if open_brace < 0 or open_brace >= len(text) or text[open_brace] != "{":
+        raise ValueError("opening brace not found")
+    depth = 0
+    for i in range(open_brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace + 1:i]
+    raise ValueError("unbalanced braces")
+
+
+def msl_kernel(msl, index):
+    """Extract the body of kernel flux_kernel_<index> regardless of spacing."""
+    m = re.search(rf"\bkernel\s+void\s+flux_kernel_{index}\s*\(", msl)
+    if not m:
+        raise ValueError(f"kernel {index} not found")
+    return msl_braced_block(msl, msl.find("{", m.end()))
+
+
 def clean_gpu_env():
     env = dict(os.environ)
     for key in (
@@ -620,6 +643,62 @@ def main():
             if not ok:
                 failures += 1
                 print("  rc:", r_msl.returncode, "stdout:", r_msl.stdout[:300], "stderr:", r_msl.stderr[:500])
+            guard_src = ROOT / "tests" / "runtime" / "gpu_guard_hoist.flux"
+            r_guard = run([str(FLUXC), "build", str(guard_src), "-o", str(td / "emit_guard"), "--gpu-backend", "metal", "--emit-msl"], env=clean)
+            gmsl = r_guard.stdout
+            ok = r_guard.returncode == 0
+            if ok:
+                try:
+                    k0 = msl_kernel(gmsl, 0)
+                    loop = re.search(r"\bfor\s*\(", k0)
+                    if not loop:
+                        raise ValueError("hoisted for loop not found")
+                    body = msl_braced_block(k0, k0.find("{", loop.end()))
+                    prefix = k0[:loop.start()]
+                    pre_guard = re.search(
+                        r"\bif\s*\([^{}]*\b(?:vlen_\d+|l\d+)\b[^{}]*\)\s*(?:\{\s*)?return\b",
+                        prefix,
+                    )
+                    ok = (re.search(r"\breturn\b", body) is None
+                          and re.search(r"\b(?:vlen_\d+|l\d+)\b", body) is None
+                          and pre_guard is not None)
+                    k2 = msl_kernel(gmsl, 2)
+                    wm = re.search(r"\bwhile\s*\(", k2)
+                    if not wm:
+                        raise ValueError("while loop not found")
+                    wbody = msl_braced_block(k2, k2.find("{", wm.end()))
+                    ok = (ok
+                          and re.search(r"\bcontinue\b", wbody) is not None
+                          and re.search(r"\breturn\b", wbody) is not None)
+                    k6 = msl_kernel(gmsl, 6)
+                    zero_guards = re.findall(
+                        r"\bif\s*\([^{};]*==\s*0\s*\)\s*(?:\{\s*)?return\b",
+                        k6,
+                    )
+                    ok = ok and len(zero_guards) >= 2
+                except (ValueError, IndexError):
+                    ok = False
+            print(f"{'PASS' if ok else 'FAIL'} compiler metal loop guard hoisting")
+            if not ok:
+                failures += 1
+                print("  rc:", r_guard.returncode, "stderr:", r_guard.stderr[:500])
+            narrow_ok = True
+            for name in ("image.flux", "matmul.flux"):
+                src = ROOT / "benchmarks" / "gpu" / "flux" / name
+                r_narrow = run([str(FLUXC), "build", str(src), "-o", str(td / ("narrow_" + Path(name).stem)), "--gpu-backend", "metal", "--emit-msl"], env=clean)
+                text = r_narrow.stdout
+                if (r_narrow.returncode != 0
+                        or "if (" not in text
+                        or "const uint vlen_" not in text
+                        or "const ulong vlen_" not in text
+                        or "flux_udiv64" not in text):
+                    narrow_ok = False
+            r_mat = run([str(FLUXC), "build", str(ROOT / "benchmarks" / "gpu" / "flux" / "matmul.flux"), "-o", str(td / "narrow_matmul_check"), "--gpu-backend", "metal", "--emit-msl"], env=clean)
+            narrow_ok = narrow_ok and "for (uint " in r_mat.stdout
+            print(f"{'PASS' if narrow_ok else 'FAIL'} compiler metal guarded 32-bit index fast path")
+            if not narrow_ok:
+                failures += 1
+                print("  matmul rc:", r_mat.returncode, "stderr:", r_mat.stderr[:500])
         else:
             print("SKIP compiler metal kernel emission (Metal is macOS-only)")
         spirv_cases = (
@@ -763,6 +842,13 @@ def main():
         expected_div = "5\n7\n5\n7\n5\n7\n5\n7\n5\n7\n5\n5\n7\n7\n7"
         ok = r.returncode == 0 and r.stdout.strip() == expected_div
         print(f"{'PASS' if ok else 'FAIL'} runtime gpu_div_guard_order.flux")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+        r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "gpu_guard_hoist.flux")])
+        expected_guard = "0\n0\n28\n28\n28\n21\n0\n21\n0\n7\n0\n0\n32767\n40000\n0\n7"
+        ok = r.returncode == 0 and r.stdout.strip() == expected_guard
+        print(f"{'PASS' if ok else 'FAIL'} runtime gpu_guard_hoist.flux")
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])

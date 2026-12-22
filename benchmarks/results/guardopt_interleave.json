@@ -1,0 +1,110 @@
+{
+  "image": {
+    "checksums": {
+      "flux_before": [
+        268369887
+      ],
+      "flux_after": [
+        268369887
+      ],
+      "native_metal": [
+        268369887
+      ]
+    },
+    "rounds": 7,
+    "medians": {
+      "flux_before": {
+        "gpu_ms": 24.78,
+        "wall_ms": 25.279,
+        "gpu_min_ms": 22.674
+      },
+      "flux_after": {
+        "gpu_ms": 5.325,
+        "wall_ms": 5.811,
+        "gpu_min_ms": 4.676
+      },
+      "native_metal": {
+        "gpu_ms": 3.682,
+        "wall_ms": 4.119,
+        "gpu_min_ms": 3.575
+      }
+    }
+  },
+  "matmul4x4": {
+    "checksums": {
+      "flux_before": [
+        32182
+      ],
+      "flux_before_shared": [
+        32182
+      ],
+      "flux_after": [
+        32182
+      ],
+      "flux_after_shared": [
+        32182
+      ],
+      "native_metal": [
+        32182
+      ],
+      "native_metal_shared": [
+        32182
+      ]
+    },
+    "rounds": 7,
+    "medians": {
+      "flux_before": {
+        "gpu_ms": 5.805,
+        "wall_ms": 6.23,
+        "shared_gpu_ms": 16.825,
+        "gpu_min_ms": 4.951,
+        "shared_gpu_min_ms": 14.137
+      },
+      "flux_after": {
+        "gpu_ms": 4.033,
+        "wall_ms": 4.441,
+        "shared_gpu_ms": 5.771,
+        "gpu_min_ms": 3.544,
+        "shared_gpu_min_ms": 5.075
+      },
+      "native_metal": {
+        "gpu_ms": 2.225,
+        "wall_ms": 2.636,
+        "shared_gpu_ms": 4.286,
+        "gpu_min_ms": 1.958,
+        "shared_gpu_min_ms": 4.014
+      }
+    }
+  },
+  "sprite": {
+    "checksums": {
+      "flux_before": [
+        2007
+      ],
+      "flux_after": [
+        2007
+      ],
+      "native_metal": [
+        2007
+      ]
+    },
+    "rounds": 7,
+    "medians": {
+      "flux_before": {
+        "gpu_ms": 41.377,
+        "wall_ms": 41.674,
+        "gpu_min_ms": 41.359
+      },
+      "flux_after": {
+        "gpu_ms": 19.098,
+        "wall_ms": 19.399,
+        "gpu_min_ms": 19.095
+      },
+      "native_metal": {
+        "gpu_ms": 27.298,
+        "wall_ms": 27.772,
+        "gpu_min_ms": 27.27
+      }
+    }
+  }
+}
