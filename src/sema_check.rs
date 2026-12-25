@@ -47,6 +47,9 @@ impl Checker {
             let mut ctx = FnCtx {
                 scopes: vec![scope],
                 ret: Ty::Unit,
+                ret_known: true,
+                inferred_ret: None,
+                in_closure: false,
                 unsafe_depth: 0,
                 loop_depth: 0,
                 in_kernel: true,
@@ -285,6 +288,11 @@ impl Checker {
             | ExprKind::Break | ExprKind::Continue => {}
             ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Field { base: expr, .. }
             | ExprKind::Spawn(expr) => self.renumber_expr(expr),
+            ExprKind::CallValue { callee, args } => {
+                self.renumber_expr(callee);
+                for a in args { self.renumber_expr(a); }
+            }
+            ExprKind::Closure { body, .. } => self.renumber_block(body),
             ExprKind::Binary { lhs, rhs, .. } | ExprKind::Assign { lhs, rhs, .. }
             | ExprKind::Index { base: lhs, index: rhs } | ExprKind::ArrayRepeat(lhs, rhs) => {
                 self.renumber_expr(lhs);
@@ -360,6 +368,9 @@ impl Checker {
         let mut ctx = FnCtx {
             scopes: vec![scope],
             ret: inst.ret.clone(),
+            ret_known: true,
+            inferred_ret: None,
+            in_closure: false,
             unsafe_depth: 0,
             loop_depth: 0,
             in_kernel: false,
@@ -367,7 +378,7 @@ impl Checker {
             module_path: inst.module_path.clone(),
         };
         let ty = self.check_block(&body, Some(&inst.ret), &mut ctx)?;
-        if !ty_matches(&ty, &inst.ret) {
+        if !self.types_match(&ty, &inst.ret) {
             return Err(CompileError::new(
                 format!(
                     "function '{}' returns {} but its body has type {}",
@@ -378,7 +389,7 @@ impl Checker {
                 inst.span,
             ));
         }
-        crate::borrow::check_function(&self.out, idx)?;
+        self.check_returned_closure_escape(&body)?;
         Ok(())
     }
 
@@ -410,7 +421,7 @@ impl Checker {
                 };
                 let init_ty = self.check_expr(init, ann.as_ref(), true, ctx)?;
                 let final_ty = if let Some(a) = &ann {
-                    if !ty_matches(&init_ty, a) {
+                    if !self.types_match(&init_ty, a) {
                         return Err(CompileError::new(
                             format!("cannot initialize '{}' of type {} with value of type {}", name, display_ty(a), display_ty(&init_ty)),
                             init.span,
@@ -444,7 +455,9 @@ impl Checker {
                     // allowed; no special rule
                 }
                 let bind_mut = *mutable && !matches!(final_ty, Ty::GpuShared(_));
+                let risky_callable = self.risky_callable_expr(init);
                 let bid = self.alloc_binding(name, final_ty, bind_mut, false, stmt.span);
+                self.out.bindings[bid as usize].callable_borrow_risky = risky_callable;
                 if let Some(len) = shared_len {
                     self.out.shared_binding_lens.insert(bid, len);
                 }
@@ -465,13 +478,41 @@ impl Checker {
                 ExprKind::Str(_) | ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _)
                 | ExprKind::Field { .. } | ExprKind::Loop { .. } | ExprKind::Unsafe(_) | ExprKind::Spawn(_)
                 | ExprKind::Block(_) | ExprKind::EnumPath { .. } | ExprKind::EnumTupleLit { .. }
-                | ExprKind::EnumNamedLit { .. } | ExprKind::Match { .. } => {
+                | ExprKind::EnumNamedLit { .. } | ExprKind::Match { .. } | ExprKind::Closure { .. }
+                | ExprKind::CallValue { .. } => {
                     return Err(CompileError::new("this expression is not supported inside a gpu function yet", span));
                 }
                 ExprKind::Unary { op: UnOp::Borrow | UnOp::BorrowMut, .. } => {
                     return Err(CompileError::new("references and borrowing are not supported inside gpu functions", span));
                 }
                 _ => {}
+            }
+        }
+        if let (Some(Ty::Fn(eps, _)), ExprKind::Var(name)) = (expected, &e.kind) {
+            if let Some(bid) = ctx.lookup(name) {
+                if let Ty::Closure(cid) = self.out.bindings[bid as usize].ty.clone() {
+                    if !self.out.closures[cid as usize].finalized
+                        && self.out.closures[cid as usize].ast_params.len() == eps.len()
+                    {
+                        let ptys = eps.clone();
+                        self.finalize_closure(cid, &ptys)?;
+                    }
+                    let info = &self.out.closures[cid as usize];
+                    if info.finalized {
+                        if info.once {
+                            return Err(CompileError::new(
+                                "cannot use a closure that moves a captured value as a plain function value; call it only once directly or capture a Copy value",
+                                span,
+                            ));
+                        }
+                        if info.needs_mut {
+                            return Err(CompileError::new(
+                                "cannot use a closure that mutates captured variables as a plain function value; call it through a 'let mut' closure binding",
+                                span,
+                            ));
+                        }
+                    }
+                }
             }
         }
         let ty: Ty = match &e.kind {
@@ -554,7 +595,7 @@ impl Checker {
                     let mutable = *op == UnOp::BorrowMut;
                     let rt = Ty::Ref(Box::new(inner_ty), mutable);
                     if let Some(ex) = expected {
-                        if !ty_matches(&rt, ex) {
+                        if !self.types_match(&rt, ex) {
                             return Err(CompileError::new(format!("borrow has type {} but expected {}", display_ty(&rt), display_ty(ex)), span));
                         }
                     }
@@ -580,7 +621,7 @@ impl Checker {
                 }
                 self.check_compound_assign(*op, &lty, rhs, span, ctx)?;
                 let rty = self.check_expr(rhs, Some(&lty), false, ctx)?;
-                if !ty_matches(&rty, &lty) {
+                if !self.types_match(&rty, &lty) {
                     return Err(CompileError::new(format!("cannot assign value of type {} to place of type {}", display_ty(&rty), display_ty(&lty)), rhs.span));
                 }
                 Ty::Unit
@@ -593,6 +634,10 @@ impl Checker {
                 target
             }
             ExprKind::Call { name, type_args, args } => self.check_call(e, name, type_args, args, expected, ctx)?,
+            ExprKind::CallValue { callee, args } => self.check_call_value(e, callee, args, ctx)?,
+            ExprKind::Closure { is_move, params, ret, body } => {
+                self.check_closure_expr(e, *is_move, params, ret.as_ref(), body, expected, ctx)?
+            }
             ExprKind::MethodCall { receiver, name, type_args, args } => {
                 self.check_method_call(e, receiver, name, type_args, args, ctx)?
             }
@@ -707,7 +752,7 @@ impl Checker {
                         return Err(CompileError::new(format!("field '{fname}' of struct '{owner_display}' is private"), fexpr.span));
                     }
                     let aty = self.check_expr(fexpr, Some(fty), false, ctx)?;
-                    if !ty_matches(&aty, fty) {
+                    if !self.types_match(&aty, fty) {
                         return Err(CompileError::new(format!("field '{fname}' expects {} but got {}", display_ty(fty), display_ty(&aty)), fexpr.span));
                     }
                 }
@@ -784,7 +829,7 @@ impl Checker {
                         }
                         for (i, (arg, (_, fty))) in args.iter().zip(v.fields.iter()).enumerate() {
                             let aty = self.check_expr(arg, Some(fty), false, ctx)?;
-                            if !ty_matches(&aty, fty) {
+                            if !self.types_match(&aty, fty) {
                                 return Err(CompileError::new(format!("variant '{}::{}' field {} expects {} but got {}", inst.name, variant, i, display_ty(fty), display_ty(&aty)), arg.span));
                             }
                         }
@@ -839,7 +884,7 @@ impl Checker {
                         return Err(CompileError::new(format!("variant '{}::{}' has no field '{fname}'", inst.name, variant), fexpr.span));
                     };
                     let aty = self.check_expr(fexpr, Some(fty), false, ctx)?;
-                    if !ty_matches(&aty, fty) {
+                    if !self.types_match(&aty, fty) {
                         return Err(CompileError::new(format!("field '{fname}' expects {} but got {}", display_ty(fty), display_ty(&aty)), fexpr.span));
                     }
                 }
@@ -869,7 +914,7 @@ impl Checker {
                     for (i, el) in elems.iter().enumerate() {
                         let t = self.check_expr(el, ty_opt.as_ref(), false, ctx)?;
                         if let Some(et) = &ty_opt {
-                            if !ty_matches(&t, et) {
+                            if !self.types_match(&t, et) {
                                 return Err(CompileError::new(format!("array element {} has type {}, expected {}", i, display_ty(&t), display_ty(et)), el.span));
                             }
                         } else {
@@ -886,7 +931,7 @@ impl Checker {
                 }
                 let at = Ty::Array(Box::new(elem_ty), n);
                 if let Some(ex) = expected {
-                    if !ty_matches(&at, ex) {
+                    if !self.types_match(&at, ex) {
                         return Err(CompileError::new(format!("array literal has type {} but expected {}", display_ty(&at), display_ty(ex)), span));
                     }
                 }
@@ -921,7 +966,7 @@ impl Checker {
                 };
                 let at = Ty::Array(Box::new(vty), n);
                 if let Some(ex) = expected {
-                    if !ty_matches(&at, ex) {
+                    if !self.types_match(&at, ex) {
                         return Err(CompileError::new(format!("array literal has type {} but expected {}", display_ty(&at), display_ty(ex)), span));
                     }
                 }
@@ -954,7 +999,7 @@ impl Checker {
                         ety
                     } else if ety == Ty::Never {
                         tty
-                    } else if ty_matches(&tty, &ety) {
+                    } else if self.types_match(&tty, &ety) {
                         tty
                     } else {
                         return Err(CompileError::new(format!("if branches have different types: {} and {}", display_ty(&tty), display_ty(&ety)), span));
@@ -1041,6 +1086,27 @@ impl Checker {
                         return Err(CompileError::new("gpu functions cannot return a value", v.span));
                     }
                     Ty::Never
+                } else if !ctx.ret_known {
+                    let vt = if let Some(v) = value {
+                        let t = self.check_expr(v, None, false, ctx)?;
+                        if type_contains_ref(&t) && !self.is_callable_ty(&t) {
+                            return Err(CompileError::new("closures cannot return references", v.span));
+                        }
+                        if self.risky_callable_expr(v) {
+                            return Err(CompileError::new("cannot return a closure that borrows local variables; use 'move' so the closure owns its captures", v.span));
+                        }
+                        t
+                    } else {
+                        Ty::Unit
+                    };
+                    if let Some(prev) = &ctx.inferred_ret {
+                        if !self.types_match(&vt, prev) && !self.types_match(prev, &vt) {
+                            return Err(CompileError::new(format!("closure return values have different types: {} and {}", display_ty(prev), display_ty(&vt)), span));
+                        }
+                    } else {
+                        ctx.inferred_ret = Some(vt);
+                    }
+                    Ty::Never
                 } else if ctx.ret == Ty::Unit {
                     if let Some(v) = value {
                         return Err(CompileError::new("return value in a function that returns unit", v.span));
@@ -1051,8 +1117,11 @@ impl Checker {
                         return Err(CompileError::new(format!("missing return value of type {}", display_ty(&ctx.ret)), span));
                     };
                     let vt = self.check_expr(v, Some(&ctx.ret.clone()), false, ctx)?;
-                    if !ty_matches(&vt, &ctx.ret) {
+                    if !self.types_match(&vt, &ctx.ret) {
                         return Err(CompileError::new(format!("return value has type {} but function returns {}", display_ty(&vt), display_ty(&ctx.ret)), v.span));
+                    }
+                    if self.risky_callable_expr(v) {
+                        return Err(CompileError::new("cannot return a closure that borrows local variables; use 'move' so the closure owns its captures", v.span));
                     }
                     Ty::Never
                 }
@@ -1074,8 +1143,90 @@ impl Checker {
         if ctx.in_kernel && matches!(e.kind, ExprKind::If { .. }) && !matches!(ty, Ty::Unit | Ty::Never) {
             return Err(CompileError::new("if expressions inside gpu functions must produce unit; use if as a statement", span));
         }
+        if self.ty_may_hold_callable(&ty) {
+            let call_risk = match &e.kind {
+                ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } => {
+                    args.iter().any(|a| self.risky_callable_expr(a))
+                }
+                ExprKind::CallValue { callee, args } => {
+                    self.risky_callable_expr(callee) || args.iter().any(|a| self.risky_callable_expr(a))
+                }
+                ExprKind::MethodCall { receiver, args, .. } => {
+                    self.risky_callable_expr(receiver) || args.iter().any(|a| self.risky_callable_expr(a))
+                }
+                ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                    b.tail.as_ref().map(|t| self.risky_callable_expr(t)).unwrap_or(false)
+                }
+                ExprKind::If { then_block, else_branch, .. } => {
+                    then_block
+                        .tail
+                        .as_ref()
+                        .map(|t| self.risky_callable_expr(t))
+                        .unwrap_or(false)
+                        || else_branch
+                            .as_ref()
+                            .map(|eb| self.risky_callable_expr(eb))
+                            .unwrap_or(false)
+                }
+                ExprKind::Match { arms, .. } => arms.iter().any(|a| self.risky_callable_expr(&a.body)),
+                _ => false,
+            };
+            if call_risk {
+                let block_result = matches!(
+                    e.kind,
+                    ExprKind::Block(_) | ExprKind::Unsafe(_) | ExprKind::If { .. } | ExprKind::Match { .. }
+                );
+                let msg = if block_result {
+                    "cannot let a closure that borrows local variables escape a block; use 'move' so the closure owns its captures"
+                } else {
+                    "cannot use a closure that borrows local variables in a call that returns a value which may hold callables"
+                };
+                return Err(CompileError::new(msg, span));
+            }
+        }
+        match &e.kind {
+            ExprKind::Assign { lhs, rhs, .. } => {
+                let _ = lhs;
+                if self.risky_callable_expr(rhs) {
+                    return Err(CompileError::new(
+                        "cannot assign a closure that borrows local variables; use 'move' so the closure owns its captures",
+                        span,
+                    ));
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                if args.iter().any(|a| self.risky_callable_expr(a)) {
+                    self.mark_risky_root(receiver);
+                }
+            }
+            ExprKind::StructLit { fields, .. } | ExprKind::EnumNamedLit { fields, .. } => {
+                if fields.iter().any(|(_, v)| self.risky_callable_expr(v)) {
+                    return Err(CompileError::new(
+                        "cannot store a closure that borrows local variables in a struct or enum; use 'move' so the closure owns its captures",
+                        span,
+                    ));
+                }
+            }
+            ExprKind::EnumTupleLit { args, .. } | ExprKind::ArrayLit(args) => {
+                if args.iter().any(|a| self.risky_callable_expr(a)) {
+                    return Err(CompileError::new(
+                        "cannot store a closure that borrows local variables in an enum or array; use 'move' so the closure owns its captures",
+                        span,
+                    ));
+                }
+            }
+            ExprKind::ArrayRepeat(v, _) => {
+                if self.risky_callable_expr(v) {
+                    return Err(CompileError::new(
+                        "cannot store a closure that borrows local variables in an array; use 'move' so the closure owns its captures",
+                        span,
+                    ));
+                }
+            }
+            _ => {}
+        }
         if let Some(ex) = expected {
-            if !ty_matches(&ty, ex) {
+            if !self.types_match(&ty, ex) {
                 return Err(CompileError::new(format!("expected {} but found expression of type {}", display_ty(ex), display_ty(&ty)), span));
             }
         }
@@ -1214,6 +1365,16 @@ impl Checker {
         if ctx.in_kernel {
             return Err(CompileError::new("calls are not supported inside gpu functions yet (only gpu.thread_id and method .len)", span));
         }
+        // A local closure/function value shadows a function of the same name.
+        if let Some(bid) = ctx.lookup(name) {
+            let bty = self.out.bindings[bid as usize].ty.clone();
+            if self.is_callable_ty(&bty) {
+                if !type_args.is_empty() {
+                    return Err(CompileError::new(format!("callable value '{name}' does not take type arguments"), span));
+                }
+                return self.check_callable_common(e, bty, Some(bid), args, ctx);
+            }
+        }
         // Builtins first.
         match name {
             "vec_new" => {
@@ -1322,7 +1483,7 @@ impl Checker {
                     return Err(CompileError::new("ptr_write supports only primitive numeric and bool pointees", span));
                 }
                 let vt = self.check_expr(&args[1], Some(&t), false, ctx)?;
-                if !ty_matches(&vt, &t) {
+                if !self.types_match(&vt, &t) {
                     return Err(CompileError::new(format!("ptr_write value has type {}, expected {}", display_ty(&vt), display_ty(&t)), args[1].span));
                 }
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::PtrWrite), ret: Ty::Unit });
@@ -1536,7 +1697,7 @@ impl Checker {
                 if !type_args.is_empty() || args.len() != 2 { return Err(CompileError::new("binary_search expects a shared collection reference and a value", span)); }
                 let elem = self.check_collection_ref(&args[0], false, ctx, "binary_search", true)?;
                 let vt = self.check_expr(&args[1], Some(&elem), false, ctx)?;
-                if !ty_matches(&vt, &elem) { return Err(CompileError::new(format!("binary_search value has type {}, expected {}", display_ty(&vt), display_ty(&elem)), args[1].span)); }
+                if !self.types_match(&vt, &elem) { return Err(CompileError::new(format!("binary_search value has type {}, expected {}", display_ty(&vt), display_ty(&elem)), args[1].span)); }
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::BinarySearch), ret: Ty::I64 });
                 return Ok(Ty::I64);
             }
@@ -1681,7 +1842,7 @@ impl Checker {
             for (i, a) in args.iter().enumerate() {
                 let pt = &inst.params[i].1;
                 let at = self.check_expr(a, Some(pt), true, ctx)?;
-                if !ty_matches(&at, pt) {
+                if !self.types_match(&at, pt) {
                     return Err(CompileError::new(format!("argument {} to '{name}' has type {}, expected {}", i + 1, display_ty(&at), display_ty(pt)), a.span));
                 }
             }
@@ -1740,7 +1901,7 @@ impl Checker {
             } else {
                 self.check_expr(a, Some(pt), true, ctx)?
             };
-            if !ty_matches(&at, pt) {
+            if !self.types_match(&at, pt) {
                 return Err(CompileError::new(format!("argument {} to '{name}' has type {}, expected {}", i + 1, display_ty(&at), display_ty(pt)), a.span));
             }
         }
@@ -1752,7 +1913,7 @@ impl Checker {
 
     fn expect_arg(&mut self, args: &[Expr], i: usize, ty: &Ty, ctx: &mut FnCtx) -> Result<(), CompileError> {
         let at = self.check_expr(&args[i], Some(ty), false, ctx)?;
-        if !ty_matches(&at, ty) {
+        if !self.types_match(&at, ty) {
             return Err(CompileError::new(format!("argument {} has type {}, expected {}", i + 1, display_ty(&at), display_ty(ty)), args[i].span));
         }
         Ok(())
@@ -1856,6 +2017,17 @@ impl Checker {
                 Ok(())
             }
             TypeExprKind::Slice(_) => Ok(()),
+            TypeExprKind::Fn { params, ret } => {
+                if let Ty::Fn(actual_params, actual_ret) = actual {
+                    if params.len() == actual_params.len() {
+                        for (p, a) in params.iter().zip(actual_params.iter()) {
+                            self.infer_pattern(p, a, tp, binds, span)?;
+                        }
+                        self.infer_pattern(ret, actual_ret, tp, binds, span)?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1987,6 +2159,12 @@ impl Checker {
                     matches!(cv, ConstVal::Int(i) if i >= 0 && i as usize == *n)
                         && self.target_te_matches_ty(inner, impl_params, t, binds)
                 }
+                _ => false,
+            },
+            TypeExprKind::Fn { params, ret } => match ty {
+                Ty::Fn(tparams, tret) => params.len() == tparams.len()
+                    && params.iter().zip(tparams.iter()).all(|(a, t)| self.target_te_matches_ty(a, impl_params, t, binds))
+                    && self.target_te_matches_ty(ret, impl_params, tret, binds),
                 _ => false,
             },
         }
@@ -2209,7 +2387,7 @@ impl Checker {
                 if matches!(recv_ty, Ty::Ref(_, _)) {
                     return Err(CompileError::new(format!("cannot call by-value method '{name}' on a reference; pass an owned value"), span));
                 }
-                if !ty_matches(recv_ty, other) {
+                if !self.types_match(recv_ty, other) {
                     return Err(CompileError::new(format!("method '{name}' receiver has type {}, expected {}", display_ty(recv_ty), display_ty(other)), span));
                 }
             }
@@ -2221,7 +2399,7 @@ impl Checker {
             } else {
                 self.check_expr(a, Some(pt), true, ctx)?
             };
-            if !ty_matches(&at, pt) {
+            if !self.types_match(&at, pt) {
                 return Err(CompileError::new(format!("argument {} to method '{name}' has type {}, expected {}", i + 1, display_ty(&at), display_ty(pt)), a.span));
             }
         }
@@ -2298,7 +2476,7 @@ impl Checker {
                                         }
                                         for (i, a) in args.iter().enumerate() {
                                             let pt = &inst.params[i].1;
-                                            if !ty_matches(&arg_tys[i], pt) {
+                                            if !self.types_match(&arg_tys[i], pt) {
                                                 return Err(CompileError::new(format!("argument {} to '{}::{}' has type {}, expected {}", i + 1, type_name, assoc_name, self.describe_ty(&arg_tys[i]), self.describe_ty(pt)), a.span));
                                             }
                                         }
@@ -2366,7 +2544,7 @@ impl Checker {
             } else {
                 self.check_expr(a, Some(pt), true, ctx)?
             };
-            if !ty_matches(&at, pt) {
+            if !self.types_match(&at, pt) {
                 return Err(CompileError::new(format!("argument {} to '{}::{}' has type {}, expected {}", i + 1, type_name, assoc_name, self.describe_ty(&at), self.describe_ty(pt)), a.span));
             }
         }
@@ -2476,7 +2654,7 @@ impl Checker {
                     _ => return Err(CompileError::new(format!("push() is only available on Vec<T> and PriorityQueue<T>, found {}", display_ty(&recv_ty)), span)),
                 };
                 let at = self.check_expr(&args[0], Some(&elem), false, ctx)?;
-                if !ty_matches(&at, &elem) {
+                if !self.types_match(&at, &elem) {
                     return Err(CompileError::new(format!("push() value has type {}, expected {}", display_ty(&at), display_ty(&elem)), args[0].span));
                 }
                 Ok(set(self, BuiltinMethod::Push, Ty::Unit))
@@ -2519,7 +2697,7 @@ impl Checker {
                     }
                 }
                 let at = self.check_expr(&args[0], Some(&elem), false, ctx)?;
-                if !ty_matches(&at, &elem) {
+                if !self.types_match(&at, &elem) {
                     return Err(CompileError::new(format!("pop_or() default has type {}, expected {}", display_ty(&at), display_ty(&elem)), args[0].span));
                 }
                 Ok(set(self, BuiltinMethod::PopOr, elem))
@@ -2532,7 +2710,7 @@ impl Checker {
                     }
                     self.expect_arg(args, 0, &Ty::Usize, ctx)?;
                     let at = self.check_expr(&args[1], Some(elem), false, ctx)?;
-                    if !ty_matches(&at, elem) {
+                    if !self.types_match(&at, elem) {
                         return Err(CompileError::new(format!("insert() value has type {}, expected {}", display_ty(&at), display_ty(elem)), args[1].span));
                     }
                     Ok(set(self, BuiltinMethod::InsertAt, Ty::Unit))
@@ -2540,11 +2718,11 @@ impl Checker {
                 Ty::HashMap(k, v) => {
                     if args.len() != 2 { return Err(CompileError::new("HashMap::insert(key, value) takes two arguments", span)); }
                     let kt = self.check_expr(&args[0], Some(k), false, ctx)?;
-                    if !ty_matches(&kt, k) {
+                    if !self.types_match(&kt, k) {
                         return Err(CompileError::new(format!("insert() key has type {}, expected {}", display_ty(&kt), display_ty(k)), args[0].span));
                     }
                     let vt = self.check_expr(&args[1], Some(v), false, ctx)?;
-                    if !ty_matches(&vt, v) {
+                    if !self.types_match(&vt, v) {
                         return Err(CompileError::new(format!("insert() value has type {}, expected {}", display_ty(&vt), display_ty(v)), args[1].span));
                     }
                     Ok(set(self, BuiltinMethod::MapInsert, Ty::Bool))
@@ -2552,7 +2730,7 @@ impl Checker {
                 Ty::HashSet(k) => {
                     if args.len() != 1 { return Err(CompileError::new("HashSet::insert(key) takes one argument", span)); }
                     let kt = self.check_expr(&args[0], Some(k), false, ctx)?;
-                    if !ty_matches(&kt, k) {
+                    if !self.types_match(&kt, k) {
                         return Err(CompileError::new(format!("insert() key has type {}, expected {}", display_ty(&kt), display_ty(k)), args[0].span));
                     }
                     Ok(set(self, BuiltinMethod::SetInsert, Ty::Bool))
@@ -2572,7 +2750,7 @@ impl Checker {
                 Ty::HashSet(k) => {
                     if args.len() != 1 { return Err(CompileError::new("HashSet::remove(key) takes one argument", span)); }
                     let kt = self.check_expr(&args[0], Some(k), false, ctx)?;
-                    if !ty_matches(&kt, k) {
+                    if !self.types_match(&kt, k) {
                         return Err(CompileError::new(format!("remove() key has type {}, expected {}", display_ty(&kt), display_ty(k)), args[0].span));
                     }
                     Ok(set(self, BuiltinMethod::SetRemove, Ty::Bool))
@@ -2606,11 +2784,11 @@ impl Checker {
                     return Err(CompileError::new(format!("{name}() is only available on HashMap<K, V>, found {}", display_ty(&recv_ty)), span));
                 };
                 let kt = self.check_expr(&args[0], Some(k), false, ctx)?;
-                if !ty_matches(&kt, k) {
+                if !self.types_match(&kt, k) {
                     return Err(CompileError::new(format!("{name}() key has type {}, expected {}", display_ty(&kt), display_ty(k)), args[0].span));
                 }
                 let vt = self.check_expr(&args[1], Some(v), false, ctx)?;
-                if !ty_matches(&vt, v) {
+                if !self.types_match(&vt, v) {
                     return Err(CompileError::new(format!("{name}() default has type {}, expected {}", display_ty(&vt), display_ty(v)), args[1].span));
                 }
                 let ret = (**v).clone();
@@ -2623,7 +2801,7 @@ impl Checker {
                     _ => return Err(CompileError::new(format!("contains() is only available on HashMap and HashSet, found {}", display_ty(&recv_ty)), span)),
                 };
                 let kt = self.check_expr(&args[0], Some(k), false, ctx)?;
-                if !ty_matches(&kt, k) {
+                if !self.types_match(&kt, k) {
                     return Err(CompileError::new(format!("contains() key has type {}, expected {}", display_ty(&kt), display_ty(k)), args[0].span));
                 }
                 Ok(set(self, BuiltinMethod::Contains, Ty::Bool))
@@ -2653,7 +2831,7 @@ impl Checker {
                     _ => return Err(CompileError::new(format!("{name}() is not available on type {}", display_ty(&recv_ty)), span)),
                 };
                 let at = self.check_expr(&args[0], Some(&elem), false, ctx)?;
-                if !ty_matches(&at, &elem) {
+                if !self.types_match(&at, &elem) {
                     return Err(CompileError::new(format!("{name}() value has type {}, expected {}", display_ty(&at), display_ty(&elem)), args[0].span));
                 }
                 let m = if name == "push_front" { BuiltinMethod::PushFront } else { BuiltinMethod::PushBack };
@@ -2671,7 +2849,7 @@ impl Checker {
                     _ => return Err(CompileError::new(format!("{name}() is not available on type {}", display_ty(&recv_ty)), span)),
                 };
                 let at = self.check_expr(&args[0], Some(&elem), false, ctx)?;
-                if !ty_matches(&at, &elem) {
+                if !self.types_match(&at, &elem) {
                     return Err(CompileError::new(format!("{name}() default has type {}, expected {}", display_ty(&at), display_ty(&elem)), args[0].span));
                 }
                 Ok(set(self, m, elem))
@@ -2977,7 +3155,7 @@ impl Checker {
                         }
                         scalar => {
                             let at = self.check_expr(actual, Some(scalar), false, ctx)?;
-                            if !ty_matches(&at, scalar) {
+                            if !self.types_match(&at, scalar) {
                                 return Err(CompileError::new(format!("kernel argument '{}' expects {}, found {}", param.name, display_ty(scalar), display_ty(&at)), actual.span));
                             }
                             scalar_args.push(i);
@@ -3403,7 +3581,7 @@ impl Checker {
                         return Err(CompileError::new(format!("variant '{}::{}' expects {} values, got {}", inst.name, variant, v.fields.len(), args.len()), span));
                     }
                     for (i, (aty, (_, fty))) in arg_tys.iter().zip(v.fields.iter()).enumerate() {
-                        if !ty_matches(aty, fty) {
+                        if !self.types_match(aty, fty) {
                             return Err(CompileError::new(format!("variant '{}::{}' field {} expects {} but got {}", inst.name, variant, i, display_ty(fty), display_ty(aty)), args[i].span));
                         }
                     }
@@ -3424,7 +3602,7 @@ impl Checker {
         }
         for (i, (arg, (_, fty))) in args.iter().zip(v.fields.iter()).enumerate() {
             let aty = self.check_expr(arg, Some(fty), false, ctx)?;
-            if !ty_matches(&aty, fty) {
+            if !self.types_match(&aty, fty) {
                 return Err(CompileError::new(format!("variant '{}::{}' field {} expects {} but got {}", inst.name, variant, i, display_ty(fty), display_ty(&aty)), arg.span));
             }
         }
@@ -3601,9 +3779,9 @@ impl Checker {
                 Some(rt) => {
                     if rt == Ty::Never {
                         bty
-                    } else if bty == Ty::Never || ty_matches(&bty, &rt) {
+                    } else if bty == Ty::Never || self.types_match(&bty, &rt) {
                         rt
-                    } else if ty_matches(&rt, &bty) {
+                    } else if self.types_match(&rt, &bty) {
                         bty
                     } else {
                         return Err(CompileError::new(format!("match arms have different types: {} and {}", display_ty(&rt), display_ty(&bty)), arm.span));
@@ -3657,6 +3835,1139 @@ impl Checker {
         );
         Ok(Ty::Task(Box::new(ret)))
     }
+
+    // ------------------------------------------------------------ closures
+
+    fn is_callable_ty(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Fn(_, _) | Ty::Closure(_))
+    }
+
+    fn types_match(&self, actual: &Ty, expected: &Ty) -> bool {
+        if actual == expected || actual == &Ty::Never {
+            return true;
+        }
+        match (actual, expected) {
+            (Ty::Closure(id), Ty::Fn(eps, eret)) => {
+                let info = &self.out.closures[*id as usize];
+                info.finalized
+                    && !info.once
+                    && !info.needs_mut
+                    && info.params.len() == eps.len()
+                    && info.params.iter().zip(eps.iter()).all(|((_, p), e)| self.types_match(p, e))
+                    && self.types_match(&info.ret, eret)
+            }
+            (Ty::Fn(aps, ar), Ty::Fn(bps, br)) => {
+                aps.len() == bps.len()
+                    && aps.iter().zip(bps.iter()).all(|(a, b)| self.types_match(a, b))
+                    && self.types_match(ar, br)
+            }
+            _ => false,
+        }
+    }
+
+    fn ty_may_hold_callable(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Fn(_, _) | Ty::Closure(_) | Ty::Ref(_, _) => true,
+            Ty::Struct(sid) => self.out.structs[*sid as usize].fields.iter().any(|(_, t)| self.ty_may_hold_callable(t)),
+            Ty::Enum(eid) => self.out.enums[*eid as usize]
+                .variants
+                .iter()
+                .any(|v| v.fields.iter().any(|(_, t)| self.ty_may_hold_callable(t))),
+            Ty::Vec(e) | Ty::Array(e, _) | Ty::Deque(e) | Ty::Queue(e) | Ty::PriorityQueue(e)
+            | Ty::LinkedList(e) | Ty::HashSet(e) | Ty::GpuBuf(e) | Ty::GpuShared(e) | Ty::Task(e) => {
+                self.ty_may_hold_callable(e)
+            }
+            Ty::HashMap(k, v) => self.ty_may_hold_callable(k) || self.ty_may_hold_callable(v),
+            _ => false,
+        }
+    }
+
+    fn mark_risky_root(&mut self, e: &Expr) {
+        let mut cur = e;
+        loop {
+            match &cur.kind {
+                ExprKind::Var(_) => {
+                    if let Some(VarRes::Local(bid)) = self.out.var_res.get(&cur.id) {
+                        let bid = *bid;
+                        self.out.bindings[bid as usize].callable_borrow_risky = true;
+                    }
+                    return;
+                }
+                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => cur = base,
+                _ => return,
+            }
+        }
+    }
+
+    fn risky_callable_expr(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Closure { .. } => match self.out.expr_closure.get(&e.id) {
+                Some(id) => !self.out.closures[*id as usize].escaping_safe,
+                None => false,
+            },
+            ExprKind::Var(_) => match self.out.var_res.get(&e.id) {
+                Some(VarRes::Local(bid)) => {
+                    let b = &self.out.bindings[*bid as usize];
+                    b.callable_borrow_risky
+                        || matches!(b.ty, Ty::Closure(id) if !self.out.closures[id as usize].escaping_safe)
+                }
+                _ => false,
+            },
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
+                let holds = self.out.expr_ty.get(&e.id).map(|t| self.ty_may_hold_callable(t)).unwrap_or(false);
+                holds && self.risky_callable_expr(base)
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                b.tail.as_ref().map(|t| self.risky_callable_expr(t)).unwrap_or(false)
+            }
+            ExprKind::If { then_block, else_branch, .. } => {
+                then_block.tail.as_ref().map(|t| self.risky_callable_expr(t)).unwrap_or(false)
+                    || else_branch.as_ref().map(|e| self.risky_callable_expr(e)).unwrap_or(false)
+            }
+            ExprKind::Match { arms, .. } => arms.iter().any(|a| self.risky_callable_expr(&a.body)),
+            ExprKind::StructLit { fields, .. } | ExprKind::EnumNamedLit { fields, .. } => {
+                fields.iter().any(|(_, v)| self.risky_callable_expr(v))
+            }
+            ExprKind::EnumTupleLit { args, .. } | ExprKind::ArrayLit(args) => {
+                args.iter().any(|a| self.risky_callable_expr(a))
+            }
+            ExprKind::ArrayRepeat(v, _) => self.risky_callable_expr(v),
+            ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } => {
+                let holds = self.out.expr_ty.get(&e.id).map(|t| self.ty_may_hold_callable(t)).unwrap_or(false);
+                holds && args.iter().any(|a| self.risky_callable_expr(a))
+            }
+            ExprKind::CallValue { callee, args } => {
+                let holds = self.out.expr_ty.get(&e.id).map(|t| self.ty_may_hold_callable(t)).unwrap_or(false);
+                holds && (self.risky_callable_expr(callee) || args.iter().any(|a| self.risky_callable_expr(a)))
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                let holds = self.out.expr_ty.get(&e.id).map(|t| self.ty_may_hold_callable(t)).unwrap_or(false);
+                holds && (self.risky_callable_expr(receiver) || args.iter().any(|a| self.risky_callable_expr(a)))
+            }
+            _ => false,
+        }
+    }
+
+    fn check_returned_closure_escape(&self, body: &Block) -> Result<(), CompileError> {
+        if let Some(tail) = &body.tail {
+            if self.risky_callable_expr(tail) {
+                return Err(CompileError::new(
+                    "cannot return a closure that borrows local variables; use 'move' so the closure owns its captures",
+                    tail.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_call_value(&mut self, e: &Expr, callee: &Expr, args: &[Expr], ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        let cty = self.check_expr(callee, None, false, ctx)?;
+        if !self.is_callable_ty(&cty) {
+            return Err(CompileError::new(
+                format!("cannot call value of type {}; only closure and function values are callable", display_ty(&cty)),
+                e.span,
+            ));
+        }
+        let cb = match &callee.kind {
+            ExprKind::Var(_) => match self.out.var_res.get(&callee.id) {
+                Some(VarRes::Local(b)) => Some(*b),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.check_callable_common(e, cty, cb, args, ctx)
+    }
+
+    fn check_callable_common(
+        &mut self,
+        e: &Expr,
+        callee_ty: Ty,
+        callee_binding: Option<BindingId>,
+        args: &[Expr],
+        ctx: &mut FnCtx,
+    ) -> Result<Ty, CompileError> {
+        let span = e.span;
+        match callee_ty.clone() {
+            Ty::Closure(id) => {
+                let mut info = self.out.closures[id as usize].clone();
+                if !info.finalized {
+                    let mut ptypes: Vec<Option<Ty>> = Vec::new();
+                    for p in &info.ast_params {
+                        ptypes.push(match &p.ty {
+                            Some(te) => Some(self.resolve_type(te, &info.type_env, false)?),
+                            None => None,
+                        });
+                    }
+                    if args.len() != ptypes.len() {
+                        return Err(CompileError::new(
+                            format!("closure takes {} argument(s) but {} were supplied", ptypes.len(), args.len()),
+                            span,
+                        ));
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        let expected = ptypes[i].clone();
+                        let aty = self.check_expr(a, expected.as_ref(), true, ctx)?;
+                        if let Some(et) = &expected {
+                            if !self.types_match(&aty, et) {
+                                return Err(CompileError::new(
+                                    format!("argument {} has type {}, expected {}", i + 1, display_ty(&aty), display_ty(et)),
+                                    a.span,
+                                ));
+                            }
+                        } else {
+                            if matches!(aty, Ty::Unit | Ty::Never) {
+                                return Err(CompileError::new(
+                                    format!("closure parameter cannot have type {}", display_ty(&aty)),
+                                    a.span,
+                                ));
+                            }
+                            ptypes[i] = Some(aty);
+                        }
+                    }
+                    let ptys: Vec<Ty> = ptypes.into_iter().map(|t| t.unwrap()).collect();
+                    self.finalize_closure(id, &ptys)?;
+                    info = self.out.closures[id as usize].clone();
+                } else {
+                    if args.len() != info.params.len() {
+                        return Err(CompileError::new(
+                            format!("closure takes {} argument(s) but {} were supplied", info.params.len(), args.len()),
+                            span,
+                        ));
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        let pt = info.params[i].1.clone();
+                        let aty = self.check_expr(a, Some(&pt), true, ctx)?;
+                        if !self.types_match(&aty, &pt) {
+                            return Err(CompileError::new(
+                                format!("argument {} has type {}, expected {}", i + 1, display_ty(&aty), display_ty(&pt)),
+                                a.span,
+                            ));
+                        }
+                    }
+                }
+                if info.needs_mut {
+                    if let Some(bid) = callee_binding {
+                        let b = &self.out.bindings[bid as usize];
+                        if !b.mutable {
+                            return Err(CompileError::new(
+                                format!("cannot call closure '{}' because it mutates captured variables; declare it with 'let mut {}'", b.name, b.name),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                let params: Vec<Ty> = info.params.iter().map(|(_, t)| t.clone()).collect();
+                let ret = info.ret.clone();
+                self.out.closure_calls.insert(
+                    e.id,
+                    ClosureCallInfo {
+                        callee_binding,
+                        params: params.clone(),
+                        ret: ret.clone(),
+                        concrete_id: Some(id),
+                        once: info.once,
+                        needs_mut: info.needs_mut,
+                        callee_expr_type: callee_ty,
+                    },
+                );
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Closure, ret: ret.clone() });
+                Ok(ret)
+            }
+            Ty::Fn(params, ret) => {
+                if args.len() != params.len() {
+                    return Err(CompileError::new(
+                        format!("callable value takes {} argument(s) but {} were supplied", params.len(), args.len()),
+                        span,
+                    ));
+                }
+                for (i, a) in args.iter().enumerate() {
+                    let pt = params[i].clone();
+                    let aty = self.check_expr(a, Some(&pt), true, ctx)?;
+                    if !self.types_match(&aty, &pt) {
+                        return Err(CompileError::new(
+                            format!("argument {} has type {}, expected {}", i + 1, display_ty(&aty), display_ty(&pt)),
+                            a.span,
+                        ));
+                    }
+                }
+                let ret = (*ret).clone();
+                self.out.closure_calls.insert(
+                    e.id,
+                    ClosureCallInfo {
+                        callee_binding,
+                        params: params.clone(),
+                        ret: ret.clone(),
+                        concrete_id: None,
+                        once: false,
+                        needs_mut: false,
+                        callee_expr_type: callee_ty,
+                    },
+                );
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Closure, ret: ret.clone() });
+                Ok(ret)
+            }
+            _ => Err(CompileError::new(
+                format!("cannot call value of type {}; only closure and function values are callable", display_ty(&callee_ty)),
+                span,
+            )),
+        }
+    }
+
+    fn check_closure_expr(
+        &mut self,
+        e: &Expr,
+        is_move: bool,
+        params: &[ClosureParam],
+        ret: Option<&TypeExpr>,
+        body: &Block,
+        expected: Option<&Ty>,
+        ctx: &mut FnCtx,
+    ) -> Result<Ty, CompileError> {
+        let span = e.span;
+        if ctx.in_closure {
+            return Err(CompileError::new("nested closures are not supported yet", span));
+        }
+        let mut outer_scope: HashMap<String, BindingId> = HashMap::new();
+        for scope in &ctx.scopes {
+            for (k, v) in scope {
+                outer_scope.insert(k.clone(), *v);
+            }
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        for p in params {
+            if !seen.insert(p.name.clone()) {
+                return Err(CompileError::new(format!("duplicate closure parameter '{}'", p.name), p.span));
+            }
+        }
+        let mut param_types: Vec<Option<Ty>> = Vec::new();
+        for p in params {
+            let t = match &p.ty {
+                Some(te) => {
+                    let t = self.resolve_type(te, &ctx.type_env, false)?;
+                    if matches!(t, Ty::Unit | Ty::Never) {
+                        return Err(CompileError::new(format!("closure parameter '{}' cannot have type {}", p.name, display_ty(&t)), p.span));
+                    }
+                    Some(t)
+                }
+                None => None,
+            };
+            param_types.push(t);
+        }
+        let mut expected_ret: Option<Ty> = None;
+        if let Some(Ty::Fn(eps, eret)) = expected {
+            if eps.len() != params.len() {
+                return Err(CompileError::new(
+                    format!("closure has {} parameter(s) but expected callable type takes {}", params.len(), eps.len()),
+                    span,
+                ));
+            }
+            for i in 0..params.len() {
+                if let Some(t) = &param_types[i] {
+                    if !self.types_match(t, &eps[i]) {
+                        return Err(CompileError::new(
+                            format!("closure parameter '{}' has type {}, expected {}", params[i].name, display_ty(t), display_ty(&eps[i])),
+                            params[i].span,
+                        ));
+                    }
+                } else {
+                    param_types[i] = Some(eps[i].clone());
+                }
+            }
+            expected_ret = Some((**eret).clone());
+        }
+        let mut ret_decl: Option<Ty> = None;
+        if let Some(rte) = ret {
+            let rt = self.resolve_type(rte, &ctx.type_env, false)?;
+            if matches!(rt, Ty::Ref(_, _) | Ty::Slice(_, _)) {
+                return Err(CompileError::new("closures cannot return references", rte.span));
+            }
+            if rt == Ty::Never {
+                return Err(CompileError::new("closure return type cannot be never", rte.span));
+            }
+            if let Some(er) = &expected_ret {
+                if !self.types_match(&rt, er) {
+                    return Err(CompileError::new(
+                        format!("closure return type {} does not match expected {}", display_ty(&rt), display_ty(er)),
+                        rte.span,
+                    ));
+                }
+            }
+            ret_decl = Some(rt);
+        }
+        let effective_ret = ret_decl.or(expected_ret.clone());
+        let id = self.out.closures.len() as u32;
+        let info = ClosureInfo {
+            id,
+            symbol: format!("flux_closure_{id}"),
+            params: Vec::new(),
+            param_bindings: Vec::new(),
+            ret: Ty::Unit,
+            body: body.clone(),
+            captures: Vec::new(),
+            env_offsets: Vec::new(),
+            flag_offsets: Vec::new(),
+            env_size: 8,
+            env_align: 8,
+            is_move,
+            needs_mut: false,
+            once: false,
+            escaping_safe: true,
+            finalized: false,
+            ast_params: params.to_vec(),
+            explicit_ret: ret.cloned(),
+            expected_ret: effective_ret.clone(),
+            outer_scope: outer_scope.clone(),
+            module_path: ctx.module_path.clone(),
+            type_env: ctx.type_env.clone(),
+            span,
+        };
+        self.out.closures.push(info);
+        self.out.expr_closure.insert(e.id, id);
+        if param_types.iter().all(|x| x.is_some()) {
+            let ptys: Vec<Ty> = param_types.into_iter().map(|x| x.unwrap()).collect();
+            self.finalize_closure(id, &ptys)?;
+        } else {
+            let mut hints = param_types;
+            self.infer_closure_param_hints(params, body, &mut hints, &outer_scope);
+            if hints.iter().all(|x| x.is_some()) {
+                let ptys: Vec<Ty> = hints.into_iter().map(|x| x.unwrap()).collect();
+                self.finalize_closure(id, &ptys)?;
+            }
+        }
+        if let Some(ex) = expected {
+            if matches!(ex, Ty::Fn(_, _)) {
+                let info = &self.out.closures[id as usize];
+                if info.finalized && info.once {
+                    return Err(CompileError::new(
+                        "cannot use a closure that moves a captured value as a plain function value; call it only once directly or capture a Copy value",
+                        span,
+                    ));
+                }
+                if info.finalized && info.needs_mut {
+                    return Err(CompileError::new(
+                        "cannot use a closure that mutates captured variables as a plain function value; call it through a 'let mut' closure binding",
+                        span,
+                    ));
+                }
+                return Ok(ex.clone());
+            }
+        }
+        Ok(Ty::Closure(id))
+    }
+
+    fn finalize_closure(&mut self, id: u32, ptys: &[Ty]) -> Result<(), CompileError> {
+        let info = self.out.closures[id as usize].clone();
+        if info.finalized {
+            if info.params.len() != ptys.len() {
+                return Err(CompileError::new("closure argument count does not match its signature", info.span));
+            }
+            return Ok(());
+        }
+        if info.ast_params.len() != ptys.len() {
+            return Err(CompileError::new("closure parameter count mismatch", info.span));
+        }
+        let mut params: Vec<(String, Ty)> = Vec::new();
+        let mut pbindings: Vec<BindingId> = Vec::new();
+        let mut pscope: HashMap<String, BindingId> = HashMap::new();
+        for (p, t) in info.ast_params.iter().zip(ptys.iter()) {
+            if matches!(t, Ty::Unit | Ty::Never) {
+                return Err(CompileError::new(format!("closure parameter '{}' cannot have type {}", p.name, display_ty(t)), p.span));
+            }
+            let bid = self.alloc_binding(&p.name, t.clone(), false, true, p.span);
+            pscope.insert(p.name.clone(), bid);
+            params.push((p.name.clone(), t.clone()));
+            pbindings.push(bid);
+        }
+        let expected_ret = info.expected_ret.clone();
+        let scopes = vec![info.outer_scope.clone(), pscope];
+        let mut ctx = FnCtx {
+            scopes,
+            ret: expected_ret.clone().unwrap_or(Ty::Unit),
+            ret_known: expected_ret.is_some(),
+            inferred_ret: None,
+            in_closure: true,
+            unsafe_depth: 0,
+            loop_depth: 0,
+            in_kernel: false,
+            type_env: info.type_env.clone(),
+            module_path: info.module_path.clone(),
+        };
+        let body_ty = self.check_block(&info.body, expected_ret.as_ref(), &mut ctx)?;
+        let ret = if let Some(er) = expected_ret.clone() {
+            if !self.types_match(&body_ty, &er) {
+                return Err(CompileError::new(
+                    format!("closure body has type {} but closure should return {}", display_ty(&body_ty), display_ty(&er)),
+                    info.span,
+                ));
+            }
+            er
+        } else {
+            let inferred = ctx.inferred_ret.take();
+            let t = match (body_ty.clone(), inferred.clone()) {
+                (Ty::Never, Some(x)) => x,
+                (Ty::Never, None) => Ty::Unit,
+                (Ty::Unit, Some(x)) if info.body.tail.is_none() => x,
+                (t, Some(x)) => {
+                    if !self.types_match(&t, &x) && !self.types_match(&x, &t) {
+                        return Err(CompileError::new(
+                            format!("closure return values have different types: {} and {}", display_ty(&t), display_ty(&x)),
+                            info.span,
+                        ));
+                    }
+                    t
+                }
+                (t, None) => t,
+            };
+            if t == Ty::Never {
+                Ty::Unit
+            } else {
+                t
+            }
+        };
+        if matches!(ret, Ty::Ref(_, _) | Ty::Slice(_, _)) {
+            return Err(CompileError::new("closures cannot return references", info.span));
+        }
+        self.check_returned_closure_escape(&info.body)?;
+        let usage = analyze_closure_captures(&self.out, &info.body, &info.outer_scope);
+        let mut captures: Vec<ClosureCapture> = Vec::new();
+        let mut needs_mut = false;
+        let mut once = false;
+        let mut escaping_safe = true;
+        for (bid, u) in usage {
+            let b = &self.out.bindings[bid as usize];
+            let mode = if info.is_move || u.moved {
+                CaptureMode::Move
+            } else if u.mutate {
+                CaptureMode::MutableBorrow
+            } else {
+                CaptureMode::SharedBorrow
+            };
+            if u.mutate {
+                needs_mut = true;
+                if matches!(&b.ty, Ty::Ref(_, false)) {
+                    return Err(CompileError::new(
+                        format!("closure cannot mutate through shared reference '{}'", b.name),
+                        info.span,
+                    ));
+                }
+                let through_mut_ref = matches!(&b.ty, Ty::Ref(_, true));
+                if mode != CaptureMode::Move && !b.mutable && !through_mut_ref {
+                    return Err(CompileError::new(
+                        format!("closure mutates captured variable '{}', but '{}' is not declared mutable; use 'let mut {}'", b.name, b.name, b.name),
+                        info.span,
+                    ));
+                }
+            }
+            if mode == CaptureMode::Move && u.moved && !is_copy_ty(&b.ty, &self.out.structs, &self.out.enums) {
+                once = true;
+            }
+            let safe = match mode {
+                CaptureMode::Move => self.ty_escaping_safe(&b.ty),
+                _ => false,
+            };
+            if !safe {
+                escaping_safe = false;
+            }
+            captures.push(ClosureCapture { binding: bid, name: b.name.clone(), mode, ty: b.ty.clone() });
+        }
+        let (env_offsets, flag_offsets, env_size, env_align) = compute_closure_env(&self.out, &captures);
+        let ci = &mut self.out.closures[id as usize];
+        ci.params = params;
+        ci.param_bindings = pbindings;
+        ci.ret = ret;
+        ci.captures = captures;
+        ci.needs_mut = needs_mut;
+        ci.once = once;
+        ci.escaping_safe = escaping_safe;
+        ci.env_offsets = env_offsets;
+        ci.flag_offsets = flag_offsets;
+        ci.env_size = env_size;
+        ci.env_align = env_align;
+        ci.finalized = true;
+        Ok(())
+    }
+
+    fn ty_escaping_safe(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Ref(_, _) | Ty::Slice(_, _) => false,
+            Ty::Closure(id) => self.out.closures[*id as usize].escaping_safe,
+            Ty::Fn(_, _) => true,
+            Ty::Struct(sid) => self.out.structs[*sid as usize].fields.iter().all(|(_, t)| self.ty_escaping_safe(t)),
+            Ty::Enum(eid) => self.out.enums[*eid as usize]
+                .variants
+                .iter()
+                .all(|v| v.fields.iter().all(|(_, t)| self.ty_escaping_safe(t))),
+            Ty::Vec(e) | Ty::Array(e, _) | Ty::Deque(e) | Ty::Queue(e) | Ty::PriorityQueue(e) | Ty::LinkedList(e) | Ty::HashSet(e) | Ty::GpuBuf(e) | Ty::GpuShared(e) | Ty::Task(e) => self.ty_escaping_safe(e),
+            Ty::HashMap(k, v) => self.ty_escaping_safe(k) && self.ty_escaping_safe(v),
+            _ => true,
+        }
+    }
+
+    fn run_borrow_checks(&self) -> Result<(), CompileError> {
+        for idx in 0..self.out.functions.len() {
+            let f = &self.out.functions[idx];
+            if f.is_extern || f.body.is_none() {
+                continue;
+            }
+            crate::borrow::check_function(&self.out, idx)?;
+        }
+        for id in 0..self.out.closures.len() {
+            if self.out.closures[id].finalized {
+                crate::borrow::check_closure(&self.out, id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize_pending_closures(&mut self) -> Result<(), CompileError> {
+        let n = self.out.closures.len();
+        for id in 0..n {
+            if self.out.closures[id].finalized {
+                continue;
+            }
+            let info = self.out.closures[id].clone();
+            let mut hints: Vec<Option<Ty>> = Vec::new();
+            for p in &info.ast_params {
+                hints.push(match &p.ty {
+                    Some(te) => Some(self.resolve_type(te, &info.type_env, false)?),
+                    None => None,
+                });
+            }
+            self.infer_closure_param_hints(&info.ast_params, &info.body, &mut hints, &info.outer_scope);
+            if hints.iter().all(|x| x.is_some()) {
+                let ptys: Vec<Ty> = hints.into_iter().map(|x| x.unwrap()).collect();
+                self.finalize_closure(id as u32, &ptys)?;
+            } else {
+                let missing = info.ast_params.iter().enumerate()
+                    .find(|(i, _)| hints[*i].is_none())
+                    .map(|(_, p)| p.name.clone())
+                    .unwrap_or_else(|| "x".to_string());
+                return Err(CompileError::new(
+                    format!("cannot infer the type of closure parameter '{missing}'; add a type annotation or call the closure with a typed argument"),
+                    info.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn infer_closure_param_hints(&mut self, params: &[ClosureParam], body: &Block, hints: &mut Vec<Option<Ty>>, outer_scope: &HashMap<String, BindingId>) {
+        let mut pidx: HashMap<String, usize> = HashMap::new();
+        for (i, p) in params.iter().enumerate() {
+            if hints[i].is_none() {
+                pidx.insert(p.name.clone(), i);
+            }
+        }
+        let shadowed: HashSet<String> = HashSet::new();
+        self.hint_outer = outer_scope
+            .iter()
+            .map(|(n, bid)| (n.clone(), self.out.bindings[*bid as usize].ty.clone()))
+            .collect();
+        self.hint_block(body, &pidx, hints, &shadowed);
+        self.hint_outer.clear();
+    }
+
+    fn hint_block(&self, b: &Block, pidx: &HashMap<String, usize>, hints: &mut Vec<Option<Ty>>, shadowed: &HashSet<String>) {
+        let mut shadow: HashSet<String> = shadowed.clone();
+        for stmt in &b.stmts {
+            match &stmt.kind {
+                StmtKind::Let { name, init, .. } => {
+                    self.hint_expr(init, pidx, hints, &shadow);
+                    if let Some(t) = self.hint_expr_ty(init, pidx, hints, &shadow) {
+                        if let Some(i) = pidx.get(name) {
+                            hints[*i] = Some(t);
+                        }
+                    }
+                    if pidx.contains_key(name) {
+                        shadow.insert(name.clone());
+                    }
+                }
+                StmtKind::Expr(e) => self.hint_expr(e, pidx, hints, &shadow),
+            }
+        }
+        if let Some(t) = &b.tail {
+            self.hint_expr(t, pidx, hints, &shadow);
+        }
+    }
+
+    fn hint_expr_ty(&self, e: &Expr, pidx: &HashMap<String, usize>, hints: &Vec<Option<Ty>>, shadowed: &HashSet<String>) -> Option<Ty> {
+        let unary = |inner: &Expr| -> Option<Ty> { self.hint_expr_ty(inner, pidx, hints, shadowed) };
+        match &e.kind {
+            ExprKind::Int(_, Some(_)) => None,
+            ExprKind::Int(_, None) => Some(Ty::I64),
+            ExprKind::Float(_, Some(_)) => None,
+            ExprKind::Float(_, None) => Some(Ty::F64),
+            ExprKind::Bool(_) => Some(Ty::Bool),
+            ExprKind::Str(_) => Some(Ty::Str),
+            ExprKind::Var(name) => {
+                if shadowed.contains(name) { return None; }
+                if let Some(i) = pidx.get(name) {
+                    return hints[*i].clone();
+                }
+                self.hint_outer.get(name).cloned()
+            }
+            ExprKind::Unary { op, expr } => match op {
+                UnOp::Neg => Some(Ty::I64),
+                UnOp::Not => unary(expr).filter(|t| t == &Ty::Bool).or(Some(Ty::Bool)),
+                _ => None,
+            },
+            ExprKind::Cast { .. } => None,
+            ExprKind::Binary { op, .. } => match op {
+                BinOp::And | BinOp::Or | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some(Ty::Bool),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn hint_set_if_param(&self, e: &Expr, ty: Ty, pidx: &HashMap<String, usize>, hints: &mut Vec<Option<Ty>>, shadowed: &HashSet<String>) {
+        if let ExprKind::Var(name) = &e.kind {
+            if !shadowed.contains(name) {
+                if let Some(i) = pidx.get(name) {
+                    if hints[*i].is_none() {
+                        hints[*i] = Some(ty);
+                    }
+                }
+            }
+        }
+    }
+
+    fn hint_expr(&self, e: &Expr, pidx: &HashMap<String, usize>, hints: &mut Vec<Option<Ty>>, shadowed: &HashSet<String>) {
+        match &e.kind {
+            ExprKind::Binary { op, lhs, rhs } => {
+                let lt = self.hint_expr_ty(lhs, pidx, hints, shadowed);
+                let rt = self.hint_expr_ty(rhs, pidx, hints, shadowed);
+                match op {
+                    BinOp::And | BinOp::Or => {
+                        self.hint_set_if_param(lhs, Ty::Bool, pidx, hints, shadowed);
+                        self.hint_set_if_param(rhs, Ty::Bool, pidx, hints, shadowed);
+                    }
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        if let Some(t) = &lt { if !matches!(t, Ty::Bool) || matches!(op, BinOp::Eq | BinOp::Ne) { self.hint_set_if_param(rhs, t.clone(), pidx, hints, shadowed); } }
+                        if let Some(t) = &rt { if !matches!(t, Ty::Bool) || matches!(op, BinOp::Eq | BinOp::Ne) { self.hint_set_if_param(lhs, t.clone(), pidx, hints, shadowed); } }
+                    }
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                        if let Some(t) = lt.clone().or(rt.clone()) {
+                            if t.is_numeric() {
+                                self.hint_set_if_param(lhs, t.clone(), pidx, hints, shadowed);
+                                self.hint_set_if_param(rhs, t, pidx, hints, shadowed);
+                            }
+                        } else if let (ExprKind::Var(a), ExprKind::Var(b)) = (&lhs.kind, &rhs.kind) {
+                            if pidx.contains_key(a) && pidx.contains_key(b) {
+                                self.hint_set_if_param(lhs, Ty::I64, pidx, hints, shadowed);
+                                self.hint_set_if_param(rhs, Ty::I64, pidx, hints, shadowed);
+                            }
+                        }
+                    }
+                }
+                self.hint_expr(lhs, pidx, hints, shadowed);
+                self.hint_expr(rhs, pidx, hints, shadowed);
+            }
+            ExprKind::Unary { op, expr } => {
+                match op {
+                    UnOp::Neg => self.hint_set_if_param(expr, Ty::I64, pidx, hints, shadowed),
+                    UnOp::Not => self.hint_set_if_param(expr, Ty::Bool, pidx, hints, shadowed),
+                    _ => {}
+                }
+                self.hint_expr(expr, pidx, hints, shadowed);
+            }
+            ExprKind::Assign { op, lhs, rhs } => {
+                if matches!(op, AssignOp::Assign) {
+                    if let Some(t) = self.hint_expr_ty(rhs, pidx, hints, shadowed) {
+                        self.hint_set_if_param(lhs, t, pidx, hints, shadowed);
+                    }
+                } else {
+                    self.hint_set_if_param(lhs, Ty::I64, pidx, hints, shadowed);
+                }
+                self.hint_expr(lhs, pidx, hints, shadowed);
+                self.hint_expr(rhs, pidx, hints, shadowed);
+            }
+            ExprKind::While { cond, body } => {
+                self.hint_set_if_param(cond, Ty::Bool, pidx, hints, shadowed);
+                self.hint_expr(cond, pidx, hints, shadowed);
+                self.hint_block(body, pidx, hints, shadowed);
+            }
+            ExprKind::If { cond, then_block, else_branch } => {
+                self.hint_set_if_param(cond, Ty::Bool, pidx, hints, shadowed);
+                self.hint_expr(cond, pidx, hints, shadowed);
+                self.hint_block(then_block, pidx, hints, shadowed);
+                if let Some(eb) = else_branch { self.hint_expr(eb, pidx, hints, shadowed); }
+            }
+            ExprKind::For { start, end, body, .. } => {
+                self.hint_expr(start, pidx, hints, shadowed);
+                self.hint_expr(end, pidx, hints, shadowed);
+                self.hint_block(body, pidx, hints, shadowed);
+            }
+            ExprKind::Index { base, index } => { self.hint_expr(base, pidx, hints, shadowed); self.hint_expr(index, pidx, hints, shadowed); }
+            ExprKind::Field { base, .. } | ExprKind::Cast { expr: base, .. } | ExprKind::Spawn(base) => self.hint_expr(base, pidx, hints, shadowed),
+            ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } | ExprKind::ArrayLit(args) | ExprKind::EnumTupleLit { args, .. } => {
+                for a in args { self.hint_expr(a, pidx, hints, shadowed); }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.hint_expr(receiver, pidx, hints, shadowed);
+                for a in args { self.hint_expr(a, pidx, hints, shadowed); }
+            }
+            ExprKind::CallValue { callee, args } => {
+                self.hint_expr(callee, pidx, hints, shadowed);
+                for a in args { self.hint_expr(a, pidx, hints, shadowed); }
+            }
+            ExprKind::Closure { body, .. } => self.hint_block(body, pidx, hints, shadowed),
+            ExprKind::StructLit { fields, .. } | ExprKind::EnumNamedLit { fields, .. } => {
+                for (_, v) in fields { self.hint_expr(v, pidx, hints, shadowed); }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.hint_expr(scrutinee, pidx, hints, shadowed);
+                for arm in arms {
+                    if let Some(g) = &arm.guard { self.hint_expr(g, pidx, hints, shadowed); }
+                    self.hint_expr(&arm.body, pidx, hints, shadowed);
+                }
+            }
+            ExprKind::ArrayRepeat(a, b) => { self.hint_expr(a, pidx, hints, shadowed); self.hint_expr(b, pidx, hints, shadowed); }
+            ExprKind::Return(v) => { if let Some(v) = v { self.hint_expr(v, pidx, hints, shadowed); } }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CaptureUse {
+    read: bool,
+    mutate: bool,
+    moved: bool,
+}
+
+struct CaptureScanner<'a> {
+    prog: &'a CheckedProgram,
+    outer: HashMap<BindingId, String>,
+    uses: HashMap<BindingId, CaptureUse>,
+    order: Vec<BindingId>,
+}
+
+impl<'a> CaptureScanner<'a> {
+    fn new(prog: &'a CheckedProgram, outer_scope: &'a HashMap<String, BindingId>) -> Self {
+        let mut outer = HashMap::new();
+        for (name, bid) in outer_scope {
+            outer.insert(*bid, name.clone());
+        }
+        Self { prog, outer, uses: HashMap::new(), order: Vec::new() }
+    }
+
+    fn entry(&mut self, bid: BindingId) -> &mut CaptureUse {
+        if !self.uses.contains_key(&bid) {
+            self.order.push(bid);
+            self.uses.insert(bid, CaptureUse::default());
+        }
+        self.uses.get_mut(&bid).unwrap()
+    }
+
+    fn outer_bid_of(&self, e: &Expr) -> Option<BindingId> {
+        match self.prog.var_res.get(&e.id) {
+            Some(VarRes::Local(b)) if self.outer.contains_key(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn place_outer_bid_of(&self, e: &Expr) -> Option<BindingId> {
+        match &e.kind {
+            ExprKind::Var(_) => self.outer_bid_of(e),
+            ExprKind::Field { base, .. } => self.place_outer_bid_of(base),
+            ExprKind::Index { base, .. } => self.place_outer_bid_of(base),
+            _ => None,
+        }
+    }
+
+    fn mark_place(&mut self, e: &Expr, mutate: bool) {
+        match &e.kind {
+            ExprKind::Var(_) => {
+                if let Some(b) = self.outer_bid_of(e) {
+                    let ent = self.entry(b);
+                    if mutate { ent.mutate = true; } else { ent.read = true; }
+                }
+            }
+            ExprKind::Field { base, .. } => self.mark_place(base, mutate),
+            ExprKind::Index { base, index } => {
+                self.scan_expr(index, true);
+                self.mark_place(base, mutate);
+            }
+            _ => self.scan_expr(e, true),
+        }
+    }
+
+    fn scan_block(&mut self, b: &Block) {
+        for stmt in &b.stmts {
+            match &stmt.kind {
+                StmtKind::Let { init, .. } => self.scan_expr(init, true),
+                StmtKind::Expr(e) => self.scan_expr(e, true),
+            }
+        }
+        if let Some(t) = &b.tail {
+            self.scan_expr(t, true);
+        }
+    }
+
+    fn scan_arg_list(&mut self, args: &[Expr], params: &[Ty]) {
+        for (i, a) in args.iter().enumerate() {
+            let by_ref = matches!(&a.kind, ExprKind::Unary { op: UnOp::Borrow | UnOp::BorrowMut, .. })
+                || params.get(i).map(|p| matches!(p, Ty::Ref(_, _) | Ty::Slice(_, _))).unwrap_or(false);
+            self.scan_expr(a, !by_ref);
+        }
+    }
+
+    fn scan_receiver(&mut self, receiver: &Expr, mutate: bool) {
+        if self.place_outer_bid_of(receiver).is_some() {
+            self.mark_place(receiver, mutate);
+        } else {
+            self.scan_expr(receiver, false);
+        }
+    }
+
+    fn scan_expr(&mut self, e: &Expr, consume: bool) {
+        match &e.kind {
+            ExprKind::Int(_, _) | ExprKind::Float(_, _) | ExprKind::Bool(_) | ExprKind::Str(_)
+            | ExprKind::Break | ExprKind::Continue | ExprKind::EnumPath { .. } => {}
+            ExprKind::Var(_) => {
+                if let Some(b) = self.outer_bid_of(e) {
+                    let ty = self.prog.bindings[b as usize].ty.clone();
+                    let copy = is_copy_ty(&ty, &self.prog.structs, &self.prog.enums);
+                    let ent = self.entry(b);
+                    if consume && !copy {
+                        ent.moved = true;
+                    } else {
+                        ent.read = true;
+                    }
+                }
+            }
+            ExprKind::Field { base, .. } => {
+                if self.place_outer_bid_of(base).is_some() {
+                    self.mark_place(base, false);
+                } else {
+                    self.scan_expr(base, false);
+                }
+            }
+            ExprKind::Index { base, index } => {
+                self.scan_expr(index, true);
+                if self.place_outer_bid_of(base).is_some() {
+                    self.mark_place(base, false);
+                } else {
+                    self.scan_expr(base, false);
+                }
+            }
+            ExprKind::Unary { op, expr } => match op {
+                UnOp::Borrow => self.mark_place(expr, false),
+                UnOp::BorrowMut => self.mark_place(expr, true),
+                _ => self.scan_expr(expr, true),
+            },
+            ExprKind::Cast { expr, .. } => self.scan_expr(expr, false),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.scan_expr(lhs, true);
+                self.scan_expr(rhs, true);
+            }
+            ExprKind::Assign { op, lhs, rhs } => {
+                self.scan_expr(rhs, true);
+                if !matches!(op, AssignOp::Assign) {
+                    self.mark_place(lhs, false);
+                }
+                self.mark_place(lhs, true);
+            }
+            ExprKind::Call { name, args, .. } => {
+                if name == "print" || name == "println" {
+                    for a in args { self.scan_expr(a, false); }
+                    return;
+                }
+                let call = self.prog.call_info.get(&e.id).cloned();
+                match call.map(|c| c.kind) {
+                    Some(CallKind::Fn(target)) | Some(CallKind::Extern(target)) => {
+                        let params = self.prog.fn_by_name.get(&target)
+                            .and_then(|i| self.prog.functions.get(*i))
+                            .map(|f| f.params.iter().map(|p| p.1.clone()).collect::<Vec<_>>())
+                            .unwrap_or_default();
+                        self.scan_arg_list(args, &params);
+                    }
+                    Some(CallKind::Closure) => {
+                        if let Some(cc) = self.prog.closure_calls.get(&e.id) {
+                            if let Some(cb) = cc.callee_binding {
+                                if self.outer.contains_key(&cb) {
+                                    let ent = self.entry(cb);
+                                    if cc.needs_mut { ent.mutate = true; } else { ent.read = true; }
+                                }
+                            }
+                            let params = cc.params.clone();
+                            self.scan_arg_list(args, &params);
+                        } else {
+                            for a in args { self.scan_expr(a, true); }
+                        }
+                    }
+                    _ => {
+                        for a in args { self.scan_expr(a, true); }
+                    }
+                }
+            }
+            ExprKind::CallValue { callee, args } => {
+                let cc = self.prog.closure_calls.get(&e.id).cloned();
+                if let Some(b) = self.outer_bid_of(callee) {
+                    let ent = self.entry(b);
+                    if cc.as_ref().map(|c| c.needs_mut).unwrap_or(false) { ent.mutate = true; } else { ent.read = true; }
+                } else {
+                    self.scan_expr(callee, false);
+                }
+                let params = cc.map(|c| c.params).unwrap_or_default();
+                self.scan_arg_list(args, &params);
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                let call = self.prog.call_info.get(&e.id).cloned();
+                match call.map(|c| c.kind) {
+                    Some(CallKind::Method(m)) => {
+                        let mutates = matches!(m,
+                            BuiltinMethod::Push | BuiltinMethod::PushStr | BuiltinMethod::Clear
+                            | BuiltinMethod::Truncate | BuiltinMethod::Reserve | BuiltinMethod::ShrinkToFit
+                            | BuiltinMethod::PopOr | BuiltinMethod::InsertAt | BuiltinMethod::RemoveAt
+                            | BuiltinMethod::SwapRemove | BuiltinMethod::PushByte | BuiltinMethod::PushBack
+                            | BuiltinMethod::PushFront | BuiltinMethod::PopFrontOr | BuiltinMethod::PopBackOr
+                            | BuiltinMethod::MapInsert | BuiltinMethod::MapRemoveOr | BuiltinMethod::SetInsert
+                            | BuiltinMethod::SetRemove);
+                        self.scan_receiver(receiver, mutates);
+                        for a in args { self.scan_expr(a, true); }
+                    }
+                    Some(CallKind::Fn(target)) => {
+                        let params: Vec<Ty> = self.prog.fn_by_name.get(&target)
+                            .and_then(|i| self.prog.functions.get(*i))
+                            .map(|f| f.params.iter().skip(1).map(|p| p.1.clone()).collect())
+                            .unwrap_or_default();
+                        let first = self.prog.fn_by_name.get(&target)
+                            .and_then(|i| self.prog.functions.get(*i))
+                            .and_then(|f| f.params.first())
+                            .map(|p| p.1.clone());
+                        let mutate = matches!(first, Some(Ty::Ref(_, true)));
+                        if matches!(first, Some(Ty::Ref(_, _))) {
+                            self.scan_receiver(receiver, mutate);
+                        } else {
+                            self.scan_expr(receiver, true);
+                        }
+                        self.scan_arg_list(args, &params);
+                    }
+                    _ => {
+                        self.scan_receiver(receiver, false);
+                        for a in args { self.scan_expr(a, true); }
+                    }
+                }
+            }
+            ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } => {
+                for a in args { self.scan_expr(a, true); }
+            }
+            ExprKind::StructLit { fields, .. } | ExprKind::EnumNamedLit { fields, .. } => {
+                for (_, v) in fields { self.scan_expr(v, true); }
+            }
+            ExprKind::ArrayLit(items) => {
+                for a in items { self.scan_expr(a, true); }
+            }
+            ExprKind::ArrayRepeat(v, n) => {
+                self.scan_expr(v, true);
+                self.scan_expr(n, true);
+            }
+            ExprKind::EnumTupleLit { args, .. } => {
+                if let Some(c) = self.prog.call_info.get(&e.id).cloned() {
+                    if let CallKind::Fn(target) = c.kind {
+                        let params: Vec<Ty> = self.prog.fn_by_name.get(&target)
+                            .and_then(|i| self.prog.functions.get(*i))
+                            .map(|f| f.params.iter().map(|p| p.1.clone()).collect())
+                            .unwrap_or_default();
+                        self.scan_arg_list(args, &params);
+                        return;
+                    }
+                }
+                for a in args { self.scan_expr(a, true); }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.scan_expr(scrutinee, true);
+                for arm in arms {
+                    if let Some(g) = &arm.guard { self.scan_expr(g, true); }
+                    self.scan_expr(&arm.body, true);
+                }
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Loop { body: b } => self.scan_block(b),
+            ExprKind::While { cond, body } => {
+                self.scan_expr(cond, true);
+                self.scan_block(body);
+            }
+            ExprKind::If { cond, then_block, else_branch } => {
+                self.scan_expr(cond, true);
+                self.scan_block(then_block);
+                if let Some(eb) = else_branch { self.scan_expr(eb, true); }
+            }
+            ExprKind::For { start, end, body, .. } => {
+                self.scan_expr(start, true);
+                self.scan_expr(end, true);
+                self.scan_block(body);
+            }
+            ExprKind::Return(v) => {
+                if let Some(v) = v { self.scan_expr(v, true); }
+            }
+            ExprKind::Spawn(inner) => self.scan_expr(inner, true),
+            ExprKind::Closure { body, .. } => self.scan_block(body),
+        }
+    }
+}
+
+fn analyze_closure_captures(
+    prog: &CheckedProgram,
+    body: &Block,
+    outer_scope: &HashMap<String, BindingId>,
+) -> Vec<(BindingId, CaptureUse)> {
+    let mut scanner = CaptureScanner::new(prog, outer_scope);
+    scanner.scan_block(body);
+    let mut out = Vec::new();
+    let mut order: Vec<BindingId> = scanner.order.clone();
+    order.sort_unstable();
+    for bid in order {
+        if let Some(u) = scanner.uses.get(&bid) {
+            out.push((bid, *u));
+        }
+    }
+    out
+}
+
+fn compute_closure_env(prog: &CheckedProgram, captures: &[ClosureCapture]) -> (Vec<u64>, Vec<Option<u64>>, u64, u64) {
+    let mut flag_count = 0u64;
+    for c in captures {
+        if c.mode == CaptureMode::Move && crate::layout::needs_drop(&c.ty, &prog.structs, &prog.enums) {
+            flag_count += 1;
+        }
+    }
+    let mut offsets = Vec::with_capacity(captures.len());
+    let mut flags = Vec::with_capacity(captures.len());
+    let mut max_align = 8u64;
+    let mut cur = 8 + flag_count * 8;
+    let mut next_flag = 8u64;
+    for c in captures {
+        match c.mode {
+            CaptureMode::Move => {
+                let lay = crate::layout::layout(&c.ty, &prog.structs, &prog.enums);
+                let a = lay.align.max(1);
+                max_align = max_align.max(a);
+                cur = align_up_u64(cur, a);
+                offsets.push(cur);
+                cur += lay.size.max(1);
+                if crate::layout::needs_drop(&c.ty, &prog.structs, &prog.enums) {
+                    flags.push(Some(next_flag));
+                    next_flag += 8;
+                } else {
+                    flags.push(None);
+                }
+            }
+            CaptureMode::SharedBorrow | CaptureMode::MutableBorrow => {
+                cur = align_up_u64(cur, 8);
+                offsets.push(cur);
+                cur += 8;
+                flags.push(None);
+            }
+        }
+    }
+    let size = align_up_u64(cur.max(8), max_align);
+    (offsets, flags, size, max_align)
+}
+
+fn align_up_u64(n: u64, a: u64) -> u64 {
+    if a <= 1 { n } else { (n + a - 1) / a * a }
 }
 
 fn infer_type_params(te: &TypeExpr, actual: &Ty, params: &HashSet<String>, env: &mut HashMap<String, Ty>, span: Span) -> Result<(), CompileError> {
@@ -3940,10 +5251,6 @@ fn check_match_coverage(ty: &Ty, arms: &[MatchArm], enums: &[EnumInstance], span
         return Err(CompileError::new(format!("non-exhaustive match: {detail}"), span));
     }
     Ok(())
-}
-
-fn ty_matches(actual: &Ty, expected: &Ty) -> bool {
-    actual == expected || actual == &Ty::Never
 }
 
 fn parse_int_type(s: &str) -> Option<Ty> {

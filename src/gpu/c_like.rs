@@ -613,6 +613,13 @@ fn scan_expr(e: &Expr, p: &CheckedProgram, scan: &mut KernelScan) {
                 scan_expr(a, p, scan);
             }
         }
+        ExprKind::CallValue { callee, args } => {
+            scan_expr(callee, p, scan);
+            for a in args {
+                scan_expr(a, p, scan);
+            }
+        }
+        ExprKind::Closure { body, .. } => scan_block(body, p, scan),
         ExprKind::Block(b) => scan_block(b, p, scan),
         _ => {}
     }

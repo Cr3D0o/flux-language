@@ -94,7 +94,7 @@ Remaining work (CPU after Part 8; GPU follow-ups are in Stage 4):
 
 - Enums with payloads, `match`, destructuring, exhaustive checking.
 - Traits/interfaces, generic bounds, operator naming; user-defined methods/`impl` blocks.
-- Closures and function values, function pointers in FFI, callbacks.
+- **Done in Part 11:** closures with borrowed/mutable/move captures, type inference, function arguments and return values, generic `<F>` monomorphization, 16-byte environments with drop helpers, once closures, and non-escaping borrowed captures. Remaining: nested closures, closures inside GPU kernels, function-pointer literals for named functions and FFI callbacks.
 - Modules, imports, visibility, separate compilation, package manifest.
 - Standard library: file/console/process arguments and environment, integer parsing/formatting, string formatting, iterators, CPU borrowed slice views (Part 8 adds in-memory collections, algorithms, numeric/compression and hashing), basic time.
 - `u8`/`u32`/`i8`/`i16`/`u16` integer types with explicit casts and overflow semantics.
@@ -102,7 +102,7 @@ Remaining work (CPU after Part 8; GPU follow-ups are in Stage 4):
 
 ## Stage 3 — Ownership and memory model
 
-- **Done in Part 11:** non-lexical lifetimes (NLL) and borrow checker at control-flow joins, holder-based loans, loop `break`/`continue`/`return` liveness, receiver protection, and a defensive dangling-reference check.
+- **Done in Part 11:** non-lexical lifetimes (NLL) and borrow checker at control-flow joins, holder-based loans, loop `break`/`continue`/`return` liveness, receiver protection, a defensive dangling-reference check, closure capture loans (including move/sink transfer into collection receivers), mutable/once call rules and borrowed-capture escape rejection.
 - Returning references with explicit lifetimes or inferred region restrictions.
 - References in struct fields/arrays/`Vec` where sound, plus slicing `&[T]` on CPU.
 - Drop elaboration for all partially moved paths; `Task` handle Drop (join or cancel); `gpu.sync`/error propagation.

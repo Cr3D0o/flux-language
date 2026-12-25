@@ -40,6 +40,11 @@ pub enum Ty {
     Vec(Box<Ty>),
     Array(Box<Ty>, usize),
     Ref(Box<Ty>, bool),
+    /// Callable value: parameter types and return type. The runtime value is
+    /// a two-word aggregate holding a code pointer and a heap environment.
+    Fn(Vec<Ty>, Box<Ty>),
+    /// Concrete closure value produced by one closure expression.
+    Closure(u32),
     Ptr(Box<Ty>, bool),
     Slice(Box<Ty>, bool),
     Struct(u32),
@@ -115,6 +120,7 @@ pub fn is_copy_ty(ty: &Ty, structs: &[StructInstance], enums: &[EnumInstance]) -
         Ty::Array(inner, _) => is_copy_ty(inner, structs, enums),
         Ty::Struct(id) => structs[*id as usize].fields.iter().all(|(_, t)| is_copy_ty(t, structs, enums)),
         Ty::Enum(id) => enums[*id as usize].variants.iter().all(|v| v.fields.iter().all(|(_, t)| is_copy_ty(t, structs, enums))),
+        Ty::Fn(_, _) | Ty::Closure(_) => false,
         Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::GpuShared(_) | Ty::Task(_) | Ty::Slice(_, _)
         | Ty::HashMap(_, _) | Ty::HashSet(_) | Ty::Deque(_) | Ty::Queue(_) | Ty::PriorityQueue(_)
         | Ty::LinkedList(_) | Ty::Bytes => false,
@@ -137,6 +143,17 @@ pub fn mangle_ty(ty: &Ty) -> String {
         Ty::Vec(t) => format!("vec_{}", mangle_ty(t)),
         Ty::Array(t, n) => format!("arr_{}_{}", mangle_ty(t), n),
         Ty::Ref(t, m) => format!("{}_{}", if *m { "refmut" } else { "ref" }, mangle_ty(t)),
+        Ty::Fn(ps, r) => {
+            let mut s = String::from("fn");
+            for p in ps {
+                s.push('_');
+                s.push_str(&mangle_ty(p));
+            }
+            s.push_str("_to_");
+            s.push_str(&mangle_ty(r));
+            s
+        }
+        Ty::Closure(id) => format!("closure_{id}"),
         Ty::Ptr(t, m) => format!("{}_{}", if *m { "ptrmut" } else { "ptr" }, mangle_ty(t)),
         Ty::Slice(t, m) => format!("{}_{}", if *m { "slicemut" } else { "slice" }, mangle_ty(t)),
         Ty::Struct(id) => format!("struct_{id}"),
@@ -170,6 +187,15 @@ pub fn display_ty(ty: &Ty) -> String {
         Ty::Vec(t) => format!("Vec<{}>", display_ty(t)),
         Ty::Array(t, n) => format!("[{}; {}]", display_ty(t), n),
         Ty::Ref(t, m) => format!("&{}{}", if *m { "mut " } else { "" }, display_ty(t)),
+        Ty::Fn(ps, r) => {
+            let parts: Vec<String> = ps.iter().map(display_ty).collect();
+            if **r == Ty::Unit {
+                format!("fn({})", parts.join(", "))
+            } else {
+                format!("fn({}) -> {}", parts.join(", "), display_ty(r))
+            }
+        }
+        Ty::Closure(id) => format!("closure#{id}"),
         Ty::Ptr(t, m) => format!("*{}{}", if *m { "mut " } else { "" }, display_ty(t)),
         Ty::Slice(t, m) => format!("&{}{}", if *m { "mut " } else { "" }, display_ty(t)),
         Ty::Struct(id) => format!("struct#{id}"),
@@ -193,7 +219,68 @@ pub struct BindingInfo {
     pub ty: Ty,
     pub mutable: bool,
     pub is_param: bool,
+    /// True for a callable binding that may hold pointers to borrowed locals.
+    pub callable_borrow_risky: bool,
     pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    SharedBorrow,
+    MutableBorrow,
+    Move,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosureCapture {
+    /// Outer binding captured by this closure.
+    pub binding: BindingId,
+    pub name: String,
+    pub mode: CaptureMode,
+    pub ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosureInfo {
+    pub id: u32,
+    pub symbol: String,
+    pub params: Vec<(String, Ty)>,
+    pub param_bindings: Vec<BindingId>,
+    pub ret: Ty,
+    /// Source body with finalized node ids; filled before lowering.
+    pub body: Block,
+    pub captures: Vec<ClosureCapture>,
+    pub env_offsets: Vec<u64>,
+    /// Per-capture env drop flag offset (only move captures that need drop).
+    pub flag_offsets: Vec<Option<u64>>,
+    pub env_size: u64,
+    pub env_align: u64,
+    pub is_move: bool,
+    pub needs_mut: bool,
+    pub once: bool,
+    /// True when the closure owns everything it captures and can escape.
+    pub escaping_safe: bool,
+    pub finalized: bool,
+    // Deferred checking data (needed until parameter/return inference finishes).
+    pub ast_params: Vec<ClosureParam>,
+    pub explicit_ret: Option<TypeExpr>,
+    pub expected_ret: Option<Ty>,
+    pub outer_scope: HashMap<String, BindingId>,
+    pub module_path: Vec<String>,
+    pub type_env: HashMap<String, Ty>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosureCallInfo {
+    /// Local binding holding the callee for `f(...)` calls.
+    pub callee_binding: Option<BindingId>,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub concrete_id: Option<u32>,
+    pub once: bool,
+    pub needs_mut: bool,
+    pub callee_expr_type: Ty,
 }
 
 #[derive(Clone, Debug)]
@@ -367,6 +454,8 @@ pub enum SchedBuiltin {
 pub enum CallKind {
     Fn(String),
     Extern(String),
+    /// Indirect call through a closure/function value.
+    Closure,
     Builtin(Builtin),
     Method(BuiltinMethod),
     Gpu(GpuBuiltin),
@@ -493,6 +582,9 @@ pub struct CheckedProgram {
     pub enums: Vec<EnumInstance>,
     pub functions: Vec<FnInstance>,
     pub fn_by_name: HashMap<String, usize>,
+    pub closures: Vec<ClosureInfo>,
+    pub expr_closure: HashMap<NodeId, u32>,
+    pub closure_calls: HashMap<NodeId, ClosureCallInfo>,
     pub functions_needed: Vec<String>,
     pub kernels: Vec<KernelInfo>,
     pub kernel_by_name: HashMap<String, usize>,
@@ -546,6 +638,9 @@ struct FnTemplate {
 struct FnCtx {
     scopes: Vec<HashMap<String, BindingId>>,
     ret: Ty,
+    ret_known: bool,
+    inferred_ret: Option<Ty>,
+    in_closure: bool,
     unsafe_depth: u32,
     loop_depth: u32,
     in_kernel: bool,
@@ -594,6 +689,7 @@ pub struct Checker {
     all_names: HashSet<String>,
     pending: Vec<usize>,
     checked_cursor: usize,
+    hint_outer: HashMap<String, Ty>,
     next_node: NodeId,
 }
 
@@ -622,6 +718,9 @@ impl Checker {
                 enums: Vec::new(),
                 functions: Vec::new(),
                 fn_by_name: HashMap::new(),
+                closures: Vec::new(),
+                expr_closure: HashMap::new(),
+                closure_calls: HashMap::new(),
                 functions_needed: Vec::new(),
                 kernels: Vec::new(),
                 kernel_by_name: HashMap::new(),
@@ -664,13 +763,14 @@ impl Checker {
             all_names: HashSet::new(),
             pending: Vec::new(),
             checked_cursor: 0,
+            hint_outer: HashMap::new(),
             next_node: 0,
         }
     }
 
     fn alloc_binding(&mut self, name: &str, ty: Ty, mutable: bool, is_param: bool, span: Span) -> BindingId {
         let id = self.out.bindings.len() as BindingId;
-        self.out.bindings.push(BindingInfo { name: name.to_string(), ty, mutable, is_param, span });
+        self.out.bindings.push(BindingInfo { name: name.to_string(), ty, mutable, is_param, callable_borrow_risky: false, span });
         id
     }
 
@@ -981,6 +1081,12 @@ impl Checker {
                 self.validate_impl_target_type(inner, impl_params, used)?;
             }
             TypeExprKind::Array(inner, _) => self.validate_impl_target_type(inner, impl_params, used)?,
+            TypeExprKind::Fn { params, ret } => {
+                for p in params {
+                    self.validate_impl_target_type(p, impl_params, used)?;
+                }
+                self.validate_impl_target_type(ret, impl_params, used)?;
+            }
         }
         Ok(())
     }
@@ -1456,6 +1562,24 @@ impl Checker {
                 }
                 Ok(Ty::Array(Box::new(elem), n))
             }
+            TypeExprKind::Fn { params, ret } => {
+                let mut ptys = Vec::new();
+                for p in params {
+                    let t = self.resolve_type(p, env, false)?;
+                    if matches!(t, Ty::Unit | Ty::Never) {
+                        return Err(CompileError::new("callable parameters must have a sized, non-unit type", p.span));
+                    }
+                    ptys.push(t);
+                }
+                let rty = self.resolve_type(ret, env, false)?;
+                if matches!(rty, Ty::Ref(_, _) | Ty::Slice(_, _)) {
+                    return Err(CompileError::new("callable types cannot return references in this version of FLUX; return an owned value or use unsafe raw pointers", ret.span));
+                }
+                if rty == Ty::Never {
+                    return Err(CompileError::new("the never type is only allowed for builtin exit", ret.span));
+                }
+                Ok(Ty::Fn(ptys, Box::new(rty)))
+            }
         }
     }
 
@@ -1491,6 +1615,10 @@ fn type_expr_shape(te: &TypeExpr, map: &HashMap<String, String>) -> String {
         TypeExprKind::Ptr(m, inner) => format!("*{}{}", if *m { "mut " } else { "const " }, type_expr_shape(inner, map)),
         TypeExprKind::Array(inner, len) => format!("[{}; {:?}]", type_expr_shape(inner, map), len.kind),
         TypeExprKind::Slice(inner) => format!("[{}]", type_expr_shape(inner, map)),
+        TypeExprKind::Fn { params, ret } => {
+            let ps: Vec<String> = params.iter().map(|p| type_expr_shape(p, map)).collect();
+            format!("fn({})->{}", ps.join(","), type_expr_shape(ret, map))
+        }
     }
 }
 
@@ -1568,6 +1696,11 @@ fn target_pattern(te: &TypeExpr, params: &[String], next_var: &mut usize, vars: 
             Box::new(target_pattern(inner, params, next_var, vars)),
             format!("{:?}", len.kind),
         ),
+        TypeExprKind::Fn { params: ps, ret } => {
+            let mut args: Vec<TargetPattern> = ps.iter().map(|p| target_pattern(p, params, next_var, vars)).collect();
+            args.push(target_pattern(ret, params, next_var, vars));
+            TargetPattern::Named("fn".to_string(), args)
+        }
     }
 }
 
@@ -1640,6 +1773,7 @@ fn is_task_scalar(ty: &Ty) -> bool {
 fn type_contains_ref(ty: &Ty) -> bool {
     match ty {
         Ty::Ref(_, _) => true,
+        Ty::Fn(_, _) | Ty::Closure(_) => false,
         Ty::Vec(t) | Ty::Array(t, _) | Ty::GpuBuf(t) | Ty::GpuShared(t) | Ty::Task(t) | Ty::Slice(t, _)
         | Ty::HashSet(t) | Ty::Deque(t) | Ty::Queue(t) | Ty::PriorityQueue(t) | Ty::LinkedList(t) => type_contains_ref(t),
         Ty::HashMap(k, v) => type_contains_ref(k) || type_contains_ref(v),
@@ -1703,7 +1837,9 @@ pub fn check_program(program: &Program) -> Result<CheckedProgram, CompileError> 
     c.check_kernels()?;
     c.register_toplevel()?;
     c.check_pending()?;
+    c.finalize_pending_closures()?;
     c.ensure_main()?;
+    c.run_borrow_checks()?;
     Ok(c.out)
 }
 
@@ -1739,6 +1875,11 @@ fn expr_max_id(e: &Expr, m: &mut NodeId) {
             expr_max_id(receiver, m);
             for a in args { expr_max_id(a, m); }
         }
+        ExprKind::CallValue { callee, args } => {
+            expr_max_id(callee, m);
+            for a in args { expr_max_id(a, m); }
+        }
+        ExprKind::Closure { body, .. } => block_max_id(body, m),
         ExprKind::StructLit { fields, .. } | ExprKind::EnumNamedLit { fields, .. } => {
             for (_, v) in fields { expr_max_id(v, m); }
         }

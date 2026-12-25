@@ -37,6 +37,8 @@ struct State {
     /// Reference bindings whose underlying loans must stay active through a
     /// borrowed match or a reference receiver's arguments and check.
     pinned: HashSet<BindingId>,
+    /// Outer bindings whose values were moved into the closure being checked.
+    owned_captures: HashSet<BindingId>,
 }
 
 impl State {
@@ -49,6 +51,7 @@ impl State {
             reserved_soft: HashSet::new(),
             reserved_hard: HashSet::new(),
             pinned: HashSet::new(),
+            owned_captures: HashSet::new(),
         }
     }
     fn push_scope(&mut self) {
@@ -177,7 +180,27 @@ impl<'a> Liveness<'a> {
                 }
             }
             ExprKind::Cast { expr, .. } => self.expr(expr, after),
-            ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } => {
+            ExprKind::Call { args, .. } => {
+                let mut live = after;
+                for arg in args.iter().rev() {
+                    live = self.expr(arg, live);
+                }
+                if let Some(cc) = self.prog.closure_calls.get(&e.id) {
+                    if let Some(b) = cc.callee_binding {
+                        live.insert(b);
+                    }
+                }
+                live
+            }
+            ExprKind::CallValue { callee, args } => {
+                let mut live = after;
+                for arg in args.iter().rev() {
+                    live = self.expr(arg, live);
+                }
+                self.expr(callee, live)
+            }
+            ExprKind::Closure { .. } => after,
+            ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } => {
                 let mut live = after;
                 for arg in args.iter().rev() {
                     live = self.expr(arg, live);
@@ -335,6 +358,23 @@ pub fn check_function(prog: &CheckedProgram, fn_idx: usize) -> Result<(), Compil
     Ok(())
 }
 
+pub fn check_closure(prog: &CheckedProgram, cid: usize) -> Result<(), CompileError> {
+    let info = &prog.closures[cid];
+    if !info.finalized {
+        return Ok(());
+    }
+    let (live_after, live_before) = Liveness::analyze(prog, &info.body);
+    let bc = BorrowChecker { prog, live_after, live_before };
+    let mut state = State::new();
+    for cap in &info.captures {
+        if cap.mode == CaptureMode::Move {
+            state.owned_captures.insert(cap.binding);
+        }
+    }
+    bc.check_block(&info.body, &mut state, true, &info.symbol)?;
+    Ok(())
+}
+
 struct ReceiverGuard {
     newly_reserved: Vec<(BindingId, bool)>,
     own_root: Option<BindingId>,
@@ -381,6 +421,51 @@ impl<'a> BorrowChecker<'a> {
                     .iter()
                     .any(|h| live.contains(h) || pinned.contains(h))
         });
+    }
+
+    fn arg_is_risky_callable(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Closure { .. } => match self.prog.expr_closure.get(&e.id) {
+                Some(cid) => !self.prog.closures[*cid as usize].escaping_safe,
+                None => false,
+            },
+            ExprKind::Var(_) => match self.local_of(e) {
+                Some(b) => {
+                    let info = &self.prog.bindings[b as usize];
+                    info.callable_borrow_risky
+                        || matches!(info.ty, Ty::Closure(cid) if !self.prog.closures[cid as usize].escaping_safe)
+                }
+                None => false,
+            },
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => self.arg_is_risky_callable(base),
+            ExprKind::Block(b) => b
+                .tail
+                .as_ref()
+                .map(|t| self.arg_is_risky_callable(t))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Loans owned by a closure argument moved into a method receiver (for
+    /// example `v.push(closure)`) must stay tied to the receiver binding so the
+    /// borrowed target cannot be dropped or mutated while the receiver lives.
+    fn transfer_arg_loans_to_receiver(&self, receiver: &Expr, arg: &Expr, loan_start: usize, state: &mut State) {
+        if !self.arg_is_risky_callable(arg) {
+            return;
+        }
+        let Some(rb) = self.place_root(receiver) else { return };
+        let arg_binding = self.local_of(arg);
+        for (idx, loan) in state.loans.iter_mut().enumerate() {
+            let from_arg_binding = arg_binding.map(|b| loan.holders.contains(&b)).unwrap_or(false);
+            let new_borrow_loan = idx >= loan_start && loan.holders.is_empty();
+            if from_arg_binding || new_borrow_loan {
+                if let Some(b) = arg_binding {
+                    loan.holders.remove(&b);
+                }
+                loan.holders.insert(rb);
+            }
+        }
     }
 
     fn simple_method_receiver(&self, e: &Expr) -> bool {
@@ -515,6 +600,41 @@ impl<'a> BorrowChecker<'a> {
     /// Attach a freshly created reference binding to its loans. Direct
     /// borrows create a new unheld loan; copying a shared reference adds the
     /// new binding as a holder, and moving an `&mut T` transfers the holder.
+    fn attach_closure_holder(&self, init: &Expr, bid: BindingId, loan_start: usize, state: &mut State) {
+        if let ExprKind::Closure { .. } = &init.kind {
+            if let Some(&cid) = self.prog.expr_closure.get(&init.id) {
+                let info = &self.prog.closures[cid as usize];
+                for loan in state.loans.iter_mut().skip(loan_start) {
+                    if loan.holders.is_empty() {
+                        loan.holders.insert(bid);
+                    }
+                }
+                for cap in &info.captures {
+                    let copy = self.is_copy(&cap.ty);
+                    for loan in state.loans.iter_mut() {
+                        if loan.holders.contains(&cap.binding) {
+                            if cap.mode == CaptureMode::Move && !copy {
+                                loan.holders.remove(&cap.binding);
+                                loan.holders.insert(bid);
+                            } else {
+                                loan.holders.insert(bid);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(src) = self.local_of(init) {
+            if !self.is_copy(&self.prog.bindings[bid as usize].ty) {
+                for loan in state.loans.iter_mut() {
+                    if loan.holders.contains(&src) {
+                        loan.holders.remove(&src);
+                        loan.holders.insert(bid);
+                    }
+                }
+            }
+        }
+    }
+
     fn attach_reference_holder(&self, init: &Expr, bid: BindingId, loan_start: usize, state: &mut State) {
         let binding_ty = self.prog.bindings[bid as usize].ty.clone();
         let direct_borrow = matches!(
@@ -575,7 +695,7 @@ impl<'a> BorrowChecker<'a> {
         if self.prog.bindings[b as usize].name == "main" {
             // no-op; keeps the branch below simple
         }
-        if !self.prog.bindings[b as usize].mutable {
+        if !self.prog.bindings[b as usize].mutable && !state.owned_captures.contains(&b) {
             // Reference-typed parameters are handled through their own path.
             if report {
                 return self.err(
@@ -687,6 +807,8 @@ impl<'a> BorrowChecker<'a> {
                     state.moved.remove(&bid);
                     if matches!(self.prog.bindings[bid as usize].ty, Ty::Ref(_, _)) {
                         self.attach_reference_holder(init, bid, loan_start, state);
+                    } else if matches!(self.prog.bindings[bid as usize].ty, Ty::Closure(_) | Ty::Fn(_, _)) {
+                        self.attach_closure_holder(init, bid, loan_start, state);
                     }
                 }
                 Ok(())
@@ -898,7 +1020,13 @@ impl<'a> BorrowChecker<'a> {
                         self.check_ref_arg(arg, pm, state, report, fn_name)?;
                     } else {
                         self.check_expr(arg, Mode::Value, state, report, fn_name)?;
-                        self.prune(state, arg.id);
+                        // A closure argument may run inside the callee, so its
+                        // capture loans must stay active while later arguments
+                        // are evaluated; otherwise a later argument could move,
+                        // mutate or drop the borrowed target before the call.
+                        if !self.arg_is_risky_callable(arg) {
+                            self.prune(state, arg.id);
+                        }
                     }
                 }
                 state.pop_scope();
@@ -1005,8 +1133,112 @@ impl<'a> BorrowChecker<'a> {
                     Ok(())
                 }
             },
+            CallKind::Closure => self.check_closure_call(e, None, args, state, report, fn_name),
             CallKind::Method(_) | CallKind::Gpu(_) | CallKind::Sched(_) => Ok(()), // handled through their own expression nodes
         }
+    }
+
+    fn check_closure_call(
+        &self,
+        e: &Expr,
+        callee: Option<&Expr>,
+        args: &[Expr],
+        state: &mut State,
+        report: bool,
+        fn_name: &str,
+    ) -> Result<(), CompileError> {
+        let Some(cc) = self.prog.closure_calls.get(&e.id).cloned() else {
+            for a in args {
+                self.check_expr(a, Mode::Value, state, report, fn_name)?;
+            }
+            return Ok(());
+        };
+        let span = callee.map(|c| c.span).unwrap_or(e.span);
+        state.push_scope();
+        let mut handled = false;
+        if let Some(bid) = cc.callee_binding {
+            handled = true;
+            if cc.once {
+                self.move_binding(bid, state, report, span)?;
+            } else if cc.needs_mut {
+                self.mutate_binding(bid, state, report, span)?;
+            } else {
+                self.read_binding(bid, state, report, span)?;
+            }
+        }
+        let callee_place = if handled { None } else { callee };
+        if let Some(cal) = callee_place {
+            // Lowering forms the callee place before the arguments run, so
+            // arguments must not move, mutate or drop that place's root. This
+            // mirrors method receiver protection for `(s.f)(...)` and `(v[i])(...)`.
+            let simple = self.simple_method_receiver(cal);
+            let mut guard = self.reserve_receiver(cal, simple, state);
+            for (i, a) in args.iter().enumerate() {
+                let pt = cc.params.get(i).cloned().unwrap_or(Ty::Unit);
+                if let Ty::Ref(_, pm) = pt {
+                    self.check_ref_arg(a, pm, state, report, fn_name)?;
+                } else {
+                    self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                }
+            }
+            self.before_receiver_check(state, &mut guard);
+            let mode = if cc.once { Mode::Value } else { Mode::NonMoving };
+            let res = self.check_expr(cal, mode, state, report, fn_name);
+            self.restore_own_reservation(state, &guard);
+            self.release_receiver_guard(state, &guard);
+            res?;
+        } else {
+            for (i, a) in args.iter().enumerate() {
+                let pt = cc.params.get(i).cloned().unwrap_or(Ty::Unit);
+                if let Ty::Ref(_, pm) = pt {
+                    self.check_ref_arg(a, pm, state, report, fn_name)?;
+                } else {
+                    self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                }
+            }
+        }
+        state.pop_scope();
+        Ok(())
+    }
+
+    fn check_closure_create(&self, e: &Expr, state: &mut State, report: bool) -> Result<(), CompileError> {
+        let Some(&cid) = self.prog.expr_closure.get(&e.id) else { return Ok(()) };
+        let info = self.prog.closures[cid as usize].clone();
+        for cap in &info.captures {
+            match cap.mode {
+                CaptureMode::SharedBorrow => {
+                    self.read_binding(cap.binding, state, report, e.span)?;
+                    state.loans.push(Loan {
+                        target: cap.binding,
+                        mutable: false,
+                        depth: state.scope_depth,
+                        holders: HashSet::new(),
+                        span: e.span,
+                    });
+                }
+                CaptureMode::MutableBorrow => {
+                    match &cap.ty {
+                        Ty::Ref(_, ref_mut) => self.exclusive_ref(cap.binding, *ref_mut, state, report, e.span)?,
+                        _ => self.mutate_binding(cap.binding, state, report, e.span)?,
+                    }
+                    state.loans.push(Loan {
+                        target: cap.binding,
+                        mutable: true,
+                        depth: state.scope_depth,
+                        holders: HashSet::new(),
+                        span: e.span,
+                    });
+                }
+                CaptureMode::Move => {
+                    if self.is_copy(&cap.ty) {
+                        self.read_binding(cap.binding, state, report, e.span)?;
+                    } else {
+                        self.move_binding(cap.binding, state, report, e.span)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_receiver(&self, recv: &Expr, access: Access, state: &mut State, report: bool, fn_name: &str) -> Result<(), CompileError> {
@@ -1057,7 +1289,9 @@ impl<'a> BorrowChecker<'a> {
                 if let Ty::Ref(_, pm) = pt {
                     self.check_ref_arg(a, pm, state, report, fn_name)?;
                 } else {
+                    let loan_start = state.loans.len();
                     self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                    self.transfer_arg_loans_to_receiver(receiver, a, loan_start, state);
                     if simple && access.is_some() {
                         self.prune(state, a.id);
                     }
@@ -1101,7 +1335,9 @@ impl<'a> BorrowChecker<'a> {
         let simple = self.simple_method_receiver(receiver);
         let mut guard = self.reserve_receiver(receiver, simple, state);
         for a in args {
+            let loan_start = state.loans.len();
             self.check_expr(a, Mode::Value, state, report, fn_name)?;
+            self.transfer_arg_loans_to_receiver(receiver, a, loan_start, state);
             if simple {
                 self.prune(state, a.id);
             }
@@ -1347,6 +1583,8 @@ impl<'a> BorrowChecker<'a> {
                 self.check_expr(expr, Mode::Value, state, report, fn_name)
             }
             ExprKind::Call { args, .. } => self.check_call(e, args, state, report, fn_name),
+            ExprKind::CallValue { callee, args } => self.check_closure_call(e, Some(callee), args, state, report, fn_name),
+            ExprKind::Closure { .. } => self.check_closure_create(e, state, report),
             ExprKind::MethodCall { receiver, args, .. } => self.check_method(e, receiver, args, state, report, fn_name),
             ExprKind::GpuCall { args, .. } => self.check_gpu(e, args, state, report, fn_name),
             ExprKind::SchedCall { args, .. } => self.check_sched(e, args, state, report, fn_name),

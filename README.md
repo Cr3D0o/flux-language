@@ -10,7 +10,7 @@ The compiler (`fluxc`) has its own:
 
 - lexer, parser, AST, and source spans
 - type checker with generic monomorphization and compile-time function evaluation
-- ownership, move, drop, and non-lexical-lifetime (NLL) borrow checker
+- ownership, move, drop, non-lexical-lifetime (NLL) borrow checker, and closures with borrowed, mutable and moved captures
 - typed SSA intermediate representation (IR)
 - optimizer passes (constant folding and algebraic simplification, SCCP, GVN/CSE, DCE with dead-phi cleanup, alias-conservative DSE, CFG simplification and branch threading, cast/peephole elimination, strength reduction, mem2reg, inlining, constant-argument function specialisation, dead-function removal, LICM, loop-versioning bounds-check elimination, IR verifier)
 - LLVM IR emitter for CPU code with deterministic extern ordering, internal/nounwind definitions, `allocsize` allocator attributes and target-native tuning with fallback
@@ -33,7 +33,8 @@ FLUX is **not** a wrapper around Rust, a Rust transpiler, or a modified Rust com
 | Modules and imports: inline and file modules, nested modules and namespaces, `use` imports (paths, aliases, groups, globs, `pub use` re-exports, `crate`/`self`/`super`), item/module/field/method `pub` visibility, multi-segment qualified calls and constructors, circular module/import diagnostics, module tests | Implemented and tested (CPU; `use` is module-scope only; qualified type annotations need a `use` import; named enum-variant fields do not enforce `pub` yet; GPU kernels inside modules are not verified) |
 | `comptime fn`, `const`, compile-time array lengths | Implemented and tested |
 | Ownership: move semantics, destructors for `Vec`/`String`/`GpuBuf` and Part 8 collections, drop flags, use-after-move errors | Implemented and tested |
-| Borrow checker: NLL loans released after the last live holder on each control-flow path, holder tracking for copied/moved references, loop fixed-point liveness, dangling-reference checks, double-mutable-borrow and mutate-while-borrowed errors | Implemented and tested; loans stay root-place granular |
+| Closures and callable types: closure literals with an optional `move` prefix, typed parameters and return types, `fn(T, ...) -> R` types, borrowed/mutable/move captures, type inference, closures as function arguments and return values, generic `<F>` monomorphization, 16-byte closure values with heap environments and generated drop helpers | Implemented and tested (CPU; closures are move-only; once closures, no nested closures, closures are rejected in GPU kernels, borrowed captures cannot escape) |
+| Borrow checker: NLL loans released after the last live holder on each control-flow path, holder tracking for copied/moved references and closures, loop fixed-point liveness, dangling-reference checks, double-mutable-borrow and mutate-while-borrowed errors | Implemented and tested; loans stay root-place granular |
 | Memory safety: bounds checks, division/remainder guards, shift-count guards, GPU host read/write bounds and allocation-overflow checks, raw pointers only via `unsafe` | Implemented and tested |
 | `unsafe { ... }`, `ptr_read`, `ptr_write`, `extern "C"` calls | Implemented and tested |
 | `spawn`/`join`, `cancel`, `threads()`, `shutdown_threads()`, `time_ns()` | Implemented and tested; fixed-capacity Chase-Lev work-stealing deques, global overflow queue, lock-free job state, striped join waiters, TLS job cache |
@@ -46,7 +47,7 @@ FLUX is **not** a wrapper around Rust, a Rust transpiler, or a modified Rust com
 | Automated profiling and performance intelligence (Part 9) | Opt-in CPU/GPU/memory/thread profiler (`fluxc profile`, `fluxc report`), evidence-backed recommendations, PGO (`--profile-use`), text/JSON reports and before/after comparisons; normal release builds contain no profiler object or instrumentation; see [docs/PROFILING.md](docs/PROFILING.md) |
 | Final audit, game-engine benchmarks and release tooling (Part 10) | `fluxc doctor`, help on stdout with exit 0, warning-free release build, stable-sort merge tail `memcpy`, `scripts/install.sh`, `Makefile`, game suite (particles, sprites, Metal sprite render vs native Metal), release docs/changelog; **308 PASS, 0 failures**; see [docs/AUDIT.md](docs/AUDIT.md) and [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md) |
 | Benchmarks against Rust, C, C++ and native Metal | Implemented; CPU, standard-library, concurrency, scheduler, profiling/PGO, game and GPU suites; results in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md) |
-| Closures, async/await, standard library file/network I/O and process arguments, debug info | **Not implemented** |
+| Async/await, standard library file/network I/O and process arguments, debug info | **Not implemented** |
 | Returning references, references in fields/enums/arrays/`Vec`, borrows escaping blocks | **Not implemented** (rejected with diagnostics) |
 | GPU `f64`, atomics, textures, kernel helper calls, automatic kernel fusion, MSL compiler CLI | **Not implemented** (`f64` is rejected because Metal does not support `double`; explicit `gpu.launch_threads`, threadgroup memory, barriers and subgroup operations are supported). CUDA/HIP backends exist but are **unverified on hardware**; Vulkan is verified only through MoltenVK translation (see [docs/GPU.md](docs/GPU.md)) |
 | Bounds-check elimination | Implemented for innermost loops whose index range fits a stable length: a preheader guard selects a check-free fast loop, and the original checked loop stays as the fallback; general range analysis is still limited |
@@ -82,7 +83,7 @@ fluxc version
 Run the tests and benchmarks:
 
 ```sh
-cargo test --release        # 3 Rust optimizer unit tests (signed zero, stale phi, verifier)
+cargo test --release        # Rust optimizer, profiler and analysis unit tests
 python3 tests/run.py        # examples, opt0/1/2/3 differentials, optimizer regressions, SIMD codegen, cache, runtime and compile-fail tests
 python3 benchmarks/run.py   # builds and times FLUX, Rust, C, C++ CPU versions
 python3 benchmarks/concurrency/run.py --rebuild  # Part 4 concurrency suite: FLUX, C, C++, Rust

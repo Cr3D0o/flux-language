@@ -1283,7 +1283,7 @@ fn inline_into_pgo(
                         map.insert(old, Operand::Val(nv));
                         *dst = nv;
                     }
-                    Inst::Call { dst: Some(d), .. } => {
+                    Inst::Call { dst: Some(d), .. } | Inst::CallIndirect { dst: Some(d), .. } => {
                         let old = *d;
                         let nv = next_val;
                         next_val += 1;
@@ -1969,7 +1969,7 @@ fn set_inst_def(inst: &mut Inst, v: Val) {
         | Inst::Addr { dst, .. }
         | Inst::AddrIndex { dst, .. }
         | Inst::Phi { dst, .. } => *dst = v,
-        Inst::Call { dst: Some(d), .. } => *d = v,
+        Inst::Call { dst: Some(d), .. } | Inst::CallIndirect { dst: Some(d), .. } => *d = v,
         _ => {}
     }
 }
@@ -2585,7 +2585,7 @@ pub fn dse(func: &mut IrFunction) -> u64 {
                     });
                     pending.push((ii, new_span, ptr.clone(), *ty));
                 }
-                Inst::Call { .. } => {
+                Inst::Call { .. } | Inst::CallIndirect { .. } => {
                     pending.retain(|(_, sp, _, _)| {
                         if let Some((root, _, _)) = sp {
                             *non_escape.entry(*root).or_insert_with(|| alloca_is_non_escaping(func, *root))
@@ -3022,6 +3022,12 @@ fn scan_inst_refs(inst: &Inst, out: &mut Vec<String>) {
                 scan_operand_ref(a, out);
             }
         }
+        Inst::CallIndirect { callee, args, .. } => {
+            scan_operand_ref(callee, out);
+            for a in args {
+                scan_operand_ref(a, out);
+            }
+        }
         Inst::Memcpy { dst, src, .. } => {
             scan_operand_ref(dst, out);
             scan_operand_ref(src, out);
@@ -3137,6 +3143,15 @@ pub fn check_module(module: &IrModule) -> Result<(), String> {
                         seen_non_phi = true;
                         if !known.contains(callee.as_str()) {
                             return Err(format!("function '{}': call to undeclared function '{}'", f.name, callee));
+                        }
+                    }
+                    Inst::CallIndirect { args, arg_tys, .. } => {
+                        seen_non_phi = true;
+                        if args.len() != arg_tys.len() {
+                            return Err(format!(
+                                "function '{}': indirect call in block {} has {} argument(s) but {} type(s)",
+                                f.name, b.id, args.len(), arg_tys.len()
+                            ));
                         }
                     }
                     _ => seen_non_phi = true,

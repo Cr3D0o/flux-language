@@ -91,6 +91,14 @@ pub fn lower_program(checked: &CheckedProgram, gpu: GpuProgram) -> Result<IrModu
             module.functions.push(f);
         }
     }
+    for cid in 0..checked.closures.len() {
+        if checked.closures[cid].finalized {
+            let f = lower_closure_function(checked, cid, &mut module, &mut outlines)?;
+            module.functions.push(f);
+            let d = lower_closure_drop(checked, cid, &mut module)?;
+            module.functions.push(d);
+        }
+    }
     let mut cursor = 0usize;
     while cursor < outlines.len() {
         let spec = outlines[cursor].clone();
@@ -134,6 +142,7 @@ struct FnLower<'a> {
     blocks: Vec<IrBlock>,
     cur: Option<BlockId>,
     allocas: Vec<Inst>,
+    flag_slots: Vec<Val>,
     cleanup_scopes: Vec<Vec<Cleanup>>,
     binding_locs: HashMap<BindingId, BindingLoc>,
     loop_stack: Vec<LoopCtx>,
@@ -154,6 +163,7 @@ impl<'a> FnLower<'a> {
             blocks,
             cur: Some(0),
             allocas: Vec::new(),
+            flag_slots: Vec::new(),
             cleanup_scopes: Vec::new(),
             binding_locs: HashMap::new(),
             loop_stack: Vec::new(),
@@ -197,6 +207,10 @@ impl<'a> FnLower<'a> {
 
     fn new_flag(&mut self, initial: i64) -> Val {
         let slot = self.new_alloca(8, 8, Some(IrTy::I64));
+        // Zero the flag at function entry so cleanup entries registered in one
+        // branch never read an uninitialized flag on another path. The store
+        // here keeps the existing initialization point (important in loops).
+        self.flag_slots.push(slot);
         self.store(Operand::Val(slot), Operand::int(initial as i128), IrTy::I64);
         slot
     }
@@ -470,6 +484,28 @@ impl<'a> FnLower<'a> {
                 self.store_i64(ptr, 8, Operand::int(0));
                 self.store_i64(ptr, 16, Operand::int(0));
             }
+            Ty::Fn(_, _) | Ty::Closure(_) => {
+                let envp = self.addr(ptr, 8);
+                let env = self.load(Operand::Val(envp), IrTy::Ptr);
+                let not_null = self.cmp(CmpOp::Ne, Operand::Val(env), Operand::Const(Const::Null), IrTy::Ptr);
+                let drop_bb = self.new_block();
+                let cont_bb = self.new_block();
+                self.terminate(Term::CondBr { cond: not_null, t: drop_bb, f: cont_bb });
+                self.switch(drop_bb);
+                let dropfn = self.load(Operand::Val(env), IrTy::Ptr);
+                self.emit(Inst::CallIndirect {
+                    dst: None,
+                    callee: Operand::Val(dropfn),
+                    args: vec![Operand::Val(env)],
+                    arg_tys: vec![IrTy::Ptr],
+                    ret: IrTy::Unit,
+                });
+                self.store(Operand::Val(envp), Operand::Const(Const::Null), IrTy::Ptr);
+                if self.cur.is_some() {
+                    self.terminate(Term::Br(cont_bb));
+                }
+                self.switch(cont_bb);
+            }
             Ty::Array(elem, n) => {
                 if *n > 0 && needs_drop(elem, &self.checked.structs, &self.checked.enums) {
                     let esz = size_of(elem, &self.checked.structs, &self.checked.enums);
@@ -598,9 +634,18 @@ impl<'a> FnLower<'a> {
 
     fn finish(mut self) -> IrFunction {
         let allocas = std::mem::take(&mut self.allocas);
+        let n_allocas = allocas.len();
         self.blocks[0].insts.splice(0..0, allocas);
-        // Drop allocas that were appended while lowering but are still in the
-        // entry vector only; blocks[0] now owns them.
+        let zero_inits: Vec<Inst> = self
+            .flag_slots
+            .iter()
+            .map(|&slot| Inst::Store {
+                ptr: Operand::Val(slot),
+                val: Operand::int(0),
+                ty: IrTy::I64,
+            })
+            .collect();
+        self.blocks[0].insts.splice(n_allocas..n_allocas, zero_inits);
         IrFunction { name: self.name, params: Vec::new(), ret: IrTy::Unit, blocks: self.blocks, entry: 0 }
     }
 
@@ -958,6 +1003,8 @@ impl<'a> FnLower<'a> {
             }
             ExprKind::Cast { expr, .. } => self.lower_cast(expr, &ty),
             ExprKind::Call { name, args, .. } => self.lower_call(e, name, args),
+            ExprKind::CallValue { callee, args } => self.lower_closure_call(e, Some(callee), args),
+            ExprKind::Closure { .. } => self.lower_closure_expr(e),
             ExprKind::MethodCall { receiver, args, .. } => self.lower_method(e, receiver, args),
             ExprKind::GpuCall { args, .. } => self.lower_gpu(e, args),
             ExprKind::SchedCall { args, .. } => self.lower_sched(e, args),
@@ -1937,9 +1984,138 @@ impl<'a> FnLower<'a> {
                     Ok(Value::Scalar(Operand::Val(dst.unwrap()), ret_ir))
                 }
             }
+            CallKind::Closure => self.lower_closure_call(e, None, args),
             CallKind::Builtin(b) => self.lower_builtin(e, b, args, info.ret),
             CallKind::Method(_) | CallKind::Gpu(_) | CallKind::Sched(_) => Err(CompileError::new(format!("internal error: unexpected call kind for '{name}'"), e.span)),
         }
+    }
+
+    fn lower_closure_call(&mut self, e: &Expr, callee_expr: Option<&Expr>, args: &[Expr]) -> Result<Value, CompileError> {
+        let cc = self.checked.closure_calls.get(&e.id).cloned()
+            .ok_or_else(|| CompileError::new("internal error: missing closure call info", e.span))?;
+        let ret_ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(cc.ret.clone());
+        let (cp, callee_ty) = if let Some(cal) = callee_expr {
+            let v = self.lower_value(cal)?;
+            let p = Self::as_place(v)?;
+            let ty = self.checked.expr_ty.get(&cal.id).cloned().unwrap_or(cc.callee_expr_type.clone());
+            (p, ty)
+        } else {
+            let bid = cc.callee_binding.ok_or_else(|| CompileError::new("internal error: closure call has no local callee", e.span))?;
+            let loc = self.binding_locs.get(&bid).cloned()
+                .ok_or_else(|| CompileError::new("internal error: missing closure callee slot", e.span))?;
+            let ty = loc.ty.clone();
+            let owner = if needs_drop(&ty, &self.checked.structs, &self.checked.enums) { Owner::Binding(bid) } else { Owner::None };
+            (Place { ptr: loc.ptr, ty: ty.clone(), owner }, ty)
+        };
+        let mut arg_vals = Vec::new();
+        for a in args {
+            arg_vals.push(self.lower_value(a)?);
+        }
+        if self.cur.is_none() {
+            return Ok(Value::Unit);
+        }
+        let mut call_args: Vec<Operand> = Vec::new();
+        let mut call_arg_tys: Vec<IrTy> = Vec::new();
+        let sret_place = if is_aggregate(&ret_ty) {
+            let p = self.make_temp(&ret_ty);
+            call_args.push(Operand::Val(p.ptr));
+            call_arg_tys.push(IrTy::Ptr);
+            Some(p)
+        } else {
+            None
+        };
+        let envp = self.addr(cp.ptr, 8);
+        let env = self.load(Operand::Val(envp), IrTy::Ptr);
+        call_args.push(Operand::Val(env));
+        call_arg_tys.push(IrTy::Ptr);
+        for (i, v) in arg_vals.into_iter().enumerate() {
+            let pty = cc.params.get(i).cloned().unwrap_or(Ty::Unit);
+            if is_aggregate(&pty) {
+                let p = Self::as_place(v)?;
+                let sz = size_of(&pty, &self.checked.structs, &self.checked.enums);
+                let al = align_of(&pty, &self.checked.structs, &self.checked.enums);
+                if self.cur.is_none() {
+                    return Ok(Value::Unit);
+                }
+                let slot = self.new_alloca(sz.max(1), al.max(1), None);
+                if sz > 0 {
+                    self.memcpy(slot, p.ptr, sz);
+                }
+                self.kill_place(&p);
+                call_args.push(Operand::Val(slot));
+                call_arg_tys.push(IrTy::Ptr);
+            } else {
+                let (op, _) = Self::as_scalar(v)?;
+                let irty = ir_scalar_ty(&pty).unwrap_or(IrTy::I64);
+                call_args.push(op);
+                call_arg_tys.push(irty);
+            }
+        }
+        let code = self.load(Operand::Val(cp.ptr), IrTy::Ptr);
+        let ret_ir = if is_aggregate(&ret_ty) || ret_ty == Ty::Unit { IrTy::Unit } else { ir_scalar_ty(&ret_ty).unwrap_or(IrTy::Unit) };
+        let dst = if ret_ir == IrTy::Unit { None } else { Some(self.fresh()) };
+        self.emit(Inst::CallIndirect { dst, callee: Operand::Val(code), args: call_args, arg_tys: call_arg_tys, ret: ret_ir });
+        if cc.once {
+            self.kill_place(&cp);
+            self.emit_drop_value(cp.ptr, &callee_ty);
+        }
+        if let Some(p) = sret_place {
+            Ok(Value::Place(p))
+        } else if ret_ir == IrTy::Unit {
+            Ok(Value::Unit)
+        } else {
+            Ok(Value::Scalar(Operand::Val(dst.unwrap()), ret_ir))
+        }
+    }
+
+    fn lower_closure_expr(&mut self, e: &Expr) -> Result<Value, CompileError> {
+        let cid = *self.checked.expr_closure.get(&e.id)
+            .ok_or_else(|| CompileError::new("internal error: missing closure info", e.span))?;
+        let info = self.checked.closures[cid as usize].clone();
+        let env = self.extern_call(
+            "__flux_alloc",
+            vec![IrTy::I64, IrTy::I64],
+            IrTy::Ptr,
+            vec![Operand::int(info.env_size as i128), Operand::int(info.env_align as i128)],
+            IrTy::Ptr,
+        ).ok_or_else(|| CompileError::new("internal lowering error: allocation failed", e.span))?;
+        self.store(
+            Operand::Val(env),
+            Operand::Const(Const::FuncPtr(format!("flux_closure_drop_{cid}"))),
+            IrTy::Ptr,
+        );
+        for (idx, cap) in info.captures.iter().enumerate() {
+            let src = self.binding_locs.get(&cap.binding).cloned()
+                .ok_or_else(|| CompileError::new(format!("internal lowering error: missing capture slot '{}'", cap.name), e.span))?;
+            let dst = self.addr(env, info.env_offsets[idx]);
+            match cap.mode {
+                CaptureMode::Move => {
+                    let sz = size_of(&cap.ty, &self.checked.structs, &self.checked.enums);
+                    if sz > 0 {
+                        self.memcpy(dst, src.ptr, sz);
+                    }
+                    if !is_copy_ty(&cap.ty, &self.checked.structs, &self.checked.enums) {
+                        if let Some(flag) = src.flag {
+                            self.store(Operand::Val(flag), Operand::int(0), IrTy::I64);
+                        }
+                    }
+                }
+                CaptureMode::SharedBorrow | CaptureMode::MutableBorrow => {
+                    self.store(Operand::Val(dst), Operand::Val(src.ptr), IrTy::Ptr);
+                }
+            }
+        }
+        for roff in &info.flag_offsets {
+            if let Some(off) = roff {
+                self.store_i64(env, *off, Operand::int(1));
+            }
+        }
+        let ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(Ty::Closure(cid));
+        let p = self.make_temp(&ty);
+        self.store(Operand::Val(p.ptr), Operand::Const(Const::FuncPtr(info.symbol.clone())), IrTy::Ptr);
+        let ep = self.addr(p.ptr, 8);
+        self.store(Operand::Val(ep), Operand::Val(env), IrTy::Ptr);
+        Ok(Value::Place(p))
     }
 
     fn lower_user_method(&mut self, e: &Expr, receiver: &Expr, args: &[Expr], target: &str, ret_ty: &Ty) -> Result<Value, CompileError> {
@@ -3820,6 +3996,119 @@ fn lower_function(checked: &CheckedProgram, fn_idx: usize, module: &mut IrModule
     let mut func = fl.finish();
     func.params = params;
     func.ret = if is_aggregate(&inst.ret) || inst.ret == Ty::Unit { IrTy::Unit } else { ir_scalar_ty(&inst.ret).unwrap_or(IrTy::Unit) };
+    Ok(func)
+}
+
+fn lower_closure_function(
+    checked: &CheckedProgram,
+    cid: usize,
+    module: &mut IrModule,
+    outlines: &mut Vec<PendingOutline>,
+) -> Result<IrFunction, CompileError> {
+    let info = checked.closures[cid].clone();
+    let mut fl = FnLower::new(checked, module, outlines, info.symbol.clone(), info.ret.clone(), false);
+    let mut params = Vec::new();
+    if is_aggregate(&info.ret) {
+        let v = fl.fresh();
+        params.push(IrParam { name: "sret".into(), ty: IrTy::Ptr, val: v });
+        fl.sret = Some(v);
+    }
+    let env = fl.fresh();
+    params.push(IrParam { name: "env".into(), ty: IrTy::Ptr, val: env });
+    fl.cleanup_scopes.push(Vec::new());
+    for (i, ((pname, pty), bid)) in info.params.iter().zip(info.param_bindings.iter()).enumerate() {
+        if is_aggregate(pty) {
+            let v = fl.fresh();
+            params.push(IrParam { name: format!("p{i}_{pname}"), ty: IrTy::Ptr, val: v });
+            let flag = if needs_drop(pty, &checked.structs, &checked.enums) { Some(fl.new_flag(1)) } else { None };
+            fl.binding_locs.insert(*bid, BindingLoc { ptr: v, ty: pty.clone(), flag, mutable: true });
+            if let Some(fg) = flag {
+                fl.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr: v, ty: pty.clone(), flag: fg });
+            }
+        } else {
+            let irty = ir_scalar_ty(pty).ok_or_else(|| CompileError::new("internal error: bad closure parameter type", info.span))?;
+            let v = fl.fresh();
+            params.push(IrParam { name: format!("p{i}_{pname}"), ty: irty, val: v });
+            let (sz, al) = scalar_size_align(pty);
+            let slot = fl.new_alloca(sz, al, Some(irty));
+            fl.store(Operand::Val(slot), Operand::Val(v), irty);
+            fl.binding_locs.insert(*bid, BindingLoc { ptr: slot, ty: pty.clone(), flag: None, mutable: true });
+        }
+    }
+    for (idx, cap) in info.captures.iter().enumerate() {
+        let off = info.env_offsets[idx];
+        match cap.mode {
+            CaptureMode::Move => {
+                let ptr = fl.addr(env, off);
+                let flag = info.flag_offsets[idx].map(|fo| fl.addr(env, fo));
+                fl.binding_locs.insert(cap.binding, BindingLoc { ptr, ty: cap.ty.clone(), flag, mutable: true });
+            }
+            CaptureMode::SharedBorrow | CaptureMode::MutableBorrow => {
+                let slot = fl.addr(env, off);
+                let ptr = fl.load(Operand::Val(slot), IrTy::Ptr);
+                fl.binding_locs.insert(cap.binding, BindingLoc { ptr, ty: cap.ty.clone(), flag: None, mutable: true });
+            }
+        }
+    }
+    fl.cleanup_scopes.push(Vec::new());
+    for stmt in &info.body.stmts {
+        if fl.cur.is_none() {
+            break;
+        }
+        fl.lower_stmt(stmt)?;
+    }
+    if fl.cur.is_some() {
+        if let Some(tail) = &info.body.tail {
+            fl.lower_return(Some(tail))?;
+        } else if info.ret == Ty::Unit {
+            fl.emit_cleanup_until(0);
+            fl.terminate(Term::Return(None));
+        } else {
+            return Err(CompileError::new("internal lowering error: closure body has no value", info.span));
+        }
+    }
+    let mut func = fl.finish();
+    func.params = params;
+    func.ret = if is_aggregate(&info.ret) || info.ret == Ty::Unit { IrTy::Unit } else { ir_scalar_ty(&info.ret).unwrap_or(IrTy::Unit) };
+    Ok(func)
+}
+
+fn lower_closure_drop(checked: &CheckedProgram, cid: usize, module: &mut IrModule) -> Result<IrFunction, CompileError> {
+    let info = checked.closures[cid].clone();
+    let name = format!("flux_closure_drop_{cid}");
+    let mut outlines = Vec::new();
+    let mut fl = FnLower::new(checked, module, &mut outlines, name, Ty::Unit, false);
+    let env = fl.fresh();
+    let params = vec![IrParam { name: "env".into(), ty: IrTy::Ptr, val: env }];
+    fl.cleanup_scopes.push(Vec::new());
+    for (idx, cap) in info.captures.iter().enumerate() {
+        if cap.mode != CaptureMode::Move {
+            continue;
+        }
+        if let Some(off) = info.flag_offsets[idx] {
+            let fp = fl.addr(env, off);
+            let fv = fl.load(Operand::Val(fp), IrTy::I64);
+            let cond = fl.cmp(CmpOp::Ne, Operand::Val(fv), Operand::int(0), IrTy::I64);
+            let drop_bb = fl.new_block();
+            let cont_bb = fl.new_block();
+            fl.terminate(Term::CondBr { cond, t: drop_bb, f: cont_bb });
+            fl.switch(drop_bb);
+            fl.store(Operand::Val(fp), Operand::int(0), IrTy::I64);
+            let cp = fl.addr(env, info.env_offsets[idx]);
+            fl.emit_drop_value(cp, &cap.ty);
+            if fl.cur.is_some() {
+                fl.terminate(Term::Br(cont_bb));
+            }
+            fl.switch(cont_bb);
+        }
+    }
+    if fl.cur.is_some() {
+        fl.extern_call("__flux_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(env)], IrTy::Unit);
+        fl.terminate(Term::Return(None));
+    }
+    let mut func = fl.finish();
+    func.params = params;
+    func.ret = IrTy::Unit;
     Ok(func)
 }
 

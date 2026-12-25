@@ -202,6 +202,24 @@ impl Ctx {
                     }
                 }
             }
+            Inst::CallIndirect { dst, callee, args, arg_tys, ret } => {
+                let mut parts = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    let t = arg_tys.get(i).copied().unwrap_or(IrTy::I64);
+                    parts.push(format!("{} {}", ty_name(t), op(a, t)));
+                }
+                let argstr = parts.join(", ");
+                let callee_s = op(callee, IrTy::Ptr);
+                let call = format!("call {} {}({})", ty_name(*ret), callee_s, argstr);
+                match dst {
+                    Some(d) => {
+                        let _ = writeln!(o, "  %v{} = {}", d, call);
+                    }
+                    None => {
+                        let _ = writeln!(o, "  {}", call);
+                    }
+                }
+            }
             Inst::Memcpy { dst, src, size } => {
                 let _ = writeln!(
                     o,

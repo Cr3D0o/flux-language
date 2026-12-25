@@ -156,6 +156,8 @@ fn walk_expr<'a, V: AstVisitor<'a> + ?Sized>(v: &mut V, e: &'a Expr) -> bool {
         | ExprKind::EnumTupleLit { args, .. } => {
             walk_exprs(v, args)
         }
+        ExprKind::CallValue { callee, args } => walk_expr(v, callee) && walk_exprs(v, args),
+        ExprKind::Closure { body, .. } => walk_block(v, body),
         ExprKind::EnumPath { .. } => true,
         ExprKind::EnumNamedLit { fields, .. } => fields.iter().all(|(_, f)| walk_expr(v, f)),
         ExprKind::Match { scrutinee, arms } => {
@@ -238,7 +240,8 @@ fn hoist_node(kind: &ExprKind) -> HoistNode {
         | ExprKind::EnumPath { .. }
         | ExprKind::EnumTupleLit { .. }
         | ExprKind::EnumNamedLit { .. }
-        | ExprKind::Match { .. } => HoistNode::Skip,
+        | ExprKind::Match { .. }
+        | ExprKind::Closure { .. } => HoistNode::Skip,
         ExprKind::Int(_, _)
         | ExprKind::Float(_, _)
         | ExprKind::Bool(_)
@@ -249,6 +252,7 @@ fn hoist_node(kind: &ExprKind) -> HoistNode {
         | ExprKind::Assign { .. }
         | ExprKind::Cast { .. }
         | ExprKind::Call { .. }
+        | ExprKind::CallValue { .. }
         | ExprKind::MethodCall { .. }
         | ExprKind::GpuCall { .. }
         | ExprKind::SchedCall { .. }
@@ -587,6 +591,8 @@ impl<'a> Msl<'a> {
             ExprKind::Str(_)
             | ExprKind::Assign { .. }
             | ExprKind::Call { .. }
+            | ExprKind::CallValue { .. }
+            | ExprKind::Closure { .. }
             | ExprKind::SchedCall { .. }
             | ExprKind::Field { .. }
             | ExprKind::Index { .. }
@@ -675,6 +681,8 @@ impl<'a> Msl<'a> {
             | ExprKind::Assign { .. }
             | ExprKind::Cast { .. }
             | ExprKind::Call { .. }
+            | ExprKind::CallValue { .. }
+            | ExprKind::Closure { .. }
             | ExprKind::MethodCall { .. }
             | ExprKind::SchedCall { .. }
             | ExprKind::Field { .. }
@@ -1906,6 +1914,8 @@ impl<'p> NarrowCheck<'p> {
             | ExprKind::Return(_)
             | ExprKind::Break
             | ExprKind::Continue
+            | ExprKind::CallValue { .. }
+            | ExprKind::Closure { .. }
             | ExprKind::Spawn(_) => Err(()),
         }
     }

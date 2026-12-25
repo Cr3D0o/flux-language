@@ -402,6 +402,16 @@ impl Parser {
 
     fn type_expr(&mut self) -> Result<TypeExpr, CompileError> {
         let span = self.span();
+        if self.at(&TokenKind::Fn) {
+            self.bump();
+            return self.fn_type_after_name(span);
+        }
+        if matches!(self.peek(), TokenKind::Ident(n) if matches!(n.as_str(), "Fn" | "FnMut" | "FnOnce"))
+            && matches!(self.peek_at(1), TokenKind::LParen)
+        {
+            self.bump();
+            return self.fn_type_after_name(span);
+        }
         if self.eat(&TokenKind::Amp) {
             let mutable = self.eat(&TokenKind::Mut);
             let inner = self.type_expr()?;
@@ -447,6 +457,24 @@ impl Parser {
             }
         }
         Ok(TypeExpr { kind: TypeExprKind::Named(name, args), span })
+    }
+
+    fn fn_type_after_name(&mut self, span: Span) -> Result<TypeExpr, CompileError> {
+        self.expect(&TokenKind::LParen, "'(' after fn type")?;
+        let mut params = Vec::new();
+        while !self.at(&TokenKind::RParen) {
+            params.push(self.type_expr()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "')' after fn type parameters")?;
+        let ret = if self.eat(&TokenKind::Arrow) {
+            self.type_expr()?
+        } else {
+            TypeExpr { kind: TypeExprKind::Named("unit".to_string(), vec![]), span }
+        };
+        Ok(TypeExpr { kind: TypeExprKind::Fn { params, ret: Box::new(ret) }, span })
     }
 
     fn eat_gt(&mut self) -> bool {
@@ -656,7 +684,12 @@ impl Parser {
     fn postfix_expr(&mut self) -> Result<Expr, CompileError> {
         let mut expr = self.primary_expr()?;
         loop {
-            if self.eat(&TokenKind::Dot) {
+            if self.at(&TokenKind::LParen) {
+                let span = expr.span;
+                self.bump();
+                let args = self.call_args_after_lparen()?;
+                expr = Expr::new(self.fresh_id(), ExprKind::CallValue { callee: Box::new(expr), args }, span);
+            } else if self.eat(&TokenKind::Dot) {
                 let span = expr.span;
                 let name = self.ident()?;
                 let type_args = self.type_args_turbofish()?;
@@ -737,6 +770,10 @@ impl Parser {
                 Ok(Expr::new(self.fresh_id(), ExprKind::Str(s), span))
             }
             TokenKind::Ident(name) => {
+                if name == "move" && matches!(self.peek_at(1), TokenKind::Pipe | TokenKind::OrOr) {
+                    self.bump();
+                    return self.closure_expr(true, span);
+                }
                 self.bump();
                 let mut segments = vec![name];
                 let mut type_args = Vec::new();
@@ -876,8 +913,41 @@ impl Parser {
                 let e = self.unary_expr()?;
                 Ok(Expr::new(self.fresh_id(), ExprKind::Spawn(Box::new(e)), span))
             }
+            TokenKind::Pipe | TokenKind::OrOr => self.closure_expr(false, span),
             other => self.err(format!("expected expression, found {other:?}")),
         }
+    }
+
+    fn closure_expr(&mut self, is_move: bool, span: Span) -> Result<Expr, CompileError> {
+        let mut params = Vec::new();
+        if self.eat(&TokenKind::OrOr) {
+            // Empty parameter list.
+        } else {
+            self.expect(&TokenKind::Pipe, "'|'")?;
+            while !self.at(&TokenKind::Pipe) {
+                let pspan = self.span();
+                let name = self.ident()?;
+                let ty = if self.eat(&TokenKind::Colon) { Some(self.type_expr()?) } else { None };
+                params.push(ClosureParam { name, ty, span: pspan });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::Pipe, "'|' after closure parameters")?;
+        }
+        let ret = if self.eat(&TokenKind::Arrow) { Some(self.type_expr()?) } else { None };
+        let body = if self.at(&TokenKind::LBrace) {
+            self.block()?
+        } else {
+            let bspan = self.span();
+            let tail = self.expr()?;
+            Block { stmts: Vec::new(), tail: Some(Box::new(tail)), span: bspan }
+        };
+        Ok(Expr::new(
+            self.fresh_id(),
+            ExprKind::Closure { is_move, params, ret, body },
+            span,
+        ))
     }
 
     fn enum_variant_expr(&mut self, enum_name: String, mut type_args: Vec<TypeExpr>, variant: String, span: Span) -> Result<Expr, CompileError> {

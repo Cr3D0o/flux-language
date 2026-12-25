@@ -225,6 +225,7 @@ def main():
         ("language_modules/main.flux", "12\n36\n7\n42\n36\n2\n15\n2\n22\n1\n5\n4\n6"),
         ("language_module_visibility/main.flux", "3\n9\n7\n107\n12\n1019\n18\n36\n2"),
         ("language_nll.flux", "2\n20\n5\n8\n13\n12\n13\n6\n6\n0\n8\n6\n5\n9\n4\n3\n5\n5\n2\n6\n2\n2\n2\n3\n42\n2\n2\n7"),
+        ("language_closures.flux", "25\n5\n11\n11\n27\n5\n12\n-1\n21\n22\n9\n123\n8\n10\n47\n30\n3\n2\n16\n5\n30\n6\n2"),
         ("nested_spawn.flux", "42"),
         ("repeated_spawn.flux", "40000"),
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),
@@ -417,6 +418,18 @@ def main():
                     print("  rc:", rl.returncode, text[-800:])
             else:
                 print("SKIP stdlib runtime ownership leak check (build failed)")
+            clos_exe = td / "language_closures"
+            bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "language_closures.flux"), "-o", str(clos_exe)])
+            if bb.returncode == 0 and clos_exe.exists():
+                rl = run(["leaks", "--atExit", "--", str(clos_exe)])
+                text = rl.stdout + rl.stderr
+                ok = "0 leaks for 0 total leaked bytes" in text
+                print(f"{'PASS' if ok else 'FAIL'} closure runtime ownership leak check (leaks)")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rl.returncode, text[-800:])
+            else:
+                print("SKIP closure runtime ownership leak check (build failed)")
     for name, msg in (
         ("par_bounds_fail.flux", "bounds check failed"),
         ("par_matmul_len_fail.flux", "parallel matrix length mismatch"),
@@ -1516,9 +1529,33 @@ def main():
         "bad_nll_index_receiver_arg_mut.flux": "cannot mutate 'v' while it is borrowed",
         "bad_nll_continue_borrow_live.flux": "cannot mutate 'x' while it is borrowed",
     }
+    closure_messages = {
+        "bad_closure_call_once_twice.flux": "use of moved value 'f'",
+        "bad_closure_use_after_move_capture.flux": "use of moved value 's'",
+        "bad_closure_mut_immutable.flux": "closure mutates captured variable 'x', but 'x' is not declared mutable",
+        "bad_closure_mut_call_immutable_binding.flux": "cannot call closure 'f' because it mutates captured variables",
+        "bad_closure_escape_borrow.flux": "cannot return a closure that borrows local variables",
+        "bad_closure_escape_through_call.flux": "cannot use a closure that borrows local variables in a call that returns a value which may hold callables",
+        "bad_closure_erased_once.flux": "cannot use a closure that moves a captured value as a plain function value",
+        "bad_closure_borrow_conflict.flux": "cannot mutate 'x' while it is borrowed",
+        "bad_closure_nested.flux": "nested closures are not supported yet",
+        "bad_closure_gpu.flux": "this expression is not supported inside a gpu function yet",
+        "bad_closure_store_borrow_vec.flux": "reference would outlive the value it borrows",
+        "bad_closure_param_infer.flux": "cannot infer the type of closure parameter 'x'",
+        "bad_closure_wrong_arg_type.flux": "expected i64 but found expression of type bool",
+        "bad_closure_wrong_arity.flux": "closure takes 1 argument(s) but 2 were supplied",
+        "bad_closure_arg_order.flux": "cannot move 'v' because it is borrowed",
+        "bad_closure_arg_order_generic.flux": "cannot move 'v' because it is borrowed",
+        "bad_closure_callee_field_arg.flux": "cannot move 'h' because it is borrowed",
+        "bad_closure_callee_index_arg.flux": "cannot move 'calls' because it is borrowed",
+        "bad_closure_escape_block.flux": "cannot let a closure that borrows local variables escape a block",
+        "bad_closure_escape_match.flux": "cannot let a closure that borrows local variables escape a block",
+        "bad_closure_escape_if.flux": "cannot let a closure that borrows local variables escape a block",
+        "bad_closure_erase_mut.flux": "cannot use a closure that mutates captured variables as a plain function value",
+    }
     for path in sorted((ROOT / "tests" / "compile_fail").glob("*.flux")):
         r = run([str(FLUXC), "check", str(path)])
-        expected_msg = visibility_messages.get(path.name) or nll_messages.get(path.name)
+        expected_msg = visibility_messages.get(path.name) or nll_messages.get(path.name) or closure_messages.get(path.name)
         ok = r.returncode != 0 and "error:" in r.stderr and (expected_msg is None or expected_msg in r.stderr)
         print(f"{'PASS' if ok else 'FAIL'} compile-fail {path.name}: {r.stderr.strip().splitlines()[0] if r.stderr.strip() else 'no diagnostic'}")
         if not ok:

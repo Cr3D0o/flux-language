@@ -169,6 +169,15 @@ pub enum TypeExprKind {
     Slice(Box<TypeExpr>),
     Array(Box<TypeExpr>, Box<Expr>),
     Ptr(bool, Box<TypeExpr>),
+    /// Callable value type: `fn(T, ...) -> R` (also `Fn`, `FnMut`, `FnOnce`).
+    Fn { params: Vec<TypeExpr>, ret: Box<TypeExpr> },
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosureParam {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -232,6 +241,13 @@ pub enum ExprKind {
     Assign { op: AssignOp, lhs: Box<Expr>, rhs: Box<Expr> },
     Cast { expr: Box<Expr>, ty: TypeExpr },
     Call { name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },
+    CallValue { callee: Box<Expr>, args: Vec<Expr> },
+    Closure {
+        is_move: bool,
+        params: Vec<ClosureParam>,
+        ret: Option<TypeExpr>,
+        body: Block,
+    },
     MethodCall { receiver: Box<Expr>, name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },
     GpuCall { name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },
     SchedCall { name: String, type_args: Vec<TypeExpr>, args: Vec<Expr> },

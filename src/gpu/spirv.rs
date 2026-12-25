@@ -430,6 +430,13 @@ fn scan_expr_bindings(e: &Expr, p: &CheckedProgram, scan: &mut Scan) {
                 scan_expr_bindings(a, p, scan);
             }
         }
+        ExprKind::CallValue { callee, args } => {
+            scan_expr_bindings(callee, p, scan);
+            for a in args {
+                scan_expr_bindings(a, p, scan);
+            }
+        }
+        ExprKind::Closure { body, .. } => scan_block_bindings(body, p, scan),
         ExprKind::ArrayRepeat(a, b) => {
             scan_expr_bindings(a, p, scan);
             scan_expr_bindings(b, p, scan);

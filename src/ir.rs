@@ -123,6 +123,7 @@ pub enum Inst {
     Addr { dst: Val, base: Operand, offset: u64 },
     AddrIndex { dst: Val, base: Operand, index: Operand, stride: u64 },
     Call { dst: Option<Val>, callee: String, args: Vec<Operand>, ret: IrTy },
+    CallIndirect { dst: Option<Val>, callee: Operand, args: Vec<Operand>, arg_tys: Vec<IrTy>, ret: IrTy },
     Memcpy { dst: Operand, src: Operand, size: u64 },
     Phi { dst: Val, ty: IrTy, incoming: Vec<(Operand, BlockId)> },
 }
@@ -140,7 +141,7 @@ impl Inst {
             | Inst::Addr { dst, .. }
             | Inst::AddrIndex { dst, .. }
             | Inst::Phi { dst, .. } => Some(*dst),
-            Inst::Call { dst, .. } => *dst,
+            Inst::Call { dst, .. } | Inst::CallIndirect { dst, .. } => *dst,
             Inst::Store { .. } | Inst::Memcpy { .. } => None,
         }
     }
@@ -196,6 +197,12 @@ impl Inst {
                     op(a);
                 }
             }
+            Inst::CallIndirect { callee, args, .. } => {
+                op(callee);
+                for a in args {
+                    op(a);
+                }
+            }
             Inst::Memcpy { dst, src, .. } => {
                 op(dst);
                 op(src);
@@ -233,6 +240,12 @@ impl Inst {
                 m(index);
             }
             Inst::Call { args, .. } => {
+                for a in args {
+                    m(a);
+                }
+            }
+            Inst::CallIndirect { callee, args, .. } => {
+                m(callee);
                 for a in args {
                     m(a);
                 }

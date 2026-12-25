@@ -147,14 +147,15 @@ compiles/runs `examples/hello.flux` with the installed binary.
 
 Language and compiler:
 
-- No enums, `match`, traits/interfaces, closures, user-defined methods/`impl`,
-  modules/imports, packages, standard-library file/network I/O or runtime
-  process arguments. Programs are single files; standard input/output and the
-  built-in collections/formats are available.
+- No packages, standard-library file/network I/O or runtime process
+  arguments; programs can use single files or modules/imports. Enums, `match`,
+  traits/interfaces, user-defined methods/`impl` and closures are implemented
+  in Part 11. Closure limits: no nested closures, no closures in GPU kernels,
+  borrowed captures cannot escape, and closures are move-only.
 - No debug information (`-g`) or source-level debugger integration.
 - Borrow checking was lexical in Part 10 and now uses liveness-based
-  non-lexical lifetimes (NLL) in Part 11; there is still no lifetime-parameter
-  syntax. Raw pointers require `unsafe`; shared mutable concurrency through raw
+  non-lexical lifetimes (NLL) in Part 11, including closure capture loans and
+  non-escaping borrowed captures; there is still no lifetime-parameter syntax. Raw pointers require `unsafe`; shared mutable concurrency through raw
   pointers remains the programmer's responsibility (no atomics or mutex
   builtins).
 - `spawn`/`join` accept non-generic functions with `Copy` scalar arguments and

@@ -40,7 +40,7 @@ pub fn layout(ty: &Ty, structs: &[StructInstance], enums: &[EnumInstance]) -> La
             let l = layout(elem, structs, enums);
             plain(l.size.saturating_mul(*n as u64), l.align, vec![])
         }
-        Ty::Slice(_, _) => plain(16, 8, vec![]),
+        Ty::Slice(_, _) | Ty::Fn(_, _) | Ty::Closure(_) => plain(16, 8, vec![0, 8]),
         Ty::Struct(id) => {
             let inst = &structs[*id as usize];
             let mut off = 0u64;
@@ -112,7 +112,7 @@ pub fn field_offset(ty: &Ty, field: usize, structs: &[StructInstance], enums: &[
 
 pub fn needs_drop(ty: &Ty, structs: &[StructInstance], enums: &[EnumInstance]) -> bool {
     match ty {
-        Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::Bytes
+        Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::Bytes | Ty::Fn(_, _) | Ty::Closure(_)
         | Ty::HashMap(_, _) | Ty::HashSet(_) | Ty::Deque(_) | Ty::Queue(_) | Ty::PriorityQueue(_)
         | Ty::LinkedList(_) => true,
         Ty::Array(elem, _) => needs_drop(elem, structs, enums),
@@ -129,6 +129,7 @@ pub fn is_aggregate(ty: &Ty) -> bool {
     matches!(
         ty,
         Ty::Str | Ty::String | Ty::Vec(_) | Ty::Array(_, _) | Ty::Struct(_) | Ty::Enum(_) | Ty::GpuBuf(_) | Ty::GpuShared(_) | Ty::Task(_)
+        | Ty::Fn(_, _) | Ty::Closure(_)
         | Ty::HashMap(_, _) | Ty::HashSet(_) | Ty::Deque(_) | Ty::Queue(_) | Ty::PriorityQueue(_)
         | Ty::LinkedList(_) | Ty::Bytes
     )

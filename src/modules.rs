@@ -860,6 +860,10 @@ impl<'a> RewriteCtx<'a> {
                 let len = self.rewrite_expr(len);
                 TypeExprKind::Array(Box::new(inner), Box::new(len))
             }
+            TypeExprKind::Fn { params, ret } => TypeExprKind::Fn {
+                params: params.iter().map(|p| self.rewrite_type(p)).collect(),
+                ret: Box::new(self.rewrite_type(ret)),
+            },
         };
         TypeExpr { kind, span }
     }
@@ -1136,10 +1140,39 @@ impl<'a> RewriteCtx<'a> {
                 ty: self.rewrite_type(ty),
             },
             ExprKind::Call { name, type_args, args } => {
-                let name = self.env.value_names.get(name).cloned().unwrap_or_else(|| name.clone());
+                let name = if self.is_bound(name) {
+                    name.clone()
+                } else {
+                    self.env.value_names.get(name).cloned().unwrap_or_else(|| name.clone())
+                };
                 let type_args = self.rewrite_type_args(type_args);
                 let args = args.iter().map(|a| self.rewrite_expr(a)).collect();
                 ExprKind::Call { name, type_args, args }
+            }
+            ExprKind::CallValue { callee, args } => ExprKind::CallValue {
+                callee: Box::new(self.rewrite_expr(callee)),
+                args: args.iter().map(|a| self.rewrite_expr(a)).collect(),
+            },
+            ExprKind::Closure { is_move, params, ret, body } => {
+                self.scopes.push(HashSet::new());
+                for p in params {
+                    self.bind(p.name.clone());
+                }
+                let body = self.rewrite_block(body);
+                self.scopes.pop();
+                ExprKind::Closure {
+                    is_move: *is_move,
+                    params: params
+                        .iter()
+                        .map(|p| ClosureParam {
+                            name: p.name.clone(),
+                            ty: p.ty.as_ref().map(|t| self.rewrite_type(t)),
+                            span: p.span,
+                        })
+                        .collect(),
+                    ret: ret.as_ref().map(|t| self.rewrite_type(t)),
+                    body,
+                }
             }
             ExprKind::MethodCall { receiver, name, type_args, args } => {
                 let receiver = Box::new(self.rewrite_expr(receiver));
