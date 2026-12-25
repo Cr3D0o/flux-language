@@ -1,8 +1,12 @@
-// Ownership, move, and borrow checker. FLUX uses lexical loans (lifetimes end
-// with the declaration's scope, not at last use) in this milestone. That is
-// stricter than Rust's NLL but sound and easy to predict.
+// Ownership, move, and borrow checker with non-lexical lifetimes (NLL).
+// Named loans track the reference bindings that hold them. A backward
+// liveness pass over each function body finds the last use of every binding
+// on every control-flow path, so a loan can end after the last use of its
+// holders instead of at the end of the declaration's lexical scope. Loans
+// with no holder (temporary borrows passed directly to calls) stay active
+// until the call's scope ends.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diag::{CompileError, Span};
@@ -13,6 +17,8 @@ struct Loan {
     target: BindingId,
     mutable: bool,
     depth: usize,
+    holders: HashSet<BindingId>,
+    span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -21,11 +27,29 @@ struct State {
     loans: Vec<Loan>,
     scope_depth: usize,
     in_guard: bool,
+    /// Receiver roots protected from moves and mutable access while method
+    /// arguments run (the receiver place or pointer is evaluated first).
+    /// Simple receivers use `reserved_soft` so nested method calls on the same
+    /// stable place can still run; complex receivers such as indexes use
+    /// `reserved_hard` to block every mutation until the receiver check.
+    reserved_soft: HashSet<BindingId>,
+    reserved_hard: HashSet<BindingId>,
+    /// Reference bindings whose underlying loans must stay active through a
+    /// borrowed match or a reference receiver's arguments and check.
+    pinned: HashSet<BindingId>,
 }
 
 impl State {
     fn new() -> Self {
-        Self { moved: HashSet::new(), loans: Vec::new(), scope_depth: 1, in_guard: false }
+        Self {
+            moved: HashSet::new(),
+            loans: Vec::new(),
+            scope_depth: 1,
+            in_guard: false,
+            reserved_soft: HashSet::new(),
+            reserved_hard: HashSet::new(),
+            pinned: HashSet::new(),
+        }
     }
     fn push_scope(&mut self) {
         self.scope_depth += 1;
@@ -40,6 +64,251 @@ impl State {
     }
     fn has_mut_loan(&self, b: BindingId) -> bool {
         self.loans.iter().any(|l| l.target == b && l.mutable)
+    }
+}
+
+/// Backward liveness analysis over the checked AST. `live_after[node]` is the
+/// set of bindings whose value can be read after `node` completes on some path;
+/// `live_before[node]` is the set read at or after `node`. Evaluation order is
+/// the reverse of the borrow checker's evaluation order so the two stay in
+/// sync (call arguments run left to right, method receiver uses stay live
+/// through argument checking, and index expressions run before the base data
+/// is loaded).
+struct Liveness<'a> {
+    prog: &'a CheckedProgram,
+    live_after: HashMap<NodeId, HashSet<BindingId>>,
+    live_before: HashMap<NodeId, HashSet<BindingId>>,
+    break_live: Vec<HashSet<BindingId>>,
+    continue_live: Vec<HashSet<BindingId>>,
+}
+
+impl<'a> Liveness<'a> {
+    fn analyze(
+        prog: &'a CheckedProgram,
+        body: &Block,
+    ) -> (HashMap<NodeId, HashSet<BindingId>>, HashMap<NodeId, HashSet<BindingId>>) {
+        let mut liveness = Self {
+            prog,
+            live_after: HashMap::new(),
+            live_before: HashMap::new(),
+            break_live: Vec::new(),
+            continue_live: Vec::new(),
+        };
+        liveness.block(body, HashSet::new());
+        (liveness.live_after, liveness.live_before)
+    }
+
+    fn add_local(&self, e: &Expr, live: &mut HashSet<BindingId>) {
+        if let Some(VarRes::Local(b)) = self.prog.var_res.get(&e.id) {
+            live.insert(*b);
+        }
+    }
+
+    fn block(&mut self, block: &Block, after: HashSet<BindingId>) -> HashSet<BindingId> {
+        let mut live = after;
+        if let Some(tail) = &block.tail {
+            live = self.expr(tail, live);
+        }
+        for stmt in block.stmts.iter().rev() {
+            live = self.stmt(stmt, live);
+        }
+        live
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, after: HashSet<BindingId>) -> HashSet<BindingId> {
+        self.live_after.insert(stmt.id, after.clone());
+        let before = match &stmt.kind {
+            StmtKind::Let { init, .. } => {
+                let mut cont = after;
+                if let Some(&bid) = self.prog.let_binding.get(&stmt.id) {
+                    cont.remove(&bid);
+                }
+                let mut before = self.expr(init, cont);
+                if let Some(&bid) = self.prog.let_binding.get(&stmt.id) {
+                    before.remove(&bid);
+                }
+                before
+            }
+            StmtKind::Expr(e) => self.expr(e, after),
+        };
+        self.live_before.insert(stmt.id, before.clone());
+        before
+    }
+
+    fn expr(&mut self, e: &Expr, after: HashSet<BindingId>) -> HashSet<BindingId> {
+        self.live_after.insert(e.id, after.clone());
+        let before = self.expr_inner(e, after);
+        self.live_before.insert(e.id, before.clone());
+        before
+    }
+
+    fn expr_inner(&mut self, e: &Expr, after: HashSet<BindingId>) -> HashSet<BindingId> {
+        match &e.kind {
+            ExprKind::Int(_, _) | ExprKind::Float(_, _) | ExprKind::Bool(_) | ExprKind::Str(_) => after,
+            ExprKind::Var(_) => {
+                let mut live = after;
+                self.add_local(e, &mut live);
+                live
+            }
+            ExprKind::Field { base, .. } => self.expr(base, after),
+            ExprKind::Index { base, index } => {
+                let base_before = self.expr(base, after);
+                self.expr(index, base_before)
+            }
+            ExprKind::Unary { expr, .. } => self.expr(expr, after),
+            ExprKind::Binary { op, lhs, rhs } => {
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let rhs_before = self.expr(rhs, after.clone());
+                    let mut lhs_after = after;
+                    lhs_after.extend(rhs_before.iter().copied());
+                    self.expr(lhs, lhs_after)
+                } else {
+                    let rhs_before = self.expr(rhs, after);
+                    self.expr(lhs, rhs_before)
+                }
+            }
+            ExprKind::Assign { op, lhs, rhs } => {
+                let lhs_mutate_after = self.expr(lhs, after);
+                let rhs_before = self.expr(rhs, lhs_mutate_after);
+                if *op == AssignOp::Assign {
+                    rhs_before
+                } else {
+                    self.expr(lhs, rhs_before)
+                }
+            }
+            ExprKind::Cast { expr, .. } => self.expr(expr, after),
+            ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } => {
+                let mut live = after;
+                for arg in args.iter().rev() {
+                    live = self.expr(arg, live);
+                }
+                live
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                // The borrow checker checks arguments first, then the receiver.
+                let mut live = self.expr(receiver, after);
+                for arg in args.iter().rev() {
+                    live = self.expr(arg, live);
+                }
+                live
+            }
+            ExprKind::StructLit { fields, .. } | ExprKind::EnumNamedLit { fields, .. } => {
+                let mut live = after;
+                for (_, fe) in fields.iter().rev() {
+                    live = self.expr(fe, live);
+                }
+                live
+            }
+            ExprKind::EnumPath { .. } => after,
+            ExprKind::EnumTupleLit { args, .. } => {
+                let mut live = after;
+                for arg in args.iter().rev() {
+                    live = self.expr(arg, live);
+                }
+                live
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let mut arms_live = after.clone();
+                for (ai, arm) in arms.iter().enumerate() {
+                    let mut arm_before = self.expr(&arm.body, after.clone());
+                    if let Some(guard) = &arm.guard {
+                        let guard_before = self.expr(guard, arm_before);
+                        arm_before = guard_before;
+                    }
+                    if let Some(map) = self.prog.pattern_bindings.get(&e.id).and_then(|v| v.get(ai)) {
+                        for &bid in map.values() {
+                            arm_before.remove(&bid);
+                        }
+                    }
+                    arms_live.extend(arm_before.iter().copied());
+                }
+                self.expr(scrutinee, arms_live)
+            }
+            ExprKind::ArrayLit(elems) => {
+                let mut live = after;
+                for el in elems.iter().rev() {
+                    live = self.expr(el, live);
+                }
+                live
+            }
+            ExprKind::ArrayRepeat(v, _) => self.expr(v, after),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b, after),
+            ExprKind::If { cond, then_block, else_branch } => {
+                let then_before = self.block(then_block, after.clone());
+                let else_before = match else_branch {
+                    Some(eb) => self.expr(eb, after.clone()),
+                    None => after.clone(),
+                };
+                let mut cond_after = after;
+                cond_after.extend(then_before.iter().copied());
+                cond_after.extend(else_before.iter().copied());
+                self.expr(cond, cond_after)
+            }
+            ExprKind::While { cond, body } => {
+                let mut header = after.clone();
+                loop {
+                    self.continue_live.push(header.clone());
+                    self.break_live.push(after.clone());
+                    let body_before = self.block(body, header.clone());
+                    self.break_live.pop();
+                    self.continue_live.pop();
+                    let mut cond_after = after.clone();
+                    cond_after.extend(body_before.iter().copied());
+                    let new_header = self.expr(cond, cond_after);
+                    if new_header == header {
+                        break;
+                    }
+                    header = new_header;
+                }
+                header
+            }
+            ExprKind::For { start, end, body, .. } => {
+                let bid = self.prog.for_binding.get(&e.id).copied();
+                let mut header = after.clone();
+                loop {
+                    self.continue_live.push(header.clone());
+                    self.break_live.push(after.clone());
+                    let mut body_before = self.block(body, header.clone());
+                    self.break_live.pop();
+                    self.continue_live.pop();
+                    if let Some(b) = bid {
+                        body_before.remove(&b);
+                    }
+                    let mut new_header = after.clone();
+                    new_header.extend(body_before.iter().copied());
+                    if new_header == header {
+                        break;
+                    }
+                    header = new_header;
+                }
+                let end_before = self.expr(end, header);
+                self.expr(start, end_before)
+            }
+            ExprKind::Loop { body } => {
+                let mut header = after.clone();
+                loop {
+                    self.continue_live.push(header.clone());
+                    self.break_live.push(after.clone());
+                    let body_before = self.block(body, header.clone());
+                    self.break_live.pop();
+                    self.continue_live.pop();
+                    let mut new_header = after.clone();
+                    new_header.extend(body_before.iter().copied());
+                    if new_header == header {
+                        break;
+                    }
+                    header = new_header;
+                }
+                header
+            }
+            ExprKind::Return(v) => match v {
+                Some(v) => self.expr(v, HashSet::new()),
+                None => HashSet::new(),
+            },
+            ExprKind::Break => self.break_live.last().cloned().unwrap_or_default(),
+            ExprKind::Continue => self.continue_live.last().cloned().unwrap_or_default(),
+            ExprKind::Spawn(inner) => self.expr(inner, after),
+        }
     }
 }
 
@@ -58,15 +327,26 @@ enum Mode {
 pub fn check_function(prog: &CheckedProgram, fn_idx: usize) -> Result<(), CompileError> {
     let inst = &prog.functions[fn_idx];
     let Some(body) = &inst.body else { return Ok(()) };
-    let bc = BorrowChecker { prog };
+    let (live_after, live_before) = Liveness::analyze(prog, body);
+    let bc = BorrowChecker { prog, live_after, live_before };
     let mut state = State::new();
     let root = inst.name.clone();
     bc.check_block(body, &mut state, true, &root)?;
     Ok(())
 }
 
+struct ReceiverGuard {
+    newly_reserved: Vec<(BindingId, bool)>,
+    own_root: Option<BindingId>,
+    own_is_soft: bool,
+    own_removed: bool,
+    pinned_new: Option<BindingId>,
+}
+
 struct BorrowChecker<'a> {
     prog: &'a CheckedProgram,
+    live_after: HashMap<NodeId, HashSet<BindingId>>,
+    live_before: HashMap<NodeId, HashSet<BindingId>>,
 }
 
 impl<'a> BorrowChecker<'a> {
@@ -91,6 +371,183 @@ impl<'a> BorrowChecker<'a> {
 
     fn err<T>(&self, msg: String, span: Span) -> Result<T, CompileError> {
         Err(CompileError::new(msg, span))
+    }
+
+    fn retain_live_loans(state: &mut State, live: &HashSet<BindingId>) {
+        let pinned = state.pinned.clone();
+        state.loans.retain(|l| {
+            l.holders.is_empty()
+                || l.holders
+                    .iter()
+                    .any(|h| live.contains(h) || pinned.contains(h))
+        });
+    }
+
+    fn simple_method_receiver(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Var(_) => true,
+            ExprKind::Field { base, .. } => self.simple_method_receiver(base),
+            _ => false,
+        }
+    }
+
+    /// Protect the receiver place while arguments are checked. Lowering
+    /// evaluates the receiver before arguments, so arguments must not move or
+    /// mutably access the receiver root, and a reference receiver's underlying
+    /// loan (and any reference handler it uses) must stay live.
+    fn reserve_receiver(&self, receiver: &Expr, simple: bool, state: &mut State) -> ReceiverGuard {
+        let mut guard = ReceiverGuard {
+            newly_reserved: Vec::new(),
+            own_root: None,
+            own_is_soft: simple,
+            own_removed: false,
+            pinned_new: None,
+        };
+        if let Some(root) = self.place_root(receiver) {
+            guard.own_root = Some(root);
+            let already = if simple {
+                state.reserved_soft.contains(&root)
+            } else {
+                state.reserved_hard.contains(&root)
+            };
+            if !already {
+                if simple {
+                    state.reserved_soft.insert(root);
+                } else {
+                    state.reserved_hard.insert(root);
+                }
+                guard.newly_reserved.push((root, simple));
+            }
+            if matches!(self.prog.bindings[root as usize].ty, Ty::Ref(_, _))
+                && !state.pinned.contains(&root)
+            {
+                state.pinned.insert(root);
+                guard.pinned_new = Some(root);
+            }
+        }
+        guard
+    }
+
+    fn before_receiver_check(&self, state: &mut State, guard: &mut ReceiverGuard) {
+        let Some(root) = guard.own_root else { return };
+        if guard.own_is_soft {
+            // A simple receiver's place/pointer is stable; allow the nested
+            // receiver check itself while outer soft reservations remain for
+            // arguments checked after this call.
+            guard.own_removed = state.reserved_soft.remove(&root);
+        } else if guard
+            .newly_reserved
+            .iter()
+            .any(|(b, soft)| *b == root && !*soft)
+        {
+            // Release only this receiver's own hard protection; an enclosing
+            // hard reservation on the same root stays active.
+            guard.own_removed = state.reserved_hard.remove(&root);
+        }
+    }
+
+    fn restore_own_reservation(&self, state: &mut State, guard: &ReceiverGuard) {
+        if !guard.own_removed {
+            return;
+        }
+        let Some(root) = guard.own_root else { return };
+        if guard.own_is_soft {
+            state.reserved_soft.insert(root);
+        } else {
+            state.reserved_hard.insert(root);
+        }
+    }
+
+    fn release_receiver_guard(&self, state: &mut State, guard: &ReceiverGuard) {
+        for &(b, soft) in &guard.newly_reserved {
+            if soft {
+                state.reserved_soft.remove(&b);
+            } else {
+                state.reserved_hard.remove(&b);
+            }
+        }
+        if let Some(b) = guard.pinned_new {
+            state.pinned.remove(&b);
+        }
+    }
+
+    /// End loans whose holder references are not live after `node`.
+    fn prune(&self, state: &mut State, node: NodeId) {
+        if let Some(live) = self.live_after.get(&node) {
+            Self::retain_live_loans(state, live);
+        }
+    }
+
+    fn prune_before(&self, state: &mut State, node: NodeId) {
+        if let Some(live) = self.live_before.get(&node) {
+            Self::retain_live_loans(state, live);
+        }
+    }
+
+    fn prune_block_entry(&self, block: &Block, state: &mut State) {
+        let entry = block
+            .stmts
+            .first()
+            .map(|s| s.id)
+            .or_else(|| block.tail.as_ref().map(|t| t.id));
+        if let Some(id) = entry {
+            self.prune_before(state, id);
+        }
+    }
+
+    /// Combine loans from two control-flow paths. The same loan keeps the
+    /// union of the holders that keep it active on either path.
+    fn merge_loans(into: &mut Vec<Loan>, other: &[Loan]) {
+        for loan in other {
+            if let Some(existing) = into.iter_mut().find(|l| {
+                l.target == loan.target
+                    && l.mutable == loan.mutable
+                    && l.depth == loan.depth
+                    && l.span == loan.span
+            }) {
+                existing.holders.extend(loan.holders.iter().copied());
+            } else {
+                into.push(loan.clone());
+            }
+        }
+    }
+
+    /// Attach a freshly created reference binding to its loans. Direct
+    /// borrows create a new unheld loan; copying a shared reference adds the
+    /// new binding as a holder, and moving an `&mut T` transfers the holder.
+    fn attach_reference_holder(&self, init: &Expr, bid: BindingId, loan_start: usize, state: &mut State) {
+        let binding_ty = self.prog.bindings[bid as usize].ty.clone();
+        let direct_borrow = matches!(
+            init.kind,
+            ExprKind::Unary { op: UnOp::Borrow | UnOp::BorrowMut, .. }
+        );
+        if direct_borrow {
+            for loan in state.loans.iter_mut().skip(loan_start) {
+                if loan.holders.is_empty() {
+                    loan.holders.insert(bid);
+                }
+            }
+            return;
+        }
+        if let Some(src) = self.local_of(init) {
+            let copy = self.is_copy(&binding_ty);
+            for loan in state.loans.iter_mut() {
+                if loan.holders.contains(&src) {
+                    if copy {
+                        loan.holders.insert(bid);
+                    } else {
+                        loan.holders.remove(&src);
+                        loan.holders.insert(bid);
+                    }
+                }
+            }
+            return;
+        }
+        for loan in state.loans.iter_mut().skip(loan_start) {
+            if loan.holders.is_empty() {
+                loan.holders.insert(bid);
+            }
+        }
     }
 
     fn read_binding(&self, b: BindingId, state: &State, report: bool, span: Span) -> Result<(), CompileError> {
@@ -125,6 +582,12 @@ impl<'a> BorrowChecker<'a> {
                     format!("cannot mutate '{}' because it was not declared with 'let mut' or is an immutable parameter", self.bname(b)),
                     span,
                 );
+            }
+            return Ok(());
+        }
+        if state.reserved_soft.contains(&b) || state.reserved_hard.contains(&b) {
+            if report {
+                return self.err(format!("cannot mutate '{}' while it is borrowed", self.bname(b)), span);
             }
             return Ok(());
         }
@@ -170,6 +633,12 @@ impl<'a> BorrowChecker<'a> {
             }
             return Ok(());
         }
+        if state.reserved_soft.contains(&b) || state.reserved_hard.contains(&b) {
+            if report {
+                return self.err(format!("cannot move '{}' because it is borrowed", self.bname(b)), span);
+            }
+            return Ok(());
+        }
         if state.has_any_loan(b) {
             if report {
                 return self.err(format!("cannot move '{}' because it is borrowed", self.bname(b)), span);
@@ -182,11 +651,28 @@ impl<'a> BorrowChecker<'a> {
 
     fn check_block(&self, block: &Block, state: &mut State, report: bool, fn_name: &str) -> Result<(), CompileError> {
         state.push_scope();
+        self.prune_block_entry(block, state);
         for stmt in &block.stmts {
             self.check_stmt(stmt, state, report, fn_name)?;
+            self.prune(state, stmt.id);
         }
         if let Some(tail) = &block.tail {
             self.check_expr(tail, Mode::Value, state, report, fn_name)?;
+            self.prune(state, tail.id);
+        }
+        // Defensive dangling-reference check: a loan created in this scope
+        // must not still have a live holder when the scope ends.
+        if report {
+            if let Some(loan) = state
+                .loans
+                .iter()
+                .find(|l| l.depth >= state.scope_depth && !l.holders.is_empty())
+            {
+                return self.err(
+                    "reference would outlive the value it borrows".to_string(),
+                    loan.span,
+                );
+            }
         }
         state.pop_scope();
         Ok(())
@@ -195,9 +681,13 @@ impl<'a> BorrowChecker<'a> {
     fn check_stmt(&self, stmt: &Stmt, state: &mut State, report: bool, fn_name: &str) -> Result<(), CompileError> {
         match &stmt.kind {
             StmtKind::Let { init, .. } => {
+                let loan_start = state.loans.len();
                 self.check_expr(init, Mode::Value, state, report, fn_name)?;
                 if let Some(&bid) = self.prog.let_binding.get(&stmt.id) {
                     state.moved.remove(&bid);
+                    if matches!(self.prog.bindings[bid as usize].ty, Ty::Ref(_, _)) {
+                        self.attach_reference_holder(init, bid, loan_start, state);
+                    }
                 }
                 Ok(())
             }
@@ -322,13 +812,22 @@ impl<'a> BorrowChecker<'a> {
                 return Ok(());
             }
             if param_mut {
-                if state.has_any_loan(b) {
+                if state.reserved_soft.contains(&b)
+                    || state.reserved_hard.contains(&b)
+                    || state.has_any_loan(b)
+                {
                     if report {
                         return self.err(format!("cannot mutably reborrow '{}' while it is already borrowed", self.bname(b)), arg.span);
                     }
                     return Ok(());
                 }
-                state.loans.push(Loan { target: b, mutable: true, depth: state.scope_depth });
+                state.loans.push(Loan {
+                    target: b,
+                    mutable: true,
+                    depth: state.scope_depth,
+                    holders: HashSet::new(),
+                    span: arg.span,
+                });
             } else {
                 if state.has_mut_loan(b) {
                     if report {
@@ -336,7 +835,13 @@ impl<'a> BorrowChecker<'a> {
                     }
                     return Ok(());
                 }
-                state.loans.push(Loan { target: b, mutable: false, depth: state.scope_depth });
+                state.loans.push(Loan {
+                    target: b,
+                    mutable: false,
+                    depth: state.scope_depth,
+                    holders: HashSet::new(),
+                    span: arg.span,
+                });
             }
             return Ok(());
         }
@@ -367,7 +872,13 @@ impl<'a> BorrowChecker<'a> {
         if !record_loan {
             return Ok(());
         }
-        state.loans.push(Loan { target: b, mutable, depth: state.scope_depth });
+        state.loans.push(Loan {
+            target: b,
+            mutable,
+            depth: state.scope_depth,
+            holders: HashSet::new(),
+            span: inner.span,
+        });
         Ok(())
     }
 
@@ -387,6 +898,7 @@ impl<'a> BorrowChecker<'a> {
                         self.check_ref_arg(arg, pm, state, report, fn_name)?;
                     } else {
                         self.check_expr(arg, Mode::Value, state, report, fn_name)?;
+                        self.prune(state, arg.id);
                     }
                 }
                 state.pop_scope();
@@ -524,51 +1036,81 @@ impl<'a> BorrowChecker<'a> {
                 return Ok(());
             }
             let self_pty = inst.params[0].1.clone();
+            let access = match &self_pty {
+                Ty::Ref(_, pm) => Some(if *pm { Access::Mutate } else { Access::Read }),
+                _ => None,
+            };
+            let simple = self.simple_method_receiver(receiver);
             state.push_scope();
+            let mut guard = match access {
+                Some(_) => self.reserve_receiver(receiver, simple, state),
+                None => ReceiverGuard {
+                    newly_reserved: Vec::new(),
+                    own_root: None,
+                    own_is_soft: simple,
+                    own_removed: false,
+                    pinned_new: None,
+                },
+            };
             for (i, a) in args.iter().enumerate() {
                 let pt = inst.params.get(i + 1).map(|(_, t)| t.clone()).unwrap_or(Ty::Unit);
                 if let Ty::Ref(_, pm) = pt {
                     self.check_ref_arg(a, pm, state, report, fn_name)?;
                 } else {
                     self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                    if simple && access.is_some() {
+                        self.prune(state, a.id);
+                    }
                 }
             }
-            // Keep argument loans active while checking the receiver so a call
-            // cannot alias its own receiver (for example s.m(&mut s)).
+            if access.is_some() {
+                self.before_receiver_check(state, &mut guard);
+            }
             let res = match self_pty {
-                Ty::Ref(_, pm) => self.check_receiver(receiver, if pm { Access::Mutate } else { Access::Read }, state, report, fn_name),
+                Ty::Ref(_, pm) => self.check_receiver(
+                    receiver,
+                    if pm { Access::Mutate } else { Access::Read },
+                    state,
+                    report,
+                    fn_name,
+                ),
                 _ => self.check_expr(receiver, Mode::Value, state, report, fn_name),
             };
+            if access.is_some() {
+                self.restore_own_reservation(state, &guard);
+                self.release_receiver_guard(state, &guard);
+            }
             state.pop_scope();
             return res;
         }
         let CallKind::Method(m) = info.kind else { return Ok(()) };
-        match m {
+        let access = match m {
             BuiltinMethod::Len | BuiltinMethod::ToString | BuiltinMethod::Capacity
             | BuiltinMethod::IsEmpty | BuiltinMethod::Get | BuiltinMethod::GetOr
             | BuiltinMethod::Contains | BuiltinMethod::KeysToVec | BuiltinMethod::ValuesToVec
             | BuiltinMethod::ToVec | BuiltinMethod::FrontOr | BuiltinMethod::BackOr
-            | BuiltinMethod::PeekOr => {
-                for a in args {
-                    self.check_expr(a, Mode::Value, state, report, fn_name)?;
-                }
-                self.check_receiver(receiver, Access::Read, state, report, fn_name)
-            }
+            | BuiltinMethod::PeekOr => Access::Read,
             BuiltinMethod::Push | BuiltinMethod::PushStr | BuiltinMethod::Clear
             | BuiltinMethod::Truncate | BuiltinMethod::Reserve | BuiltinMethod::ShrinkToFit
             | BuiltinMethod::PopOr | BuiltinMethod::InsertAt | BuiltinMethod::RemoveAt
             | BuiltinMethod::SwapRemove | BuiltinMethod::PushByte | BuiltinMethod::PushBack
             | BuiltinMethod::PushFront | BuiltinMethod::PopFrontOr | BuiltinMethod::PopBackOr
             | BuiltinMethod::MapInsert | BuiltinMethod::MapRemoveOr | BuiltinMethod::SetInsert
-            | BuiltinMethod::SetRemove => {
-                // Arguments are evaluated before the call's mutable borrow of
-                // the receiver (two-phase style), so v.push(v.len()) is valid.
-                for a in args {
-                    self.check_expr(a, Mode::Value, state, report, fn_name)?;
-                }
-                self.check_receiver(receiver, Access::Mutate, state, report, fn_name)
+            | BuiltinMethod::SetRemove => Access::Mutate,
+        };
+        let simple = self.simple_method_receiver(receiver);
+        let mut guard = self.reserve_receiver(receiver, simple, state);
+        for a in args {
+            self.check_expr(a, Mode::Value, state, report, fn_name)?;
+            if simple {
+                self.prune(state, a.id);
             }
         }
+        self.before_receiver_check(state, &mut guard);
+        let res = self.check_receiver(receiver, access, state, report, fn_name);
+        self.restore_own_reservation(state, &guard);
+        self.release_receiver_guard(state, &guard);
+        res
     }
 
     fn check_gpu(&self, e: &Expr, args: &[Expr], state: &mut State, report: bool, fn_name: &str) -> Result<(), CompileError> {
@@ -755,22 +1297,43 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Binary { op, lhs, rhs } => {
                 if matches!(op, BinOp::And | BinOp::Or) {
                     self.check_expr(lhs, Mode::Value, state, report, fn_name)?;
+                    self.prune(state, lhs.id);
                     let after_lhs = state.clone();
                     self.check_expr(rhs, Mode::Value, state, report, fn_name)?;
-                    let mut merged = after_lhs.moved.clone();
-                    merged.extend(state.moved.iter().copied());
-                    state.moved = merged;
+                    let mut merged = after_lhs.clone();
+                    merged.moved.extend(state.moved.iter().copied());
+                    let mut loans = after_lhs.loans;
+                    Self::merge_loans(&mut loans, &state.loans);
+                    merged.loans = loans;
+                    self.prune(&mut merged, e.id);
+                    *state = merged;
                     Ok(())
                 } else {
                     self.check_expr(lhs, Mode::Value, state, report, fn_name)?;
+                    self.prune(state, lhs.id);
                     self.check_expr(rhs, Mode::Value, state, report, fn_name)
                 }
             }
             ExprKind::Assign { op, lhs, rhs } => {
-                if *op != AssignOp::Assign {
+                let reserved_root = if *op != AssignOp::Assign {
                     self.check_place(lhs, Access::Read, false, state, report, fn_name)?;
+                    self.place_root(lhs).filter(|b| {
+                        if state.reserved_hard.contains(b) {
+                            false
+                        } else {
+                            state.reserved_hard.insert(*b);
+                            true
+                        }
+                    })
+                } else {
+                    None
+                };
+                let rhs_res = self.check_expr(rhs, Mode::Value, state, report, fn_name);
+                if let Some(b) = reserved_root {
+                    state.reserved_hard.remove(&b);
                 }
-                self.check_expr(rhs, Mode::Value, state, report, fn_name)?;
+                rhs_res?;
+                self.prune(state, rhs.id);
                 self.check_place(lhs, Access::Mutate, false, state, report, fn_name)
             }
             ExprKind::Cast { expr, ty } => {
@@ -790,6 +1353,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::StructLit { fields, .. } | ExprKind::EnumNamedLit { fields, .. } => {
                 for (_, fe) in fields {
                     self.check_expr(fe, Mode::Value, state, report, fn_name)?;
+                    self.prune(state, fe.id);
                 }
                 Ok(())
             }
@@ -806,14 +1370,29 @@ impl<'a> BorrowChecker<'a> {
                 } else {
                     for a in args {
                         self.check_expr(a, Mode::Value, state, report, fn_name)?;
+                        self.prune(state, a.id);
                     }
                     Ok(())
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.check_expr(scrutinee, Mode::Value, state, report, fn_name)?;
+                let scrutinee_is_ref = matches!(self.ty(scrutinee), Ty::Ref(_, _));
+                let scrutinee_holder = if scrutinee_is_ref { self.local_of(scrutinee) } else { None };
+                if !scrutinee_is_ref {
+                    self.prune(state, scrutinee.id);
+                }
+                let pinned_new = match scrutinee_holder {
+                    Some(h) if !state.pinned.contains(&h) => {
+                        state.pinned.insert(h);
+                        Some(h)
+                    }
+                    _ => None,
+                };
                 let before = state.clone();
                 let mut merged = before.clone();
+                merged.moved.clear();
+                let mut loans = Vec::new();
                 for (ai, arm) in arms.iter().enumerate() {
                     let mut arm_state = before.clone();
                     arm_state.push_scope();
@@ -822,22 +1401,33 @@ impl<'a> BorrowChecker<'a> {
                             arm_state.moved.remove(&bid);
                         }
                     }
+                    let arm_entry = arm.guard.as_ref().unwrap_or(&arm.body);
+                    self.prune_before(&mut arm_state, arm_entry.id);
                     if let Some(g) = &arm.guard {
                         let saved_guard = arm_state.in_guard;
                         arm_state.in_guard = true;
                         self.check_expr(g, Mode::Value, &mut arm_state, report, fn_name)?;
                         arm_state.in_guard = saved_guard;
+                        self.prune(&mut arm_state, g.id);
                     }
                     self.check_expr(&arm.body, Mode::Value, &mut arm_state, report, fn_name)?;
+                    self.prune(&mut arm_state, arm.body.id);
                     arm_state.pop_scope();
                     merged.moved.extend(arm_state.moved.iter().copied());
+                    Self::merge_loans(&mut loans, &arm_state.loans);
                 }
+                merged.loans = loans;
+                if let Some(h) = pinned_new {
+                    merged.pinned.remove(&h);
+                }
+                self.prune(&mut merged, e.id);
                 *state = merged;
                 Ok(())
             }
             ExprKind::ArrayLit(elems) => {
                 for el in elems {
                     self.check_expr(el, Mode::Value, state, report, fn_name)?;
+                    self.prune(state, el.id);
                 }
                 Ok(())
             }
@@ -845,16 +1435,22 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Block(b) => self.check_block(b, state, report, fn_name),
             ExprKind::If { cond, then_block, else_branch } => {
                 self.check_expr(cond, Mode::Value, state, report, fn_name)?;
+                self.prune(state, cond.id);
                 let before = state.clone();
                 let mut then_state = before.clone();
                 self.check_block(then_block, &mut then_state, report, fn_name)?;
                 let mut else_state = before.clone();
                 if let Some(eb) = else_branch {
                     self.check_expr(eb, Mode::Value, &mut else_state, report, fn_name)?;
+                    self.prune(&mut else_state, eb.id);
                 }
                 let mut merged = before.clone();
                 merged.moved.extend(then_state.moved.iter().copied());
                 merged.moved.extend(else_state.moved.iter().copied());
+                let mut loans = then_state.loans.clone();
+                Self::merge_loans(&mut loans, &else_state.loans);
+                merged.loans = loans;
+                self.prune(&mut merged, e.id);
                 *state = merged;
                 Ok(())
             }
@@ -864,7 +1460,10 @@ impl<'a> BorrowChecker<'a> {
                 for pass in 0..2 {
                     let mut s = loop_state.clone();
                     let rep = report && pass == 1;
-                    if let Err(err) = self.check_expr(cond, Mode::Value, &mut s, rep, fn_name).and_then(|_| self.check_block(body, &mut s, rep, fn_name)) {
+                    if let Err(err) = self.check_expr(cond, Mode::Value, &mut s, rep, fn_name).and_then(|_| {
+                        self.prune(&mut s, cond.id);
+                        self.check_block(body, &mut s, rep, fn_name)
+                    }) {
                         if rep {
                             return Err(err);
                         }
@@ -873,6 +1472,7 @@ impl<'a> BorrowChecker<'a> {
                 }
                 let mut merged = before;
                 merged.moved.extend(loop_state.moved.iter().copied());
+                self.prune(&mut merged, e.id);
                 *state = merged;
                 Ok(())
             }
@@ -882,7 +1482,9 @@ impl<'a> BorrowChecker<'a> {
                     _ => unreachable!(),
                 };
                 self.check_expr(start.0, Mode::Value, state, report, fn_name)?;
+                self.prune(state, start.0.id);
                 self.check_expr(start.1, Mode::Value, state, report, fn_name)?;
+                self.prune(state, start.1.id);
                 let before = state.clone();
                 let bid = self.prog.for_binding.get(&e.id).copied();
                 let mut loop_state = before.clone();
@@ -901,6 +1503,7 @@ impl<'a> BorrowChecker<'a> {
                 }
                 let mut merged = before;
                 merged.moved.extend(loop_state.moved.iter().copied());
+                self.prune(&mut merged, e.id);
                 *state = merged;
                 Ok(())
             }
@@ -919,6 +1522,7 @@ impl<'a> BorrowChecker<'a> {
                 }
                 let mut merged = before;
                 merged.moved.extend(loop_state.moved.iter().copied());
+                self.prune(&mut merged, e.id);
                 *state = merged;
                 Ok(())
             }

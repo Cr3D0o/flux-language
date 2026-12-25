@@ -224,6 +224,7 @@ def main():
         ("language_method_specialization.flux", "3\n3\n9\n0\n3\n7\n2\n3"),
         ("language_modules/main.flux", "12\n36\n7\n42\n36\n2\n15\n2\n22\n1\n5\n4\n6"),
         ("language_module_visibility/main.flux", "3\n9\n7\n107\n12\n1019\n18\n36\n2"),
+        ("language_nll.flux", "2\n20\n5\n8\n13\n12\n13\n6\n6\n0\n8\n6\n5\n9\n4\n3\n5\n5\n2\n6\n2\n2\n2\n3\n42\n2\n2\n7"),
         ("nested_spawn.flux", "42"),
         ("repeated_spawn.flux", "40000"),
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),
@@ -1490,9 +1491,34 @@ def main():
         "private_method_call": "method 'secret' of type 'shapes::Rect' is private",
         "private_associated_call": "associated function 'origin' of type 'shapes::Rect' is private",
     }
+    nll_messages = {
+        "bad_nll_branch_mutate_live.flux": "cannot mutate 'x' while it is borrowed",
+        "bad_nll_loop_borrow_live.flux": "cannot mutate 'x' while it is borrowed",
+        "bad_nll_shared_alias_live.flux": "cannot mutate 'x' while it is borrowed",
+        "bad_nll_move_borrowed_live.flux": "cannot move 's' because it is borrowed",
+        "bad_nll_call_alias.flux": "cannot mutate 'x' while it is borrowed",
+        "bad_nll_shared_then_mut_live.flux": "cannot mutate 'x' while it is borrowed",
+        "bad_nll_return_local_ref.flux": "functions cannot return references in this version of FLUX; return an owned value or use unsafe raw pointers",
+        "bad_nll_return_borrow.flux": "a borrow can only be used directly in a let initializer, a call argument, or a cast to a raw pointer",
+        "bad_nll_block_escape.flux": "a borrow can only be used directly in a let initializer, a call argument, or a cast to a raw pointer",
+        "bad_nll_reference_field.flux": "struct fields cannot contain references in this version of FLUX",
+        "bad_nll_reference_enum.flux": "enum variant fields cannot contain references in this version of FLUX",
+        "bad_nll_reference_array.flux": "arrays cannot store references in this version of FLUX",
+        "bad_nll_reference_vec.flux": "Vec cannot store references in this version of FLUX",
+        "bad_nll_reassign_reference.flux": "cannot assign to a reference or slice binding",
+        "bad_nll_borrow_of_moved.flux": "use of moved value 's'",
+        "bad_nll_method_receiver_move.flux": "cannot move 'p' because it is borrowed",
+        "bad_nll_method_receiver_mut.flux": "cannot mutate 'p' while it is borrowed",
+        "bad_nll_method_arg_receiver_move.flux": "cannot move 'p' because it is borrowed",
+        "bad_nll_borrowed_match_guard_mut.flux": "cannot mutate 'e' while it is borrowed",
+        "bad_nll_borrowed_match_arm_mut.flux": "cannot mutate 'e' while it is borrowed",
+        "bad_nll_compound_assign_alias.flux": "cannot mutate 'v' while it is borrowed",
+        "bad_nll_index_receiver_arg_mut.flux": "cannot mutate 'v' while it is borrowed",
+        "bad_nll_continue_borrow_live.flux": "cannot mutate 'x' while it is borrowed",
+    }
     for path in sorted((ROOT / "tests" / "compile_fail").glob("*.flux")):
         r = run([str(FLUXC), "check", str(path)])
-        expected_msg = visibility_messages.get(path.name)
+        expected_msg = visibility_messages.get(path.name) or nll_messages.get(path.name)
         ok = r.returncode != 0 and "error:" in r.stderr and (expected_msg is None or expected_msg in r.stderr)
         print(f"{'PASS' if ok else 'FAIL'} compile-fail {path.name}: {r.stderr.strip().splitlines()[0] if r.stderr.strip() else 'no diagnostic'}")
         if not ok:

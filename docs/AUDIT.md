@@ -91,7 +91,7 @@ compiles/runs `examples/hello.flux` with the installed binary.
 ### Compiler and memory safety
 
 - The compiler pipeline remains lexer → parser → type checker/generics/comptime
-  → ownership and lexical borrow checking → typed SSA IR → optimizer passes and
+  → ownership and borrow checking (currently NLL in Part 11) → typed SSA IR → optimizer passes and
   IR verifier → textual LLVM IR via system `clang`. GPU kernels go through the
   same frontend/semantics and then MSL, CUDA/HIP or SPIR-V emission.
 - Existing safety rules are intact: array/`Vec`/slice bounds checks, signed
@@ -152,10 +152,11 @@ Language and compiler:
   process arguments. Programs are single files; standard input/output and the
   built-in collections/formats are available.
 - No debug information (`-g`) or source-level debugger integration.
-- Borrow checking is lexical and intentionally conservative; there is no
-  lifetime-parameter syntax or non-lexical lifetimes. Raw pointers require
-  `unsafe`; shared mutable concurrency through raw pointers remains the
-  programmer's responsibility (no atomics or mutex builtins).
+- Borrow checking was lexical in Part 10 and now uses liveness-based
+  non-lexical lifetimes (NLL) in Part 11; there is still no lifetime-parameter
+  syntax. Raw pointers require `unsafe`; shared mutable concurrency through raw
+  pointers remains the programmer's responsibility (no atomics or mutex
+  builtins).
 - `spawn`/`join` accept non-generic functions with `Copy` scalar arguments and
   returns; channels carry only `i64` with a fixed 64-slot live table; unjoined
   `Task<T>` handles leak because `Task` has no destructor; no `async`/`await`.

@@ -102,7 +102,7 @@ Remaining work (CPU after Part 8; GPU follow-ups are in Stage 4):
 
 ## Stage 3 — Ownership and memory model
 
-- Non-lexical lifetimes (NLL) and borrow checker at control-flow joins.
+- **Done in Part 11:** non-lexical lifetimes (NLL) and borrow checker at control-flow joins, holder-based loans, loop `break`/`continue`/`return` liveness, receiver protection, and a defensive dangling-reference check.
 - Returning references with explicit lifetimes or inferred region restrictions.
 - References in struct fields/arrays/`Vec` where sound, plus slicing `&[T]` on CPU.
 - Drop elaboration for all partially moved paths; `Task` handle Drop (join or cancel); `gpu.sync`/error propagation.

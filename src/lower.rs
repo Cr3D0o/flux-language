@@ -756,6 +756,11 @@ impl<'a> FnLower<'a> {
             }
             ExprKind::Index { base, index } => {
                 let base_ty = self.checked.expr_ty[&base.id].clone();
+                // Evaluate the index first, matching the borrow checker and
+                // liveness pass. Side effects in the index complete before the
+                // base storage pointer/length are loaded.
+                let (iop, ity) = Self::as_scalar(self.lower_value(index)?)?;
+                let idx_i64 = self.to_index_i64(iop, ity, &self.checked.expr_ty[&index.id].clone());
                 let (base_ptr, peeled) = if let Ty::Ref(inner, _) = &base_ty {
                     let (op, _) = Self::as_scalar(self.lower_value(base)?)?;
                     let p = match op {
@@ -782,8 +787,6 @@ impl<'a> FnLower<'a> {
                     }
                     _ => return Err(CompileError::new("internal lowering error: indexing a non-indexable type", e.span)),
                 };
-                let (iop, ity) = Self::as_scalar(self.lower_value(index)?)?;
-                let idx_i64 = self.to_index_i64(iop, ity, &self.checked.expr_ty[&index.id].clone());
                 let elem_size = size_of(&elem_ty, &self.checked.structs, &self.checked.enums);
                 match &peeled {
                     Ty::Vec(_) => {

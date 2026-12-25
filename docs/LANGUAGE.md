@@ -1,6 +1,6 @@
 # FLUX Language Reference (v0.2.0)
 
-This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. The current development version is Part 11 (enums, pattern matching, methods and traits, and modules/imports so far). Installation and platform status are in [INSTALL.md](INSTALL.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
+This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. The current development version is Part 11 (enums, pattern matching, methods and traits, modules/imports, and non-lexical lifetimes so far). Installation and platform status are in [INSTALL.md](INSTALL.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Program structure
 
@@ -217,24 +217,28 @@ All fields must be initialized exactly once in a struct literal; field order doe
 
 - `Copy` types: scalars, `bool`, `str`, raw pointers, shared references `&T`, arrays of `Copy`, structs whose fields are all `Copy`.
 - Move-only types: `String`, `Vec<T>`, `Task<T>`, `GpuBuf<T>`, `&mut T`, slices, arrays/structs containing any move-only type.
-- Assigning a move-only value to a new binding, passing it by value, returning it, or storing it in an aggregate moves it. Using a moved binding afterwards is a compile error. Reinitializing a moved mutable binding is allowed when the borrow checker can track it locally.
+- Assigning a move-only value to a new binding, passing it by value, returning it, or storing it in an aggregate moves it. Using a moved binding afterwards is a compile error. Reinitializing a moved mutable binding is allowed when the borrow checker can track it locally. Moving a borrowed value is rejected while any reference holder is live.
 - `Vec`, `String`, `Bytes`, `HashMap`, `HashSet`, `Deque`, `Queue`, `PriorityQueue`, `LinkedList`, and `GpuBuf` free their resources at end of scope, on early `return`, and along drop-flag-aware branches. Element destructors for `Vec<T>`, arrays, and structs run on drop. `join` consumes a `Task<T>` and retrieves its result. Standard collections are move-only: passing or returning one transfers ownership, and using it after a move is a compile error.
 - Arrays of owned values are built with array literals (`[a, b]`) and drop each element. The repeat form `[value; N]` requires a `Copy` element type in v0.2; repeating a non-`Copy` value such as `String` or `Vec` is a compile error because it would share one owned buffer between elements.
 - Raw pointers are not tracked by the borrow checker after creation; dereferencing them is `unsafe` and the programmer is responsible for validity.
 
 ## Borrow checker
 
-The checker is deliberately simple and conservative: loans last until the end of the lexical scope (no non-lexical lifetimes yet).
+The checker uses non-lexical lifetimes (NLL): a loan ends after the last use of every reference binding that holds it on each control-flow path, not at the end of the lexical scope.
 
 - A borrow `&place` / `&mut place` can only be used directly as a `let` initializer, a call argument, or on the left of a cast to a raw pointer.
-- While a place has an active shared loan, mutating it is an error. While it has an active mutable loan, both mutating it and creating another loan are errors.
+- Every loan records the reference bindings that hold it. A direct `let r = &place` / `let r = &mut place` creates the holder `r`; copying a shared `&T` (`let q = r`) adds `q` as a holder; moving an `&mut T` (`let q = r`) transfers the holder from `r` to `q`. A loan stays active while at least one holder can still be used.
+- A backward liveness pass computes last uses across `if`/`else`, `match` (with arm-entry pruning), short-circuit `&&`/`||`, blocks and `while`/`for`/`loop` fixed points. `break`, `continue` and `return` follow their actual exit/header/function edges, so code before a `break` or `return` does not keep a backedge loan alive. Loans are pruned after statements and expressions and at branch joins once no holder is live; loop headers keep a loan active while a reference is used on the next iteration or backedge. A reference that is never used (or is dead before a loop) holds no loan.
+- Evaluation order follows lowering: call arguments and aggregate fields run left to right, an index expression runs before the base storage is loaded, assignment RHS runs before LHS mutation (compound assignment loads the LHS first and blocks LHS base mutation while the RHS runs), and a method receiver place/pointer is evaluated before its arguments. For function calls, a non-reference argument releases a last-used reference before later arguments (so `f(h(r), &mut x)` is allowed); passing the reference itself keeps its loan active for the whole call (so `f(r, &mut x)` is rejected). For method calls, the receiver root is reserved while arguments run: simple receiver places allow a last-used reference argument to end before the receiver access (so `p.add(touch(r))`, `v.push(v.len())` and nested stable-receiver calls work), while complex receiver expressions such as indexes reserve the base and withhold argument pruning. Side-effecting receivers that would invalidate earlier arguments (for example `take(p).method(touch(r))` or `make(&mut p).method(touch(r))`) are rejected while the reference is live.
+- While a place has an active shared loan, mutating it is an error. While it has an active mutable loan, mutating it, moving it, and creating another loan (shared or mutable) are errors. Moving a borrowed value is an error while a holder is live.
 - Borrowing a moved value or mutating through a shared reference is an error.
-- References cannot escape a function, be stored in fields/arrays/`Vec`, or be borrowed again.
+- References cannot escape a function or block, be stored in struct/enum fields, arrays or `Vec`, or be reassigned. Returning a reference, returning a borrow, a borrow as a block/`if`/`match` result, reference fields/variants/elements and reference reassignment are compile errors. A borrowed match scrutinee keeps its loan live through pattern tests, guards and arm bodies, so mutating or moving the matched place inside the match is rejected. A defensive scope-exit check also rejects any loan that would still have a live holder when its declaring scope ends (a dangling reference); current type rules already reject known escape routes, so this is a backstop.
 - `&mut` handles are move-only to prevent duplicating unique access.
 - Reference parameters are immutable bindings; mutating through `&mut T` is allowed for fields/indexed places of the pointee, and kernel `&mut [T]` slices can be assigned.
 - To let a kernel or `gpu.write` mutate a `GpuBuf`, its binding must be declared `let mut`.
+- Limits: loans are tracked per root place binding (a loan on a field or element keeps the whole variable borrowed), raw pointers are not tracked by the borrow checker after creation, and receiver protection is conservative for complex/index receivers and nested mutating calls.
 
-Compile-fail tests in [tests/compile_fail](../tests/compile_fail) demonstrate use-after-move, double mutable borrow, mutation while borrowed, `unsafe` requirements, and GPU `f64` rejection.
+Compile-fail tests in [tests/compile_fail](../tests/compile_fail) demonstrate use-after-move, double mutable borrow, mutation while borrowed, live-alias/loop-backedge borrow conflicts, dangling-reference rejections, `unsafe` requirements, and GPU `f64` rejection.
 
 ## `unsafe` and FFI
 
@@ -252,7 +256,7 @@ unsafe {
 
 ## Built-in functions and methods
 
-Builtins (not user-definable; reserved names). All collection operations borrow existing storage through `&`/`&mut` references: read-only algorithms and reductions never copy the input, mutating ones write through `&mut`, and the lexical borrow checker rejects mutation while borrowed and conflicting loans. There is no separate CPU slice type; functions accept `&Vec<T>` or `&[T; N]` and owned handles move when passed by value.
+Builtins (not user-definable; reserved names). All collection operations borrow existing storage through `&`/`&mut` references: read-only algorithms and reductions never copy the input, mutating ones write through `&mut`, and the NLL borrow checker rejects mutation while borrowed and conflicting loans. There is no separate CPU slice type; functions accept `&Vec<T>` or `&[T; N]` and owned handles move when passed by value.
 
 ### Core, collections, and strings
 
@@ -363,4 +367,4 @@ See [GPU.md](GPU.md) for the full description. In short:
 
 ## Not supported yet
 
-Traits, interfaces, and generic bounds; closures and function values; user-defined `impl` methods; modules, imports, visibility; `for` over iterators or ranges as values; tuple types/patterns; or-patterns and rest patterns; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/file I/O APIs (only `time_ns` and the Part 8 in-memory collections, algorithms, numeric, hashing, compression, and explicit GPU transfer APIs); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; package manager or per-item dependency incremental compilation (the driver has a whole-program native-build cache keyed by exact LLVM IR; set `FLUXC_CACHE_DIR`, or an empty value to disable); atomics, mutexes/rwlocks, barriers, typed channels, `async`/`await` and owned-value transfer across tasks (current concurrency is `spawn`/`join`/`cancel` with Copy scalar arguments/results, parallel loops/builtins, `i64` channels and pool shutdown).
+Trait objects/interfaces and generic trait declarations (traits and generic bounds are implemented); closures and function values; `for` over iterators or ranges as values; tuple types/patterns; or-patterns and rest patterns; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/file I/O APIs (only `time_ns` and the Part 8 in-memory collections, algorithms, numeric, hashing, compression, and explicit GPU transfer APIs); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; package manager or per-item dependency incremental compilation (the driver has a whole-program native-build cache keyed by exact LLVM IR; set `FLUXC_CACHE_DIR`, or an empty value to disable); atomics, mutexes/rwlocks, barriers, typed channels, `async`/`await` and owned-value transfer across tasks (current concurrency is `spawn`/`join`/`cancel` with Copy scalar arguments/results, parallel loops/builtins, `i64` channels and pool shutdown).
