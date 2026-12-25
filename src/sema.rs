@@ -11,6 +11,17 @@ fn unresolved_const_name(message: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Formats a flattened declaration name with its source module path for
+/// user-facing diagnostics (for example `shapes__Rect` -> `shapes::Rect`).
+fn module_qualified_name(flat_name: &str, module_path: &[String]) -> String {
+    if module_path.is_empty() {
+        return flat_name.to_string();
+    }
+    let prefix = format!("{}__", module_path.join("__"));
+    let base = flat_name.strip_prefix(&prefix).unwrap_or(flat_name);
+    format!("{}::{}", module_path.join("::"), base)
+}
+
 pub type BindingId = u32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -405,6 +416,10 @@ pub struct StructInstance {
     pub name: String,
     pub type_args: Vec<Ty>,
     pub fields: Vec<(String, Ty)>,
+    /// Per-field `pub` flag in declaration order.
+    pub field_pub: Vec<bool>,
+    /// Module where the struct is declared; private fields are visible there and in descendants.
+    pub module_path: Vec<String>,
     pub span: Span,
 }
 
@@ -436,6 +451,8 @@ pub struct EnumInstance {
 pub struct FnInstance {
     pub name: String,
     pub orig_name: String,
+    /// Module where this function or method body is written.
+    pub module_path: Vec<String>,
     pub is_generic: bool,
     pub is_extern: bool,
     pub params: Vec<(String, Ty)>,
@@ -504,6 +521,12 @@ pub struct MethodEntry {
     pub impl_params: Vec<String>,
     pub target_te: TypeExpr,
     pub has_self: bool,
+    pub is_pub: bool,
+    /// Module that controls access: the impl module for inherent methods, or
+    /// the trait's module for trait impl and default methods.
+    pub module_path: Vec<String>,
+    /// Qualified trait name when the method is private because its trait is private.
+    pub private_trait: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -527,6 +550,8 @@ struct FnCtx {
     loop_depth: u32,
     in_kernel: bool,
     type_env: HashMap<String, Ty>,
+    /// Module path of the function body being checked, used for member visibility.
+    module_path: Vec<String>,
 }
 
 impl FnCtx {
@@ -750,6 +775,7 @@ impl Checker {
                         decl: FnDecl {
                             name: e.name.clone(),
                             is_pub: e.is_pub,
+                            module_path: Vec::new(),
                             type_params: vec![],
                             type_bounds: vec![],
                             params: e.params.clone(),
@@ -876,6 +902,14 @@ impl Checker {
                     target_te: imp.target.clone(),
                 });
             }
+            let trait_vis = imp.trait_name.as_ref().map(|tr| {
+                let td = &traits[tr];
+                (
+                    td.is_pub,
+                    td.module_path.clone(),
+                    if td.is_pub { None } else { Some(module_qualified_name(&td.name, &td.module_path)) },
+                )
+            });
             let mut declared_methods = HashSet::new();
             for m in &imp.methods {
                 if !declared_methods.insert(m.name.clone()) {
@@ -893,7 +927,7 @@ impl Checker {
                         return Err(CompileError::new(format!("duplicate or ambiguous method '{}' for type '{}'", m.name, owner), m.span));
                     }
                 }
-                let entry = self.register_method(&owner, &imp, m.clone())?;
+                let entry = self.register_method(&owner, &imp, m.clone(), trait_vis.clone())?;
                 self.methods.entry((owner.clone(), m.name.clone())).or_default().push(entry);
             }
             if let Some(tr) = &imp.trait_name {
@@ -910,7 +944,7 @@ impl Checker {
                             return Err(CompileError::new(format!("duplicate or ambiguous method '{}' for type '{}'", tm.decl.name, owner), imp.span));
                         }
                     }
-                    let entry = self.register_method(&owner, &imp, tm.decl.clone())?;
+                    let entry = self.register_method(&owner, &imp, tm.decl.clone(), trait_vis.clone())?;
                     self.methods.entry((owner.clone(), tm.decl.name.clone())).or_default().push(entry);
                 }
             }
@@ -951,7 +985,13 @@ impl Checker {
         Ok(())
     }
 
-    fn register_method(&mut self, owner: &str, imp: &ImplDecl, mut m: FnDecl) -> Result<MethodEntry, CompileError> {
+    fn register_method(
+        &mut self,
+        owner: &str,
+        imp: &ImplDecl,
+        mut m: FnDecl,
+        trait_vis: Option<(bool, Vec<String>, Option<String>)>,
+    ) -> Result<MethodEntry, CompileError> {
         if m.type_params.len() != m.type_bounds.len() {
             return Err(CompileError::new("internal error: mismatched method type bounds", m.span));
         }
@@ -980,6 +1020,13 @@ impl Checker {
         combined_params.extend(m.type_params.iter().cloned());
         let mut combined_bounds = imp.type_bounds.clone();
         combined_bounds.extend(m.type_bounds.iter().cloned());
+        let (method_is_pub, method_module_path, private_trait) = match &trait_vis {
+            Some((trait_pub, trait_module, private_trait)) => {
+                (*trait_pub, trait_module.clone(), private_trait.clone())
+            }
+            None => (m.is_pub, m.module_path.clone(), None),
+        };
+        m.is_pub = method_is_pub;
         let base_method_name = format!("{}__{}", owner, m.name);
         let mut method_name = base_method_name.clone();
         let mut suffix = 2usize;
@@ -998,6 +1045,9 @@ impl Checker {
             impl_params: imp.type_params.clone(),
             target_te: imp.target.clone(),
             has_self,
+            is_pub: method_is_pub,
+            module_path: method_module_path,
+            private_trait,
         })
     }
 
@@ -1119,6 +1169,7 @@ impl Checker {
             env.insert(p.clone(), a.clone());
         }
         let mut fields = Vec::new();
+        let mut field_pub = Vec::new();
         for f in &tmpl.fields {
             let t = self.resolve_type(&f.ty, &env, false)?;
             if type_contains_ref(&t) {
@@ -1128,6 +1179,7 @@ impl Checker {
                 return Err(CompileError::new("struct fields must have a sized, non-unit type", f.span));
             }
             fields.push((f.name.clone(), t));
+            field_pub.push(f.is_pub);
         }
         self.structs_in_progress.remove(&key);
         let id = self.out.structs.len() as u32;
@@ -1136,7 +1188,16 @@ impl Checker {
         } else {
             format!("{}<{}>", tmpl.name, args.iter().map(display_ty).collect::<Vec<_>>().join(", "))
         };
-        self.out.structs.push(StructInstance { id, template: template_idx, name, type_args: args, fields, span });
+        self.out.structs.push(StructInstance {
+            id,
+            template: template_idx,
+            name,
+            type_args: args,
+            fields,
+            field_pub,
+            module_path: tmpl.module_path.clone(),
+            span,
+        });
         self.struct_inst_by_key.insert(key, id);
         Ok(id)
     }

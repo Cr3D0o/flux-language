@@ -825,6 +825,9 @@ struct RewriteCtx<'a> {
 }
 
 impl<'a> RewriteCtx<'a> {
+    fn current_module_path(&self) -> Vec<String> {
+        self.modules[self.current].path.clone()
+    }
     fn fresh_id(&mut self) -> NodeId {
         let id = self.next_id;
         self.next_id += 1;
@@ -1380,6 +1383,7 @@ fn collect_pattern_bindings(p: &Pattern, f: &mut impl FnMut(&str)) {
 
 fn rewrite_fn(f: &FnDecl, ctx: &mut RewriteCtx) -> Result<FnDecl, CompileError> {
     let is_pub = f.is_pub;
+    let module_path = ctx.current_module_path();
     let name = f.name.clone();
     let type_bounds = ctx.rewrite_bounds(&f.type_bounds);
     let saved_shadow = ctx.type_shadow.clone();
@@ -1400,7 +1404,7 @@ fn rewrite_fn(f: &FnDecl, ctx: &mut RewriteCtx) -> Result<FnDecl, CompileError> 
     let body = ctx.rewrite_block(&f.body);
     ctx.type_shadow = saved_shadow;
     ctx.scopes = saved_scopes;
-    Ok(FnDecl { name, is_pub, type_params: f.type_params.clone(), type_bounds, params, ret, body, span: f.span })
+    Ok(FnDecl { name, is_pub, module_path, type_params: f.type_params.clone(), type_bounds, params, ret, body, span: f.span })
 }
 
 fn rewrite_item(
@@ -1434,11 +1438,12 @@ fn rewrite_item(
             let fields = s
                 .fields
                 .iter()
-                .map(|f| FieldDecl { name: f.name.clone(), ty: ctx.rewrite_type(&f.ty), span: f.span })
+                .map(|f| FieldDecl { name: f.name.clone(), ty: ctx.rewrite_type(&f.ty), is_pub: f.is_pub, span: f.span })
                 .collect();
             ctx.type_shadow = saved_shadow;
             ctx.scopes = saved_scopes;
-            Ok(Item::Struct(StructDecl { name, is_pub: s.is_pub, type_params: s.type_params, fields, span: s.span }))
+            let module_path = ctx.current_module_path();
+            Ok(Item::Struct(StructDecl { name, is_pub: s.is_pub, module_path, type_params: s.type_params, fields, span: s.span }))
         }
         Item::Enum(e) => {
             let name = ctx.env.type_names.get(&e.name).cloned().unwrap_or(e.name);
@@ -1456,7 +1461,7 @@ fn rewrite_item(
                     }
                     VariantPayloadDecl::Named(fs) => VariantPayloadDecl::Named(
                         fs.iter()
-                            .map(|f| FieldDecl { name: f.name.clone(), ty: ctx.rewrite_type(&f.ty), span: f.span })
+                            .map(|f| FieldDecl { name: f.name.clone(), ty: ctx.rewrite_type(&f.ty), is_pub: f.is_pub, span: f.span })
                             .collect(),
                     ),
                 };
@@ -1464,7 +1469,8 @@ fn rewrite_item(
             }
             ctx.type_shadow = saved_shadow;
             ctx.scopes = saved_scopes;
-            Ok(Item::Enum(EnumDecl { name, is_pub: e.is_pub, type_params: e.type_params, variants, span: e.span }))
+            let module_path = ctx.current_module_path();
+            Ok(Item::Enum(EnumDecl { name, is_pub: e.is_pub, module_path, type_params: e.type_params, variants, span: e.span }))
         }
         Item::Impl(im) => {
             let trait_name = im.trait_name.map(|t| ctx.env.type_names.get(&t).cloned().unwrap_or(t));
@@ -1513,7 +1519,8 @@ fn rewrite_item(
                 methods.push(TraitMethodDecl { decl, has_default: m.has_default });
             }
             ctx.type_shadow = saved_shadow;
-            Ok(Item::Trait(TraitDecl { name, is_pub: t.is_pub, type_params: t.type_params, methods, span: t.span }))
+            let module_path = ctx.current_module_path();
+            Ok(Item::Trait(TraitDecl { name, is_pub: t.is_pub, module_path, type_params: t.type_params, methods, span: t.span }))
         }
         Item::Const(c) => {
             let name = ctx.env.value_names.get(&c.name).cloned().unwrap_or(c.name);

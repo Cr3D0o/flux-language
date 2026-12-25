@@ -223,6 +223,7 @@ def main():
         ("language_enum_methods.flux", "12\n12\n0\n-1\nfalse\n105\n10"),
         ("language_method_specialization.flux", "3\n3\n9\n0\n3\n7\n2\n3"),
         ("language_modules/main.flux", "12\n36\n7\n42\n36\n2\n15\n2\n22\n1\n5\n4\n6"),
+        ("language_module_visibility/main.flux", "3\n9\n7\n107\n12\n1019\n18\n36\n2"),
         ("nested_spawn.flux", "42"),
         ("repeated_spawn.flux", "40000"),
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),
@@ -1471,15 +1472,35 @@ def main():
                       and rr_r.stdout.strip() == "Hello, FLUX!")
     p10("install script installs a working fluxc into a prefix", ok_install, (rr_install.stdout, rr_install.stderr))
     shutil.rmtree(part10_td, ignore_errors=True)
+    # Field and method visibility diagnostics must name the private member
+    # and the module-qualified type, not an internal flattened symbol.
+    visibility_messages = {
+        "bad_struct_field_private.flux": "field 'hidden' of struct 'geo::Point' is private",
+        "bad_struct_field_private_assign.flux": "field 'hidden' of struct 'geo::Point' is private",
+        "bad_struct_field_private_literal.flux": "field 'hidden' of struct 'geo::Point' is private",
+        "bad_struct_field_private_missing.flux": "field 'hidden' of struct 'geo::Point' is private",
+        "bad_method_private.flux": "method 'secret' of type 'geo::Point' is private",
+        "bad_associated_fn_private.flux": "associated function 'make' of type 'geo::Point' is private",
+        "bad_impl_private_field_access.flux": "field 'hidden' of struct 'geo::Point' is private",
+        "bad_method_private_cross_module_impl.flux": "method 'secret' of type 'geo::Point' is private",
+        "bad_private_trait_method.flux": "method 'leak' of type 'geo::Point' is private because trait 'geo::Hidden' is private",
+        "bad_private_trait_default_method.flux": "method 'leak' of type 'geo::Point' is private because trait 'geo::Hidden' is private",
+        "bad_private_trait_associated_fn.flux": "associated function 'make' of type 'geo::Point' is private because trait 'geo::Hidden' is private",
+        "private_field_access": "field 'hidden' of struct 'shapes::Rect' is private",
+        "private_method_call": "method 'secret' of type 'shapes::Rect' is private",
+        "private_associated_call": "associated function 'origin' of type 'shapes::Rect' is private",
+    }
     for path in sorted((ROOT / "tests" / "compile_fail").glob("*.flux")):
         r = run([str(FLUXC), "check", str(path)])
-        ok = r.returncode != 0 and "error:" in r.stderr
+        expected_msg = visibility_messages.get(path.name)
+        ok = r.returncode != 0 and "error:" in r.stderr and (expected_msg is None or expected_msg in r.stderr)
         print(f"{'PASS' if ok else 'FAIL'} compile-fail {path.name}: {r.stderr.strip().splitlines()[0] if r.stderr.strip() else 'no diagnostic'}")
         if not ok:
             failures += 1
     for path in sorted((ROOT / "tests" / "compile_fail" / "modules_cases").glob("*/main.flux")):
         r = run([str(FLUXC), "check", str(path)])
-        ok = r.returncode != 0 and "error:" in r.stderr
+        expected_msg = visibility_messages.get(path.parent.name)
+        ok = r.returncode != 0 and "error:" in r.stderr and (expected_msg is None or expected_msg in r.stderr)
         print(f"{'PASS' if ok else 'FAIL'} compile-fail module {path.parent.name}: {r.stderr.strip().splitlines()[0] if r.stderr.strip() else 'no diagnostic'}")
         if not ok:
             failures += 1

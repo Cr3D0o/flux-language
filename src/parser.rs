@@ -168,7 +168,7 @@ impl Parser {
         let params = self.param_list()?;
         let ret = if self.eat(&TokenKind::Arrow) { Some(self.type_expr()?) } else { None };
         let body = self.block()?;
-        Ok(FnDecl { name, is_pub, type_params, type_bounds, params, ret, body, span })
+        Ok(FnDecl { name, is_pub, module_path: Vec::new(), type_params, type_bounds, params, ret, body, span })
     }
 
     fn type_params_full(&mut self) -> Result<(Vec<String>, Vec<Vec<String>>), CompileError> {
@@ -265,12 +265,12 @@ impl Parser {
                 (Block { stmts: vec![], tail: None, span: mspan }, false)
             };
             methods.push(TraitMethodDecl {
-                decl: FnDecl { name: mname, is_pub: true, type_params: mtparams, type_bounds: mtbounds, params, ret, body, span: mspan },
+                decl: FnDecl { name: mname, is_pub: true, module_path: Vec::new(), type_params: mtparams, type_bounds: mtbounds, params, ret, body, span: mspan },
                 has_default,
             });
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(TraitDecl { name, is_pub, type_params, methods, span })
+        Ok(TraitDecl { name, is_pub, module_path: Vec::new(), type_params, methods, span })
     }
 
     fn impl_decl(&mut self, is_pub: bool) -> Result<ImplDecl, CompileError> {
@@ -309,18 +309,18 @@ impl Parser {
         let mut fields = Vec::new();
         while !self.at(&TokenKind::RBrace) {
             let fspan = self.span();
-            let _field_pub = self.eat(&TokenKind::Pub);
+            let field_pub = self.eat(&TokenKind::Pub);
             let fname = self.ident()?;
             self.expect(&TokenKind::Colon, "':'")?;
             let ty = self.type_expr()?;
-            fields.push(FieldDecl { name: fname, ty, span: fspan });
+            fields.push(FieldDecl { name: fname, ty, is_pub: field_pub, span: fspan });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         let _ = self.eat(&TokenKind::Semi);
-        Ok(StructDecl { name, is_pub, type_params, fields, span })
+        Ok(StructDecl { name, is_pub, module_path: Vec::new(), type_params, fields, span })
     }
 
     fn enum_decl(&mut self, is_pub: bool) -> Result<EnumDecl, CompileError> {
@@ -347,11 +347,11 @@ impl Parser {
                 let mut fields = Vec::new();
                 while !self.at(&TokenKind::RBrace) {
                     let fspan = self.span();
-                    let _field_pub = self.eat(&TokenKind::Pub);
+                    let field_pub = self.eat(&TokenKind::Pub);
                     let fname = self.ident()?;
                     self.expect(&TokenKind::Colon, "':'")?;
                     let ty = self.type_expr()?;
-                    fields.push(FieldDecl { name: fname, ty, span: fspan });
+                    fields.push(FieldDecl { name: fname, ty, is_pub: field_pub, span: fspan });
                     if !self.eat(&TokenKind::Comma) {
                         break;
                     }
@@ -368,7 +368,7 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         let _ = self.eat(&TokenKind::Semi);
-        Ok(EnumDecl { name, is_pub, type_params, variants, span })
+        Ok(EnumDecl { name, is_pub, module_path: Vec::new(), type_params, variants, span })
     }
 
     fn const_decl(&mut self, is_pub: bool) -> Result<ConstDecl, CompileError> {

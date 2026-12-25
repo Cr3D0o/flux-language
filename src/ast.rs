@@ -49,6 +49,8 @@ pub enum UseTree {
 pub struct FnDecl {
     pub name: String,
     pub is_pub: bool,
+    /// Module path where this declaration is written (empty for the crate root).
+    pub module_path: Vec<String>,
     pub type_params: Vec<String>,
     pub type_bounds: Vec<Vec<String>>,
     pub params: Vec<Param>,
@@ -68,6 +70,8 @@ pub struct Param {
 pub struct StructDecl {
     pub name: String,
     pub is_pub: bool,
+    /// Module path where this struct is defined (empty for the crate root).
+    pub module_path: Vec<String>,
     pub type_params: Vec<String>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
@@ -77,6 +81,7 @@ pub struct StructDecl {
 pub struct FieldDecl {
     pub name: String,
     pub ty: TypeExpr,
+    pub is_pub: bool,
     pub span: Span,
 }
 
@@ -84,6 +89,8 @@ pub struct FieldDecl {
 pub struct EnumDecl {
     pub name: String,
     pub is_pub: bool,
+    /// Module path where this enum is defined (empty for the crate root).
+    pub module_path: Vec<String>,
     pub type_params: Vec<String>,
     pub variants: Vec<EnumVariantDecl>,
     pub span: Span,
@@ -118,6 +125,8 @@ pub struct ImplDecl {
 pub struct TraitDecl {
     pub name: String,
     pub is_pub: bool,
+    /// Module path where this trait is defined (empty for the crate root).
+    pub module_path: Vec<String>,
     pub type_params: Vec<String>,
     pub methods: Vec<TraitMethodDecl>,
     pub span: Span,

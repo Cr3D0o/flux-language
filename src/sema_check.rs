@@ -51,6 +51,7 @@ impl Checker {
                 loop_depth: 0,
                 in_kernel: true,
                 type_env: HashMap::new(),
+                module_path: Vec::new(),
             };
             let body_ty = self.check_block(&decl.body, Some(&Ty::Unit), &mut ctx)?;
             if !matches!(body_ty, Ty::Unit | Ty::Never) {
@@ -245,6 +246,7 @@ impl Checker {
         self.out.functions.push(FnInstance {
             name: symbol.clone(),
             orig_name: decl.name.clone(),
+            module_path: decl.module_path.clone(),
             is_generic,
             is_extern,
             params,
@@ -362,6 +364,7 @@ impl Checker {
             loop_depth: 0,
             in_kernel: false,
             type_env: inst.type_env.clone(),
+            module_path: inst.module_path.clone(),
         };
         let ty = self.check_block(&body, Some(&inst.ret), &mut ctx)?;
         if !ty_matches(&ty, &inst.ret) {
@@ -604,11 +607,17 @@ impl Checker {
                 let Ty::Struct(sid) = peeled else {
                     return Err(CompileError::new(format!("field access on type {}; only structs have fields", display_ty(&base_ty)), span));
                 };
-                let inst = &self.out.structs[sid as usize];
-                let Some((fidx, (_, fty))) = inst.fields.iter().enumerate().find(|(_, (n, _))| n == name) else {
-                    return Err(CompileError::new(format!("struct '{}' has no field '{name}'", inst.name), span));
+                let (fidx, fty, field_pub, owner_path, owner_name) = {
+                    let inst = &self.out.structs[sid as usize];
+                    let Some((fidx, (_, fty))) = inst.fields.iter().enumerate().find(|(_, (n, _))| n == name) else {
+                        return Err(CompileError::new(format!("struct '{}' has no field '{name}'", inst.name), span));
+                    };
+                    let owner_name = module_qualified_name(&self.struct_templates[inst.template].name, &inst.module_path);
+                    (fidx, fty.clone(), inst.field_pub[fidx], inst.module_path.clone(), owner_name)
                 };
-                let fty = fty.clone();
+                if !field_pub && !ctx.module_path.starts_with(&owner_path) {
+                    return Err(CompileError::new(format!("field '{name}' of struct '{owner_name}' is private"), span));
+                }
                 self.out.field_index.insert(e.id, fidx);
                 fty
             }
@@ -685,20 +694,31 @@ impl Checker {
                     return Err(CompileError::new(format!("struct '{}' needs type arguments; add a turbofish like {}::<...> or a type annotation", name, name), span));
                 };
                 let inst = self.out.structs[sid as usize].clone();
+                let owner_display = module_qualified_name(&self.struct_templates[inst.template].name, &inst.module_path);
                 let mut seen = HashSet::new();
                 for (fname, fexpr) in fields {
                     if !seen.insert(fname.clone()) {
                         return Err(CompileError::new(format!("field '{fname}' is initialized more than once"), fexpr.span));
                     }
-                    let Some((_, fty)) = inst.fields.iter().find(|(n, _)| n == fname) else {
+                    let Some((fidx, (_, fty))) = inst.fields.iter().enumerate().find(|(_, (n, _))| n == fname) else {
                         return Err(CompileError::new(format!("struct '{}' has no field '{fname}'", inst.name), fexpr.span));
                     };
+                    if !inst.field_pub[fidx] && !ctx.module_path.starts_with(&inst.module_path) {
+                        return Err(CompileError::new(format!("field '{fname}' of struct '{owner_display}' is private"), fexpr.span));
+                    }
                     let aty = self.check_expr(fexpr, Some(fty), false, ctx)?;
                     if !ty_matches(&aty, fty) {
                         return Err(CompileError::new(format!("field '{fname}' expects {} but got {}", display_ty(fty), display_ty(&aty)), fexpr.span));
                     }
                 }
                 if seen.len() != inst.fields.len() {
+                    if !ctx.module_path.starts_with(&inst.module_path) {
+                        for (fidx, (fname, _)) in inst.fields.iter().enumerate() {
+                            if !seen.contains(fname) && !inst.field_pub[fidx] {
+                                return Err(CompileError::new(format!("field '{fname}' of struct '{owner_display}' is private"), span));
+                            }
+                        }
+                    }
                     for (fname, _) in &inst.fields {
                         if !seen.contains(fname) {
                             return Err(CompileError::new(format!("missing field '{fname}' in literal for '{}'", inst.name), span));
@@ -1839,6 +1859,41 @@ impl Checker {
         }
     }
 
+    /// Formats a method owner type with its defining module for diagnostics.
+    fn method_owner_display(&self, owner_name: &str) -> String {
+        if let Some(&tidx) = self.struct_by_name.get(owner_name) {
+            let tmpl = &self.struct_templates[tidx];
+            module_qualified_name(&tmpl.name, &tmpl.module_path)
+        } else if let Some(&tidx) = self.enum_by_name.get(owner_name) {
+            let tmpl = &self.enum_templates[tidx];
+            module_qualified_name(&tmpl.name, &tmpl.module_path)
+        } else {
+            owner_name.to_string()
+        }
+    }
+
+    fn check_method_access(
+        &self,
+        kind: &str,
+        name: &str,
+        owner_name: &str,
+        entry: &MethodEntry,
+        ctx: &FnCtx,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        if entry.is_pub || ctx.module_path.starts_with(&entry.module_path) {
+            return Ok(());
+        }
+        let owner = self.method_owner_display(owner_name);
+        let message = match &entry.private_trait {
+            Some(trait_name) => {
+                format!("{kind} '{name}' of type '{owner}' is private because trait '{trait_name}' is private")
+            }
+            None => format!("{kind} '{name}' of type '{owner}' is private"),
+        };
+        Err(CompileError::new(message, span))
+    }
+
     fn owner_name_of_ty(&self, ty: &Ty) -> Option<String> {
         Some(match ty {
             Ty::Struct(id) => {
@@ -2090,6 +2145,7 @@ impl Checker {
             }
             return Ok(None);
         };
+        self.check_method_access("method", name, &owner_name, &entry, ctx, span)?;
         if !entry.has_self {
             return Err(CompileError::new(format!("associated function '{}' must be called as {}::{}(...)", name, owner_name, name), span));
         }
@@ -2232,6 +2288,7 @@ impl Checker {
                                         if !self.target_te_matches_ty(&entry.target_te, &entry.impl_params, &target, &mut check_binds) {
                                             continue;
                                         }
+                                        self.check_method_access("associated function", assoc_name, type_name, &entry, ctx, span)?;
                                         fenv.insert("Self".to_string(), target.clone());
                                         self.validate_trait_bounds(&decl, &fenv, span)?;
                                         let inst_idx = self.instantiate(entry.fn_tidx, &fenv)?;
@@ -2267,6 +2324,7 @@ impl Checker {
             }
             return Ok(None);
         };
+        self.check_method_access("associated function", assoc_name, &owner_name, &entry, ctx, span)?;
         if entry.has_self {
             return Err(CompileError::new(format!("method '{assoc_name}' requires a receiver; call it as value.{assoc_name}(...)"), span));
         }
