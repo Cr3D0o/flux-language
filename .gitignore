@@ -10,3 +10,4 @@ benchmarks/build/
 benchmarks/concurrency/build/
 benchmarks/stdlib/build/
 benchmarks/game/build/
+benchmarks/part11/build/

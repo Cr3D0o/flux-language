@@ -9,6 +9,10 @@ unpinned; millisecond-scale variation is 10–30%. Every language variant was
 checked for identical output before its numbers were recorded.
 
 Raw aggregated data: [benchmarks/results/part10.json](../benchmarks/results/part10.json).
+Part 11 FLUX-versus-Rust language-feature benchmarks (enums/pattern matching,
+methods/traits, modules, closures, NLL and async/tasks) are recorded in
+[BENCHMARKS.md](BENCHMARKS.md#part-11-flux-versus-rust-language-feature-benchmarks-december-26-2026)
+and [benchmarks/results/part11_language.json](../benchmarks/results/part11_language.json).
 Individual Part 10 snapshots: `cpu_part10.json`, `stdlib_part10.json`,
 `concurrency_part10.json`, `gpu_part10.json`, `profile_part10.json`,
 `part10_game.json` (all in `benchmarks/results/`). Historical Part 1–9 raw

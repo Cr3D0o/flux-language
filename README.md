@@ -46,7 +46,7 @@ FLUX is **not** a wrapper around Rust, a Rust transpiler, or a modified Rust com
 | Standard library (Part 8) | Collections (`HashMap`, `HashSet`, `Deque`, `Queue`, `PriorityQueue`, `LinkedList`, `Bytes`, `Vec`/`String` capacity helpers), stable/unstable sort, binary search, dedup, hashing, RLE, CRC32, floating reductions/statistics, deterministic parallel f32/f64 reductions, `matmul_f64`/`matmul_f32`, explicit `gpu.upload`/`gpu.download`; see [docs/LANGUAGE.md](docs/LANGUAGE.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
 | Automated profiling and performance intelligence (Part 9) | Opt-in CPU/GPU/memory/thread profiler (`fluxc profile`, `fluxc report`), evidence-backed recommendations, PGO (`--profile-use`), text/JSON reports and before/after comparisons; normal release builds contain no profiler object or instrumentation; see [docs/PROFILING.md](docs/PROFILING.md) |
 | Final audit, game-engine benchmarks and release tooling (Part 10) | `fluxc doctor`, help on stdout with exit 0, warning-free release build, stable-sort merge tail `memcpy`, `scripts/install.sh`, `Makefile`, game suite (particles, sprites, Metal sprite render vs native Metal), release docs/changelog; **308 PASS, 0 failures**; see [docs/AUDIT.md](docs/AUDIT.md) and [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md) |
-| Benchmarks against Rust, C, C++ and native Metal | Implemented; CPU, standard-library, concurrency, scheduler, profiling/PGO, game and GPU suites; results in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md) |
+| Benchmarks against Rust, C, C++ and native Metal | Implemented; CPU, standard-library, concurrency, scheduler, profiling/PGO, game, GPU and Part 11 language-feature (enums/pattern matching, methods/traits, modules, closures, NLL, async/tasks) suites; results in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
 | Async/await, standard library file/network I/O and process arguments, debug info | **Not implemented** |
 | Returning references, references in fields/enums/arrays/`Vec`, borrows escaping blocks | **Not implemented** (rejected with diagnostics) |
 | GPU `f64`, atomics, textures, kernel helper calls, automatic kernel fusion, MSL compiler CLI | **Not implemented** (`f64` is rejected because Metal does not support `double`; explicit `gpu.launch_threads`, threadgroup memory, barriers and subgroup operations are supported). CUDA/HIP backends exist but are **unverified on hardware**; Vulkan is verified only through MoltenVK translation (see [docs/GPU.md](docs/GPU.md)) |
@@ -89,6 +89,7 @@ python3 benchmarks/run.py   # builds and times FLUX, Rust, C, C++ CPU versions
 python3 benchmarks/concurrency/run.py --rebuild  # Part 4 concurrency suite: FLUX, C, C++, Rust
 python3 benchmarks/gpu/run.py --trials 3   # GPU suite: FLUX, native Metal, C, C++, Rust
 python3 benchmarks/profile/run.py          # Part 9 profiling/PGO benchmarks (small/medium/large)
+python3 benchmarks/part11/run.py           # Part 11 FLUX vs Rust language-feature benchmarks
 ./target/release/fluxc run benchmarks/gpu_bandwidth.flux
 ./target/release/fluxc run benchmarks/gpu_alloc.flux
 ```

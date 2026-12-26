@@ -26,6 +26,7 @@ bench:
 	python3 -u benchmarks/gpu/run.py --trials 3 --out benchmarks/results/gpu_part10.json
 	python3 -u benchmarks/profile/run.py --out benchmarks/results/profile_part10.json
 	python3 -u benchmarks/game/run.py --out benchmarks/results/part10_game.json
+	python3 -u benchmarks/part11/run.py --out benchmarks/results/part11_language.json
 	python3 benchmarks/release_report.py
 
 release-check: test
