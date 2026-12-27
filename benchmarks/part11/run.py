@@ -67,7 +67,7 @@ WORKLOADS = {
         "entry": {"flux": "nll.flux", "rust": "nll.rs"},
     },
     "async": {
-        "description": "Task fan-out/fan-in: 4 rounds of 8 independent 16M-step jobs; FLUX uses spawn/join on 8 pinned worker threads, Rust runs async fn futures with no suspension points (one poll each) on 8 scoped threads through a minimal block_on executor",
+        "description": "Task fan-out/fan-in: 4 rounds of 8 independent 16M-step jobs; FLUX uses async fn calls and .await on 8 pinned worker threads, Rust runs async fn futures with no suspension points (one poll each) on 8 scoped threads through a minimal block_on executor",
         "expected": "429499",
         "iters": 7,
         "warmup": 2,
@@ -224,7 +224,7 @@ def main():
             "notes": [
                 "Every timed and warmup run must print the same verified checksum for both languages; a mismatch fails the run.",
                 "The machine is shared and unpinned; millisecond-scale wall times carry run-to-run noise.",
-                "FLUX has no async/await syntax yet; its async workload uses the native spawn/join task pool with FLUX_THREADS=8 pinned by the runner. Rust runs async fn futures on 8 scoped threads through a small standard-library-only block_on executor. The Rust futures have no suspension points (each completes in one poll), so this benchmark measures parallel task fan-out/fan-in, not async scheduler suspension.",
+                "FLUX implements async fn and .await as eager tasks on its work-stealing pool with FLUX_THREADS=8 pinned by the runner: each async call schedules an outline job and returns Task<T>, and .await joins it (helping queued jobs while waiting). Rust runs async fn futures on 8 scoped threads through a small standard-library-only block_on executor. The benchmark jobs on both sides have no internal suspension points (the Rust futures complete in one poll), so this benchmark measures parallel task fan-out/fan-in, not a lazy-future poll scheduler.",
                 "NLL is a compile-time analysis, so the nll workload is a compile-time benchmark. It measures total compile time (parsing, checking, borrow analysis, codegen and linking) on a 120-function NLL-heavy file, not the isolated NLL phase; its runtime only validates the checksum.",
             ],
         },

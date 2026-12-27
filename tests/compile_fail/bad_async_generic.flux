@@ -1,0 +1,2 @@
+async fn f<T>(x: T) -> T { return x; }
+fn main() -> i32 { return 0; }

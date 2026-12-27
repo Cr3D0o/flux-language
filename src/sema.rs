@@ -540,6 +540,8 @@ pub struct EnumInstance {
 pub struct FnInstance {
     pub name: String,
     pub orig_name: String,
+    /// Declared with `async fn`: calls return `Task<R>`.
+    pub is_async: bool,
     /// Module where this function or method body is written.
     pub module_path: Vec<String>,
     pub is_generic: bool,
@@ -875,6 +877,7 @@ impl Checker {
                         decl: FnDecl {
                             name: e.name.clone(),
                             is_pub: e.is_pub,
+                            is_async: false,
                             module_path: Vec::new(),
                             type_params: vec![],
                             type_bounds: vec![],
@@ -940,6 +943,9 @@ impl Checker {
                 return Err(CompileError::new(format!("generic trait '{}' is not supported yet; use generic functions with trait bounds", tname), t.span));
             }
             for m in &t.methods {
+                if m.decl.is_async {
+                    return Err(CompileError::new("async trait methods are not supported yet; use async free functions", m.decl.span));
+                }
                 if m.decl.type_params.len() != m.decl.type_bounds.len() {
                     return Err(CompileError::new("internal error: mismatched type bounds", m.decl.span));
                 }
@@ -1012,6 +1018,9 @@ impl Checker {
             });
             let mut declared_methods = HashSet::new();
             for m in &imp.methods {
+                if m.is_async {
+                    return Err(CompileError::new("async methods are not supported yet; use async free functions", m.span));
+                }
                 if !declared_methods.insert(m.name.clone()) {
                     return Err(CompileError::new(format!("duplicate method '{}' in impl block", m.name), m.span));
                 }
@@ -1098,6 +1107,9 @@ impl Checker {
         mut m: FnDecl,
         trait_vis: Option<(bool, Vec<String>, Option<String>)>,
     ) -> Result<MethodEntry, CompileError> {
+        if m.is_async {
+            return Err(CompileError::new("async methods are not supported yet; use async free functions", m.span));
+        }
         if m.type_params.len() != m.type_bounds.len() {
             return Err(CompileError::new("internal error: mismatched method type bounds", m.span));
         }
@@ -1159,6 +1171,9 @@ impl Checker {
 
     fn collect_fn(&mut self, f: FnDecl, is_extern: bool) -> Result<(), CompileError> {
         let _ = is_extern;
+        if f.is_async && !f.type_params.is_empty() {
+            return Err(CompileError::new("generic async functions are not supported yet", f.span));
+        }
         if RESERVED_FNS.contains(&f.name.as_str()) {
             return Err(CompileError::new(format!("'{}' is a reserved builtin name", f.name), f.span));
         }

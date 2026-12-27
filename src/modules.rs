@@ -1437,7 +1437,7 @@ fn rewrite_fn(f: &FnDecl, ctx: &mut RewriteCtx) -> Result<FnDecl, CompileError> 
     let body = ctx.rewrite_block(&f.body);
     ctx.type_shadow = saved_shadow;
     ctx.scopes = saved_scopes;
-    Ok(FnDecl { name, is_pub, module_path, type_params: f.type_params.clone(), type_bounds, params, ret, body, span: f.span })
+    Ok(FnDecl { name, is_pub, is_async: f.is_async, module_path, type_params: f.type_params.clone(), type_bounds, params, ret, body, span: f.span })
 }
 
 fn rewrite_item(

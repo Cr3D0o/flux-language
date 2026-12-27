@@ -9,6 +9,7 @@ pub enum TokenKind {
     // Keywords
     Fn, Let, Mut, Return, If, Else, While, For, In, Loop, Break, Continue,
     Struct, Enum, Trait, Impl, Const, Comptime, As, True, False, Unsafe, Extern, Gpu, Spawn, Match, Mod, Use, Pub,
+    Async, Await,
     // Punctuation
     Plus, Minus, Star, Slash, Percent, Amp, Pipe, Caret, Bang,
     Lt, Gt, Eq, EqEq, Ne, Le, Ge, AndAnd, OrOr, Shl, Shr,
@@ -118,6 +119,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
                 "extern" => TokenKind::Extern,
                 "gpu" => TokenKind::Gpu,
                 "spawn" => TokenKind::Spawn,
+                "async" => TokenKind::Async,
+                "await" => TokenKind::Await,
                 _ => TokenKind::Ident(word.to_string()),
             };
             out.push(Token { kind, span });

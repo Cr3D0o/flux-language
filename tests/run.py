@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_FLUXC = ROOT / "target" / "release" / "fluxc"
 FLUXC = Path(os.environ.get("FLUXC", str(DEFAULT_FLUXC if DEFAULT_FLUXC.exists() else ROOT / "target" / "debug" / "fluxc")))
+ASYNC_EXPECTED = "42\n40\n91\n720\ntrue\n5\n10\n99\n3\n7\n42\n45\n10100\n21\n16\n101\n5"
 
 EXAMPLES = {
     "hello.flux": "Hello, FLUX!",
@@ -226,6 +227,7 @@ def main():
         ("language_module_visibility/main.flux", "3\n9\n7\n107\n12\n1019\n18\n36\n2"),
         ("language_nll.flux", "2\n20\n5\n8\n13\n12\n13\n6\n6\n0\n8\n6\n5\n9\n4\n3\n5\n5\n2\n6\n2\n2\n2\n3\n42\n2\n2\n7"),
         ("language_closures.flux", "25\n5\n11\n11\n27\n5\n12\n-1\n21\n22\n9\n123\n8\n10\n47\n30\n3\n2\n16\n5\n30\n6\n2"),
+        ("language_async.flux", ASYNC_EXPECTED),
         ("nested_spawn.flux", "42"),
         ("repeated_spawn.flux", "40000"),
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),
@@ -260,6 +262,22 @@ def main():
     if not par_ok:
         failures += 1
         print("  ", par_details)
+    # Async/await tasks, including nested awaits, must give identical results
+    # with one worker (inline helping) and with several workers.
+    async_file = ROOT / "tests" / "runtime" / "language_async.flux"
+    async_ok = True
+    async_details = []
+    for workers in ("1", "2", "4", "8"):
+        env = dict(os.environ)
+        env["FLUX_THREADS"] = workers
+        r = run([str(FLUXC), "run", str(async_file)], env=env)
+        if r.returncode != 0 or r.stdout.strip() != ASYNC_EXPECTED:
+            async_ok = False
+            async_details.append((workers, r.returncode, r.stdout[:200], r.stderr[:300]))
+    print(f"{'PASS' if async_ok else 'FAIL'} runtime async/await deterministic across worker counts")
+    if not async_ok:
+        failures += 1
+        print("  ", async_details)
     # Auto-parallel loops must also work through collection reference parameters.
     ref_file = ROOT / "tests" / "runtime" / "concurrency_ref_params.flux"
     r = run([str(FLUXC), "run", str(ref_file), "--stats"])
@@ -549,6 +567,7 @@ def main():
                 ("examples/string_growth.flux", "23\nababababababababababXYZ"),
                 ("examples/vec_nested_grow.flux", "20\n1980"),
                 ("tests/runtime/repeated_spawn.flux", "40000"),
+                ("tests/runtime/language_async.flux", ASYNC_EXPECTED),
             ):
                 name = Path(rel).name
                 exe = td / (Path(name).stem + "_scribble")
@@ -1553,9 +1572,22 @@ def main():
         "bad_closure_escape_if.flux": "cannot let a closure that borrows local variables escape a block",
         "bad_closure_erase_mut.flux": "cannot use a closure that mutates captured variables as a plain function value",
     }
+    async_messages = {
+        "bad_async_double_await.flux": "use of moved value 't'",
+        "bad_async_await_non_task.flux": "join and .await expect a Task<T>, found i64",
+        "bad_async_param_non_scalar.flux": "async function 'f' parameter 's' must be a Copy scalar value in this milestone (got String)",
+        "bad_async_return_non_scalar.flux": "async function 'f' must return a Copy scalar value or unit in this milestone (got String)",
+        "bad_async_method.flux": "async methods are not supported yet; use async free functions",
+        "bad_async_trait_method.flux": "async trait methods are not supported yet; use async free functions",
+        "bad_async_generic.flux": "generic async functions are not supported yet",
+        "bad_async_main.flux": "'main' must be a normal, non-generic function",
+        "bad_async_spawn.flux": "spawn cannot target an async function; call it directly and await the returned Task",
+        "bad_async_block.flux": "async blocks are not supported yet; define an async fn instead",
+        "bad_async_await_in_gpu.flux": "calls are not supported inside gpu functions yet",
+    }
     for path in sorted((ROOT / "tests" / "compile_fail").glob("*.flux")):
         r = run([str(FLUXC), "check", str(path)])
-        expected_msg = visibility_messages.get(path.name) or nll_messages.get(path.name) or closure_messages.get(path.name)
+        expected_msg = visibility_messages.get(path.name) or nll_messages.get(path.name) or closure_messages.get(path.name) or async_messages.get(path.name)
         ok = r.returncode != 0 and "error:" in r.stderr and (expected_msg is None or expected_msg in r.stderr)
         print(f"{'PASS' if ok else 'FAIL'} compile-fail {path.name}: {r.stderr.strip().splitlines()[0] if r.stderr.strip() else 'no diagnostic'}")
         if not ok:

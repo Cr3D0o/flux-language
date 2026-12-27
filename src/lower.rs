@@ -1934,6 +1934,11 @@ impl<'a> FnLower<'a> {
     // ---------------------------------------------------------------- calls
 
     fn lower_call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> Result<Value, CompileError> {
+        // Calls to `async fn` are lowered like `spawn`: they schedule an
+        // outline on the task pool and return a Task<T> handle.
+        if let Some(info) = self.checked.spawn_info.get(&e.id).cloned() {
+            return self.lower_task_spawn(args, &info);
+        }
         let info = self.checked.call_info.get(&e.id).cloned().ok_or_else(|| CompileError::new("internal error: missing call info", e.span))?;
         match info.kind {
             CallKind::Fn(target) | CallKind::Extern(target) => {
@@ -2390,6 +2395,9 @@ impl<'a> FnLower<'a> {
                     vec![Operand::Val(handle), Operand::Val(out_slot)],
                     IrTy::Unit,
                 );
+                if ret_ty == Ty::Unit {
+                    return Ok(Value::Unit);
+                }
                 let irty = ir_scalar_ty(&ret_ty).ok_or_else(|| CompileError::new("internal error: join return type", e.span))?;
                 let slot_val = self.load(Operand::Val(out_slot), IrTy::I64);
                 let res = self.decode_slot_i64(Operand::Val(slot_val), &ret_ty, irty);
@@ -3860,6 +3868,10 @@ impl<'a> FnLower<'a> {
     fn lower_spawn(&mut self, e: &Expr, inner: &Expr) -> Result<Value, CompileError> {
         let info = self.checked.spawn_info[&e.id].clone();
         let ExprKind::Call { args, .. } = &inner.kind else { return Err(CompileError::new("internal error: spawn without call", e.span)); };
+        self.lower_task_spawn(args, &info)
+    }
+
+    fn lower_task_spawn(&mut self, args: &[Expr], info: &SpawnInfo) -> Result<Value, CompileError> {
         let mut vals = Vec::new();
         for a in args {
             let (op, irty) = self.lower_scalar(a)?;
@@ -4128,10 +4140,15 @@ fn lower_outline(checked: &CheckedProgram, spec: &PendingOutline, module: &mut I
         let v = fl.decode_slot_i64(Operand::Val(slot), ty, irty);
         call_args.push(v);
     }
-    let ret_ir = ir_scalar_ty(&spec.ret_ty).unwrap_or(IrTy::I64);
-    let dst = fl.fresh();
-    fl.emit(Inst::Call { dst: Some(dst), callee: spec.target_fn.clone(), args: call_args, ret: ret_ir });
-    let enc = fl.encode_slot_i64(Operand::Val(dst), ret_ir, &spec.ret_ty, false);
+    let unit_ret = spec.ret_ty == Ty::Unit;
+    let ret_ir = if unit_ret { IrTy::Unit } else { ir_scalar_ty(&spec.ret_ty).unwrap_or(IrTy::I64) };
+    let dst = if unit_ret { None } else { Some(fl.fresh()) };
+    fl.emit(Inst::Call { dst, callee: spec.target_fn.clone(), args: call_args, ret: ret_ir });
+    let enc = if unit_ret {
+        Operand::int(0)
+    } else {
+        fl.encode_slot_i64(Operand::Val(dst.unwrap()), ret_ir, &spec.ret_ty, false)
+    };
     fl.store(Operand::Val(resp), enc, IrTy::I64);
     fl.terminate(Term::Return(None));
     let mut f = fl.finish();

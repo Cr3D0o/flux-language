@@ -224,6 +224,26 @@ impl Checker {
         if ret == Ty::Never {
             return Err(CompileError::new("the never type is only allowed for builtin exit", decl.span));
         }
+        if decl.is_async {
+            if is_extern {
+                return Err(CompileError::new("extern functions cannot be async", decl.span));
+            }
+            let display_name = module_qualified_name(&decl.name, &decl.module_path);
+            for ((pname, pty), p) in params.iter().zip(decl.params.iter()) {
+                if !is_task_scalar(pty) {
+                    return Err(CompileError::new(
+                        format!("async function '{}' parameter '{}' must be a Copy scalar value in this milestone (got {})", display_name, pname, display_ty(pty)),
+                        p.span,
+                    ));
+                }
+            }
+            if !is_task_scalar(&ret) && ret != Ty::Unit {
+                return Err(CompileError::new(
+                    format!("async function '{}' must return a Copy scalar value or unit in this milestone (got {})", display_name, display_ty(&ret)),
+                    decl.span,
+                ));
+            }
+        }
         if is_extern && !Self::is_extern_abi(&ret) {
             return Err(CompileError::new(
                 format!("extern \"C\" functions support only scalar, pointer, and unit return types (got {})", display_ty(&ret)),
@@ -231,7 +251,7 @@ impl Checker {
             ));
         }
         if decl.name == "main" {
-            if is_extern || is_generic {
+            if is_extern || is_generic || decl.is_async {
                 return Err(CompileError::new("'main' must be a normal, non-generic function", decl.span));
             }
             if !params.is_empty() || ret != Ty::I32 {
@@ -249,6 +269,7 @@ impl Checker {
         self.out.functions.push(FnInstance {
             name: symbol.clone(),
             orig_name: decl.name.clone(),
+            is_async: decl.is_async,
             module_path: decl.module_path.clone(),
             is_generic,
             is_extern,
@@ -1497,13 +1518,13 @@ impl Checker {
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Exit), ret: Ty::Never });
                 return Ok(Ty::Never);
             }
-            "join" => {
+            "join" | "await" => {
                 if !type_args.is_empty() || args.len() != 1 {
-                    return Err(CompileError::new("join expects one Task<T> argument", span));
+                    return Err(CompileError::new("join and .await expect one Task<T> argument", span));
                 }
                 let at = self.check_expr(&args[0], None, false, ctx)?;
                 let Ty::Task(inner) = at else {
-                    return Err(CompileError::new(format!("join expects a Task<T>, found {}", display_ty(&at)), args[0].span));
+                    return Err(CompileError::new(format!("join and .await expect a Task<T>, found {}", display_ty(&at)), args[0].span));
                 };
                 let ret = (*inner).clone();
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Join), ret: ret.clone() });
@@ -1846,6 +1867,9 @@ impl Checker {
                     return Err(CompileError::new(format!("argument {} to '{name}' has type {}, expected {}", i + 1, display_ty(&at), display_ty(pt)), a.span));
                 }
             }
+            if inst.is_async {
+                return self.check_async_call(e, &inst);
+            }
             let kind = if inst.is_extern { CallKind::Extern(inst.name.clone()) } else { CallKind::Fn(inst.name.clone()) };
             if inst.is_extern && ctx.unsafe_depth == 0 {
                 return Err(CompileError::new(format!("calling extern \"C\" function '{name}' is unsafe; wrap the call in unsafe {{ ... }}"), span));
@@ -1908,6 +1932,18 @@ impl Checker {
         let kind = if inst.is_extern { CallKind::Extern(inst.name.clone()) } else { CallKind::Fn(inst.name.clone()) };
         let ret = inst.ret.clone();
         self.out.call_info.insert(e.id, CallInfo { kind, ret: ret.clone() });
+        Ok(ret)
+    }
+
+    fn check_async_call(&mut self, e: &Expr, inst: &FnInstance) -> Result<Ty, CompileError> {
+        let arg_tys: Vec<Ty> = inst.params.iter().map(|(_, ty)| ty.clone()).collect();
+        let outline_name = format!("flux_async_outline_{}", e.id);
+        self.out.spawn_info.insert(
+            e.id,
+            SpawnInfo { outline_name, target_fn: inst.name.clone(), arg_tys, ret_ty: inst.ret.clone() },
+        );
+        let ret = Ty::Task(Box::new(inst.ret.clone()));
+        self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Fn(inst.name.clone()), ret: ret.clone() });
         Ok(ret)
     }
 
@@ -3816,6 +3852,9 @@ impl Checker {
         };
         if target == "main" {
             return Err(CompileError::new("cannot spawn main", inner.span));
+        }
+        if self.out.fn_by_name.get(&target).map(|&i| self.out.functions[i].is_async).unwrap_or(false) {
+            return Err(CompileError::new("spawn cannot target an async function; call it directly and await the returned Task", inner.span));
         }
         let mut arg_tys = Vec::new();
         for a in args {

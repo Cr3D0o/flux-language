@@ -7,7 +7,9 @@ unified memory, macOS arm64, Apple clang 21.0.0, rustc 1.100.1.
 
 This release remains an experimental pre-1.0 language. The audit below records
 what was changed from evidence, what was verified on this machine, and what
-remains unverified or unsupported.
+remains unverified or unsupported. For the Part 11 closure, NLL, async/await and
+benchmark audit, see [PART11_RELEASE.md](PART11_RELEASE.md); this document stays
+the Part 10 baseline audit.
 
 ## Findings and changes
 
@@ -160,7 +162,10 @@ Language and compiler:
   builtins).
 - `spawn`/`join` accept non-generic functions with `Copy` scalar arguments and
   returns; channels carry only `i64` with a fixed 64-slot live table; unjoined
-  `Task<T>` handles leak because `Task` has no destructor; no `async`/`await`.
+  `Task<T>` handles leak because `Task` has no destructor. Part 11 adds an
+  eager-task `async fn`/`.await` foundation with `Copy` scalar or unit payloads;
+  lazy `Future`/`poll` scheduling and async methods/traits/generics/blocks are
+  still absent.
 - GPU element types are `f32` and `i32`; no atomics, textures, multiple
   queues/streams, device-side dynamic parallelism, `float4` vector loads or
   automatic kernel fusion. `sched.*` adaptive scheduling is Metal-only.

@@ -1,6 +1,6 @@
 # FLUX Language Reference (v0.2.0)
 
-This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. The current development version is Part 11 (enums, pattern matching, methods and traits, modules/imports, non-lexical lifetimes, and closures so far). Installation and platform status are in [INSTALL.md](INSTALL.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
+This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. The current development version is Part 11 (enums, pattern matching, methods and traits, modules/imports, non-lexical lifetimes, closures, and the async/await foundation). Installation and platform status are in [INSTALL.md](INSTALL.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Program structure
 
@@ -45,7 +45,7 @@ Comments: `// line comments`. Identifiers are ASCII letters, digits, and `_`, no
 | `fn(T, ...) -> R`, `Fn(T, ...)`, `FnMut(T, ...)`, `FnOnce(T, ...) -> R` | Callable value types. Function values and closures are move-only 16-byte aggregates; `fn(...) -> R` erases a closure to its code and environment pointers. `Fn`/`FnMut`/`FnOnce` are accepted as aliases for `fn` in type annotations. |
 | `Self` | In an `impl` or trait default method, the impl target type; usable in type annotations, struct literals (`Self { ... }`), enum variants (`Self::Variant(...)`), and associated paths (`Self::function(...)`). |
 | `*T`, `*mut T` | Raw pointers; created with `&place as *T` / `&mut place as *mut T`; read/write only with `ptr_read`/`ptr_write` inside `unsafe` |
-| `Task<T>` | Handle returned by `spawn`; move-only; consumed by `join` |
+| `Task<T>` | Handle returned by `spawn` or an `async fn` call; move-only; consumed by `join` or `.await` |
 | `GpuBuf<T>` | Handle returned by `gpu.alloc`; move-only; `T` is `f32` or `i32` |
 | `()` (`unit`) | Return type of functions without `->`; not storable in variables or fields |
 | `!` (`never`) | Result of `exit`/`return`/`break`/`continue` in typing; not allowed in annotations |
@@ -197,6 +197,32 @@ pub fn add(a: i64, b: i64) -> i64 { a + b + hidden() - hidden() }
 - Functions without an explicit return type return `()`; falling off the end is allowed only for unit functions. Missing a return value in a non-unit function is a compile error.
 - No function-pointer literals for named functions, variadics, default arguments, or function/method overloading.
 
+## Async/await (foundation)
+
+```flux
+async fn add(x: i64, y: i64) -> i64 {
+    return x + y;
+}
+
+async fn outer(x: i64) -> i64 {
+    let a = add(x, 10);
+    let b = add(x, 20);
+    return a.await + b.await;
+}
+
+fn main() -> i32 {
+    let t = outer(5);
+    println(t.await);
+    return 0;
+}
+```
+
+- `async fn name(params) -> R { ... }` declares an async free function (at module scope or in an inline/file module). A call evaluates its arguments, schedules the function body as an eager task on the existing worker pool, and returns a `Task<R>` handle; the call does not wait for completion.
+- `.await` is a postfix operator on a `Task<T>` value, including a local variable, an `async fn` call, a `spawn` call, or a function call that returns `Task<T>`. It waits for the task, returns `T`, and consumes the handle, so awaiting or joining the same variable twice is a use-after-move error. `join(task)` is equivalent. Workers help run queued work while waiting, so nested awaits complete even with `FLUX_THREADS=1`.
+- An `async fn` body may call other async functions and await them, call `spawn` and await its `Task`, run loops and branches, and use normal language features. `.await` also works in normal functions, closures, and module functions that have a `Task<T>` value.
+- Parameters of an `async fn` must be `Copy` scalar values (`bool`, `i32`, `i64`, `u64`, `usize`, `f32`, `f64`). The return type must be one of those scalar types or unit (omit `->` and return no value). `Task<T>` itself stays move-only.
+- Limits of this foundation: this is not a lazy `Future`/`poll` state machine. Async functions run eagerly on the task pool, have no internal suspension points other than nested `.await`/`join` calls that block the worker while helping other queued work, and hold no borrowed or owned task arguments. `async` blocks, async methods, async trait methods, generic async functions, async `main`, and `spawn` of an async function are rejected with diagnostics. `Task<T>` still has no destructor: an unawaited/unjoined handle is not freed, and `.await`/`join` must be used on every handle. `Task<T>` values also cannot be moved out of struct fields or other aggregates in this milestone (the general move rule), so keep them in local variables or pass them directly to `.await`/`join`. These limits are documented in [CHANGELOG.md](../CHANGELOG.md) and [PART11_RELEASE.md](PART11_RELEASE.md).
+
 ## Closures
 
 ```flux
@@ -240,7 +266,7 @@ All fields must be initialized exactly once in a struct literal; field order doe
 - `Copy` types: scalars, `bool`, `str`, raw pointers, shared references `&T`, arrays of `Copy`, structs whose fields are all `Copy`.
 - Move-only types: `String`, `Vec<T>`, `Task<T>`, `GpuBuf<T>`, `&mut T`, slices, `fn(...)`/closure values, arrays/structs containing any move-only type.
 - Assigning a move-only value to a new binding, passing it by value, returning it, or storing it in an aggregate moves it. Using a moved binding afterwards is a compile error. Reinitializing a moved mutable binding is allowed when the borrow checker can track it locally. Moving a borrowed value is rejected while any reference holder is live.
-- `Vec`, `String`, `Bytes`, `HashMap`, `HashSet`, `Deque`, `Queue`, `PriorityQueue`, `LinkedList`, and `GpuBuf` free their resources at end of scope, on early `return`, and along drop-flag-aware branches. Element destructors for `Vec<T>`, arrays, and structs run on drop. `join` consumes a `Task<T>` and retrieves its result. Standard collections are move-only: passing or returning one transfers ownership, and using it after a move is a compile error. Closures drop their heap environments and moved captures at scope end, when a once closure returns, and when they are stored in dropped aggregates.
+- `Vec`, `String`, `Bytes`, `HashMap`, `HashSet`, `Deque`, `Queue`, `PriorityQueue`, `LinkedList`, and `GpuBuf` free their resources at end of scope, on early `return`, and along drop-flag-aware branches. Element destructors for `Vec<T>`, arrays, and structs run on drop. `join` and `.await` consume a `Task<T>` and retrieve its result. Standard collections are move-only: passing or returning one transfers ownership, and using it after a move is a compile error. Closures drop their heap environments and moved captures at scope end, when a once closure returns, and when they are stored in dropped aggregates.
 - Arrays of owned values are built with array literals (`[a, b]`) and drop each element. The repeat form `[value; N]` requires a `Copy` element type in v0.2; repeating a non-`Copy` value such as `String` or `Vec` is a compile error because it would share one owned buffer between elements.
 - Raw pointers are not tracked by the borrow checker after creation; dereferencing them is `unsafe` and the programmer is responsible for validity.
 
@@ -297,7 +323,7 @@ Builtins (not user-definable; reserved names). All collection operations borrow 
 | `print(x)`, `println(x)` | Write one value (`bool`, integers, floats, `str`, `String`) to stdout; `println` adds `\n`. No varargs/formatting. |
 | `ptr_read(p)`, `ptr_write(p, v)` | Raw pointer access; `unsafe` only |
 | `exit(code: i32)` | Flush and exit process; type `!` |
-| `join(task)`, `cancel(task)` | Wait for/cancel a `Task<T>`; see Concurrency |
+| `join(task)`, `cancel(task)` | Wait for/cancel a `Task<T>`; `task.await` is equivalent to `join(task)`; see Concurrency and Async/await |
 | `time_ns()`, `threads()`, `shutdown_threads()` | Clock and worker-pool controls |
 
 ### Algorithms, hashing, and compression
@@ -357,6 +383,8 @@ Mutating methods need a `let mut` binding (or `&mut` reference). Runtime checks 
 fn square(x: i64) -> i64 { return x * x; }
 let t = spawn square(12);
 let r = join(t);
+async fn cube(x: i64) -> i64 { return x * x * x; }
+let c = cube(3).await;
 ```
 
 - `spawn f(args...)` calls a non-generic FLUX function with `Copy` scalar arguments and a `Copy` scalar return type. Arguments are copied once into the task block (inline for payloads up to 64 argument bytes plus an 8-byte result); no owned `Vec`/`String` data is shared or moved by `spawn`.
@@ -365,7 +393,8 @@ let r = join(t);
 - **Automatic parallel loops.** The compiler recognises canonical innermost loops over arrays or `Vec`s (including `&Vec`, `&mut Vec` and array reference parameters) with a numeric index and lowers eligible loops to the parallel runtime; `--stats` prints `auto-parallel loops`. Recognised forms are: `acc += a[i]` with an integer accumulator (integer sum); `c[i] = <numeric scalar>` (fill); `c[i] +=/-=/*=/&=/|=/^= <numeric scalar>` (scalar map; bitwise ops require integer elements); `c[i] = a[i] <op> b[i]` (map2); and `c[i] = a[i] <op> <scalar>` (map with scalar), with `+ - *` for floats/integers and `& | ^` for integers only. Loop bounds are evaluated as signed 64-bit values and range-checked; an invalid range aborts. Loops run in parallel only when there are at least 32,768 elements and more than one worker; otherwise they run sequentially with identical results. Chunks are claimed dynamically in 16,384-element units and per-task integer sums are combined; integer addition is independent of task-order rounding.
 - **Explicit parallel builtins** operate on numeric `Vec<T>`/arrays (`i32`, `i64`, `u64`, `usize`, `f32`, `f64`, with bitwise forms integer-only). `par_sum` requires integer elements and returns the same integer type; `par_scale`/`par_fill` mutate through `&mut`; `par_add` uses `&mut dst` plus shared `&a`/`&b`; `par_matmul` requires `f64`, exact `n*n` lengths and distinct non-aliasing collections (the borrow checker rejects conflicting loans). Runtime checks abort on bad lengths or ranges.
 - **Channels** carry only `i64` values through `usize` handles. The runtime has a fixed 64-slot table with generation tags; send/receive validate the handle with an atomic slot reference and block on bounded capacity or empty state. Closing wakes blocked waiters (which panic) and immediately invalidates the handle, so later sends and receives panic and buffered values cannot be received through the closed handle. Channel slots are reclaimed and reused after close, tested across multi-live-channel and 200/100 create/close cycles. Channels do not own or transfer `Vec`/`String`/struct values.
-- **Not yet available:** atomics, mutex/rwlock/barrier builtins, `async`/`await`, typed channels or ownership transfer through channels, task error propagation, and `Drop` for `Task`. Shared mutable data remains possible only through raw pointers in `unsafe`, where data races are the programmer's responsibility.
+- **Async/await foundation:** `async fn` and postfix `.await` are available as eager worker-pool tasks with `Copy` scalar or unit payloads; see the Async/await section for syntax and limits (no lazy futures, async methods/traits/generics/blocks, or `Task` drop).
+- **Not yet available:** atomics, mutex/rwlock/barrier builtins, typed channels or ownership transfer through channels, task error propagation, and `Drop` for `Task`. Shared mutable data remains possible only through raw pointers in `unsafe`, where data races are the programmer's responsibility.
 
 ## Profiling and profile-guided optimisation
 
@@ -390,4 +419,4 @@ See [GPU.md](GPU.md) for the full description. In short:
 
 ## Not supported yet
 
-Trait objects/interfaces and generic trait declarations (traits and generic bounds are implemented); nested closures and closures inside GPU kernels (top-level closures are implemented); function-pointer literals for named functions; `for` over iterators or ranges as values; tuple types/patterns; or-patterns and rest patterns; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/file I/O APIs (only `time_ns` and the Part 8 in-memory collections, algorithms, numeric, hashing, compression, and explicit GPU transfer APIs); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; package manager or per-item dependency incremental compilation (the driver has a whole-program native-build cache keyed by exact LLVM IR; set `FLUXC_CACHE_DIR`, or an empty value to disable); atomics, mutexes/rwlocks, barriers, typed channels, `async`/`await` and owned-value transfer across tasks (current concurrency is `spawn`/`join`/`cancel` with Copy scalar arguments/results, parallel loops/builtins, `i64` channels and pool shutdown).
+Trait objects/interfaces and generic trait declarations (traits and generic bounds are implemented); nested closures and closures inside GPU kernels (top-level closures are implemented); function-pointer literals for named functions; `for` over iterators or ranges as values; tuple types/patterns; or-patterns and rest patterns; `u8`/`u32`/`i8`/`i16`/`u16` integer types; checked overflow or wrapping operators; string interpolation/formatting; standard library file/network/file I/O APIs (only `time_ns` and the Part 8 in-memory collections, algorithms, numeric, hashing, compression, and explicit GPU transfer APIs); command-line arguments in FLUX (driver accepts `-- <args>` but there is no builtin to read them yet); runtime reflection/macros beyond `comptime fn`; debug info; package manager or per-item dependency incremental compilation (the driver has a whole-program native-build cache keyed by exact LLVM IR; set `FLUXC_CACHE_DIR`, or an empty value to disable); atomics, mutexes/rwlocks, barriers, typed channels, lazy futures and owned-value transfer across tasks (current concurrency is eager `async fn`/`.await` tasks with Copy scalar or unit payloads — see the Async/await section — plus `spawn`/`join`/`cancel` with Copy scalar arguments/results, parallel loops/builtins, `i64` channels and pool shutdown).

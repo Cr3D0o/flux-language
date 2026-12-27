@@ -83,6 +83,13 @@ impl Parser {
             }
             let item = match self.peek() {
                 TokenKind::Fn => Item::Fn(self.fn_decl_with_pub(is_pub)?),
+                TokenKind::Async => {
+                    self.bump();
+                    self.expect(&TokenKind::Fn, "'fn' after 'async'")?;
+                    let mut f = self.fn_decl_after_keyword_pub(is_pub)?;
+                    f.is_async = true;
+                    Item::Fn(f)
+                }
                 TokenKind::Comptime => {
                     self.bump();
                     self.expect(&TokenKind::Fn, "'fn' after 'comptime'")?;
@@ -168,7 +175,7 @@ impl Parser {
         let params = self.param_list()?;
         let ret = if self.eat(&TokenKind::Arrow) { Some(self.type_expr()?) } else { None };
         let body = self.block()?;
-        Ok(FnDecl { name, is_pub, module_path: Vec::new(), type_params, type_bounds, params, ret, body, span })
+        Ok(FnDecl { name, is_pub, is_async: false, module_path: Vec::new(), type_params, type_bounds, params, ret, body, span })
     }
 
     fn type_params_full(&mut self) -> Result<(Vec<String>, Vec<Vec<String>>), CompileError> {
@@ -253,6 +260,7 @@ impl Parser {
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RBrace) {
             let mspan = self.span();
+            let is_async = self.eat(&TokenKind::Async);
             self.expect(&TokenKind::Fn, "'fn' in trait")?;
             let mname = self.ident()?;
             let (mtparams, mtbounds) = self.type_params_full()?;
@@ -265,7 +273,7 @@ impl Parser {
                 (Block { stmts: vec![], tail: None, span: mspan }, false)
             };
             methods.push(TraitMethodDecl {
-                decl: FnDecl { name: mname, is_pub: true, module_path: Vec::new(), type_params: mtparams, type_bounds: mtbounds, params, ret, body, span: mspan },
+                decl: FnDecl { name: mname, is_pub: true, is_async, module_path: Vec::new(), type_params: mtparams, type_bounds: mtbounds, params, ret, body, span: mspan },
                 has_default,
             });
         }
@@ -293,8 +301,11 @@ impl Parser {
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RBrace) {
             let method_pub = self.eat(&TokenKind::Pub);
+            let is_async = self.eat(&TokenKind::Async);
             self.expect(&TokenKind::Fn, "'fn' in impl block")?;
-            methods.push(self.fn_decl_after_keyword_pub(method_pub)?);
+            let mut m = self.fn_decl_after_keyword_pub(method_pub)?;
+            m.is_async = is_async;
+            methods.push(m);
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(ImplDecl { is_pub, type_params, type_bounds, trait_name, target, methods, span })
@@ -691,6 +702,17 @@ impl Parser {
                 expr = Expr::new(self.fresh_id(), ExprKind::CallValue { callee: Box::new(expr), args }, span);
             } else if self.eat(&TokenKind::Dot) {
                 let span = expr.span;
+                if self.eat(&TokenKind::Await) {
+                    // `.await` is postfix lowering to the task join builtin.
+                    // Use the keyword-only internal name "await" so a local
+                    // closure named `join` cannot capture `.await` resolution.
+                    expr = Expr::new(
+                        self.fresh_id(),
+                        ExprKind::Call { name: "await".to_string(), type_args: Vec::new(), args: vec![expr] },
+                        span,
+                    );
+                    continue;
+                }
                 let name = self.ident()?;
                 let type_args = self.type_args_turbofish()?;
                 if self.eat(&TokenKind::LParen) {
@@ -913,6 +935,7 @@ impl Parser {
                 let e = self.unary_expr()?;
                 Ok(Expr::new(self.fresh_id(), ExprKind::Spawn(Box::new(e)), span))
             }
+            TokenKind::Async => self.err("async blocks are not supported yet; define an async fn instead"),
             TokenKind::Pipe | TokenKind::OrOr => self.closure_expr(false, span),
             other => self.err(format!("expected expression, found {other:?}")),
         }

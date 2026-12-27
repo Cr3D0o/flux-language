@@ -11,7 +11,7 @@
 
 ## Stage 1 — Performance: match or beat Rust on the measured loops without weakening safety (in progress; CPU, memory, GPU, concurrency, compiler-optimisation, scheduling, standard-library, profiling and final audit/game-benchmark release passes done)
 
-**Part 10 final audit (v0.2.0):** added `fluxc doctor`, stdout help exit 0, warning-free release build, stable-sort tail `memcpy`, install script/Makefile, game-engine CPU and Metal GPU benchmarks, and release/audit docs. Final verification is 308 PASS, 0 failures on Apple M3 macOS arm64; game and final benchmark results and losses are in [FINAL_BENCHMARKS.md](FINAL_BENCHMARKS.md). Remaining Stage 1 gaps are honest and measurable: native Metal beats FLUX on image/matmul/GPU sprite render, C/C++ still wins several stdlib/game kernels, CUDA/ROCm have no hardware verification here, and Linux/macOS x86-64 remain untested. Next priorities are GPU codegen (bounds/range facts and vectorized loads), closure of CPU stdlib gaps (hashmap/deque/sort), and native-platform CI before any 1.0 claim.
+**Part 10 final audit (v0.2.0):** added `fluxc doctor`, stdout help exit 0, warning-free release build, stable-sort tail `memcpy`, install script/Makefile, game-engine CPU and Metal GPU benchmarks, and release/audit docs. Final verification is 308 PASS, 0 failures on Apple M3 macOS arm64; game and final benchmark results and losses are in [FINAL_BENCHMARKS.md](FINAL_BENCHMARKS.md). The Part 11 language-expansion work, final Part 11 audit, benchmark results and async/await foundation are recorded in [PART11_RELEASE.md](PART11_RELEASE.md). Remaining Stage 1 gaps are honest and measurable: native Metal beats FLUX on image/matmul/GPU sprite render, C/C++ still wins several stdlib/game kernels, CUDA/ROCm have no hardware verification here, and Linux/macOS x86-64 remain untested. Next priorities are GPU codegen (bounds/range facts and vectorized loads), closure of CPU stdlib gaps (hashmap/deque/sort), and native-platform CI before any 1.0 claim.
 
 The December 2026 CPU pass closed most of the measured gap without removing memory-safety checks:
 
@@ -92,6 +92,7 @@ Remaining work (CPU after Part 8; GPU follow-ups are in Stage 4):
 
 ## Stage 2 — Language completeness
 
+- **Done in Part 11 (foundation):** `async fn` free functions and postfix `.await` on `Task<T>` using eager tasks on the work-stealing pool, with `Copy` scalar or unit payloads, nested awaits, module support, closure support and compile-fail diagnostics. Remaining: lazy `Future`/`poll` scheduling, async blocks, async methods/traits/generics, owned task payloads and `Task` destructor.
 - Enums with payloads, `match`, destructuring, exhaustive checking.
 - Traits/interfaces, generic bounds, operator naming; user-defined methods/`impl` blocks.
 - **Done in Part 11:** closures with borrowed/mutable/move captures, type inference, function arguments and return values, generic `<F>` monomorphization, 16-byte environments with drop helpers, once closures, and non-escaping borrowed captures. Remaining: nested closures, closures inside GPU kernels, function-pointer literals for named functions and FFI callbacks.
@@ -107,7 +108,7 @@ Remaining work (CPU after Part 8; GPU follow-ups are in Stage 4):
 - References in struct fields/arrays/`Vec` where sound, plus slicing `&[T]` on CPU.
 - Drop elaboration for all partially moved paths; `Task` handle Drop (join or cancel); `gpu.sync`/error propagation.
 - Checked arithmetic operators or explicit wrapping/saturating variants, with LLVM overflow intrinsics; decide default semantics.
-- Safe shared-memory concurrency primitives (atomics, mutex/rwlock, barriers) and typed/owned channels on top of the Part 4 thread pool (`cancel`, `shutdown_threads`, bounded `i64` channels and canonical parallel loops/builtins are done); scoped tasks, task error propagation and `Task` Drop.
+- Safe shared-memory concurrency primitives (atomics, mutex/rwlock, barriers) and typed/owned channels on top of the Part 4 thread pool (`cancel`, `shutdown_threads`, bounded `i64` channels and canonical parallel loops/builtins are done); lazy futures, scoped tasks with borrowed payloads, task error propagation and `Task` Drop (Part 11 added the `async fn`/`.await` eager-task foundation).
 
 ## Stage 4 — GPU expansion
 

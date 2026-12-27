@@ -49,6 +49,8 @@ pub enum UseTree {
 pub struct FnDecl {
     pub name: String,
     pub is_pub: bool,
+    /// `async fn`: calls return `Task<R>` and run on the task pool.
+    pub is_async: bool,
     /// Module path where this declaration is written (empty for the crate root).
     pub module_path: Vec<String>,
     pub type_params: Vec<String>,
