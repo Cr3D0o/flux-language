@@ -1,6 +1,6 @@
-# Installing FLUX 0.2.0
+# Installing FLUX 0.3.0
 
-FLUX is an experimental compiler. Version 0.2.0 has verified builds only on
+FLUX is an experimental compiler. Version 0.3.0 has verified builds only on
 Apple silicon macOS (tested on an Apple M3). Read the platform table before
 installing on other systems.
 
@@ -126,7 +126,7 @@ cached build does not re-run code generation.
 
 | Platform | Compiler + CPU runtime | GPU | Verification status |
 |---|---|---|---|
-| macOS arm64 (Apple silicon) | Supported | Metal default; Vulkan only through MoltenVK translation | **Verified** on Apple M3 (8 CPU cores, 8 GB unified memory) on 2026-12-21 |
+| macOS arm64 (Apple silicon) | Supported | Metal default; Vulkan only through MoltenVK translation | **Verified** on Apple M3 (8 CPU cores, 8 GB unified memory) on 2026-12-27 |
 | macOS x86-64 | Generic clang/ObjC code paths present | Metal possible in code | Not tested in this release |
 | Linux x86-64 | POSIX/pthread runtime and ELF paths present, including optional `FLUX_AFFINITY=1` | Vulkan path present (default backend on non-macOS) | Not tested on Linux in this release |
 | Linux arm64 | Generic Linux paths present | Vulkan path present | Not tested on Linux in this release |

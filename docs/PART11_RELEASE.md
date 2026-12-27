@@ -3,11 +3,11 @@
 Scope: the Part 11 language-expansion milestone, including enums/pattern
 matching, methods/traits, modules, closures, non-lexical lifetimes (NLL), the
 `async fn`/`.await` foundation, the Part 11 FLUX-versus-Rust benchmarks, and the
-final Part 11 audit. This is still an experimental pre-1.0 release; compiler
-version remains `0.2.0` until the next versioned release.
+final Part 11 audit. This is still an experimental pre-1.0 release, published
+as version `0.3.0`.
 
 Test machine: Apple M3, 8 logical CPUs (4 performance + 4 efficiency), 8 GB
-unified memory, macOS 27.3.1 arm64, `fluxc 0.2.0` release build (clang 21.0.0
+unified memory, macOS 27.3.1 arm64, `fluxc 0.3.0` release build (clang 21.0.0
 host linker), rustc 1.100.1. The machine is shared and unpinned.
 
 ## Part 11 language features
@@ -40,7 +40,7 @@ host linker), rustc 1.100.1. The machine is shared and unpinned.
 `async fn f(args...) -> R` is a free function (including inside modules). A call
 checks and copies its arguments, schedules a generated outline on the existing
 work-stealing task pool, and returns a move-only `Task<R>` handle. `.await` is a
-postfix operator on a `Task<T>` expression; it joins the task, returns `T`, and
+postfix operator on a `Task<T>` value; it joins the task, returns `T`, and
 consumes the handle. `join(task)` is equivalent. Waiting workers help run queued
 jobs, so nested awaits complete even with `FLUX_THREADS=1`.
 
@@ -75,30 +75,32 @@ await inside GPU functions.
 
 Sources and runner are in `benchmarks/part11/`; raw data are in
 `benchmarks/results/part11_language.json`; full tables, ranges and analysis are
-in `docs/BENCHMARKS.md` (Part 11 section). The `async` workload now uses FLUX
-`async fn`/`.await` against Rust `async fn` futures.
+in
+`docs/BENCHMARKS.md` (Part 11 section). The `async` workload uses FLUX
+`async fn`/`.await` against Rust `async fn` futures. The final run below was
+measured with the `fluxc 0.3.0` release build.
 
-Final run medians (shared machine, unpinned, load average about 4–12):
+Final run medians (shared machine, unpinned):
 
 | Workload | FLUX ms | Rust ms | FLUX/Rust | FLUX compile ms | Rust compile ms |
 |---|---:|---:|---:|---:|---:|
-| `enums` | 41.56 | 42.27 | 0.983× | 48.29 | 78.25 |
-| `methods_traits` | 63.81 | 57.67 | 1.106× | 50.89 | 88.54 |
-| `modules` | 25.13 | 25.18 | 0.998× | 48.13 | 103.89 |
-| `closures` | 37.23 | 32.00 | 1.164× | 52.49 | 89.82 |
-| `nll` | 2.17 (startup only) | 2.29 (startup only) | 0.949× | 80.08 | 126.41 |
-| `async` | 256.39 | 235.17 | 1.090× | 53.40 | 195.87 |
+| `enums` | 38.49 | 42.87 | 0.898× | 43.74 | 77.22 |
+| `methods_traits` | 85.45 | 54.03 | 1.582× | 52.01 | 101.42 |
+| `modules` | 23.80 | 25.14 | 0.947× | 43.75 | 82.81 |
+| `closures` | 34.74 | 31.34 | 1.108× | 46.02 | 84.59 |
+| `nll` | 3.19 (startup only) | 3.92 (startup only) | 0.814× | 75.14 | 118.33 |
+| `async` | 243.34 | 254.59 | 0.956× | 56.64 | 183.09 |
 
 Every variant passed its verified checksum on every warmup and timed run. FLUX
 compiles all six workloads faster, makes smaller binaries (about 13× smaller on
 the five single-feature workloads; 53.9 KB vs 483.6 KB for `async`) and has
-lower peak RSS on every workload. Rust is faster on `methods_traits` and
-`closures` in this run; `enums` and `modules` are near parity (within 2% with
-overlapping ranges). The `nll` workload measures total compile time only; its
-runtime checks only startup and a checksum. `async` wall time has high
-run-to-run variance on the shared machine (CPU work is close: 1.44 vs 1.45 s;
-the previous run measured FLUX faster and this run measured Rust faster), so
-the wall ordering is not a stable ranking.
+lower peak RSS on every workload. Rust is faster on `methods_traits` (where the
+FLUX wall median had a wide range) and `closures` in this run; FLUX was faster
+on `enums`, `modules` and `async` (with overlapping or variable ranges). The
+`nll` workload measures total compile time only; its runtime checks only
+startup and a checksum. `async` wall time has high run-to-run variance on the
+shared machine (CPU work is close: 1.44 vs 1.45 s; recorded runs measured both
+directions), so the wall ordering is not a stable ranking.
 
 ## Verification
 
@@ -109,12 +111,14 @@ the wall ordering is not a stable ranking.
   worker-count determinism, compile-fail checks, concurrency/stdlib C harness
   runs under normal, ThreadSanitizer and ASan/UBSan builds, MallocScribble
   checks, and leak checks.
-- `python3 -u benchmarks/part11/run.py`: all six pairs built and verified with
-  matching outputs; final raw JSON written to
+- `python3 -u benchmarks/part11/run.py`: all six pairs built with `fluxc 0.3.0`
+  and verified with matching outputs; final raw JSON written to
   `benchmarks/results/part11_language.json`.
 - `git diff --check`: clean.
 
 ## Final Part 11 audit
+
+### Async/await diff audit
 
 One independent audit pass reviewed the full Part 11 async/await diff and
 docs. It ran the async runtime test with `FLUX_THREADS=1` and `FLUX_THREADS=8`
@@ -144,9 +148,37 @@ warnings; `cargo test --release --locked` passes 5 tests; `python3 -u
 tests/run.py` reports **433 PASS, 0 failures, 0 skips**; the async runtime test
 still gives identical output for `FLUX_THREADS=1/2/4/8` and under
 `MallocScribble`; `git diff --check` is clean. The benchmark JSON was produced
-by the compiler after the `.await` fix and before the behavior-preserving audit
-cleanup (which changed no code generation); every table value in this report
-and in `docs/BENCHMARKS.md` matches it.
+by the final `fluxc 0.3.0` build on December 27, 2026; every table value in this
+report and in `docs/BENCHMARKS.md` matches it.
+
+### v0.3.0 release audit
+
+A second independent audit pass reviewed the version bump to `0.3.0`, the
+updated CHANGELOG, README and docs, and the rerun Part 11 benchmark numbers. It
+confirmed the version is consistent across `Cargo.toml`, `Cargo.lock`, the
+binary, release docs and benchmark JSON; all benchmark numbers, ranges, ratios,
+RSS values and binary sizes match the JSON; and all relative links and anchors
+resolve. It found one release blocker and several documentation gaps, fixed
+before publishing:
+
+- `tests/runtime/sched_async.flux` could fail under shared-machine load: its
+  auto-scheduler stencil check required CPU or hybrid, but calibration noise
+  can make the auto mode pick pure GPU. The check now accepts any valid target
+  (CPU, GPU or hybrid) while still verifying both outputs and keeping the
+  matmul-never-CPU assertion; this matches the documented calibration variance.
+- The benchmark provenance sentence and `.await` wording in this report were
+  updated for the `fluxc 0.3.0` rerun and to match `docs/LANGUAGE.md`.
+- `docs/BENCHMARKS.md` now scopes its Environment table to the Part 10
+  CPU/memory suite and notes that the Part 11 suite used `fluxc 0.3.0`.
+- `CHANGELOG.md` gained a 0.3.0 summary paragraph and a `Verified` section, and
+  `docs/ROADMAP.md` now labels the current release as v0.3.0.
+
+Release verification: `cargo build --release --locked` succeeds without
+warnings; `cargo test --release --locked` passes 5 tests; `python3 -u
+tests/run.py` reports **433 PASS, 0 failures, 0 skips**; the async runtime test
+gives identical output for `FLUX_THREADS=1/2/4/8` and under `MallocScribble`;
+the Part 11 benchmark rerun with `fluxc 0.3.0` verified all six checksum pairs;
+`git diff --check` is clean.
 
 ## Known limits
 

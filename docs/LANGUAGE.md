@@ -1,4 +1,4 @@
-# FLUX Language Reference (v0.2.0)
+# FLUX Language Reference (v0.3.0)
 
 This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. The current development version is Part 11 (enums, pattern matching, methods and traits, modules/imports, non-lexical lifetimes, closures, and the async/await foundation). Installation and platform status are in [INSTALL.md](INSTALL.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
 

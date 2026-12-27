@@ -2,7 +2,7 @@
 
 **FLUX is an experimental systems programming language and compiler written from scratch.** It aims at fast native code, real GPU compute, low memory use, compile-time evaluation, and memory safety with an explicit `unsafe` boundary.
 
-Version: **0.2.0** (December 21, 2026). This is a working foundation, not a production-ready language. Everything below marked "implemented" was compiled and run on the test machine; items under "not yet" are not implemented. Release notes are in [CHANGELOG.md](CHANGELOG.md), installation in [docs/INSTALL.md](docs/INSTALL.md), the final audit in [docs/AUDIT.md](docs/AUDIT.md), the Part 10 benchmark report in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md), and the Part 11 release report in [docs/PART11_RELEASE.md](docs/PART11_RELEASE.md).
+Version: **0.3.0** (December 27, 2026). This is a working foundation, not a production-ready language. Everything below marked "implemented" was compiled and run on the test machine; items under "not yet" are not implemented. Release notes are in [CHANGELOG.md](CHANGELOG.md), installation in [docs/INSTALL.md](docs/INSTALL.md), the final audit in [docs/AUDIT.md](docs/AUDIT.md), the Part 10 benchmark report in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md), and the Part 11 release report in [docs/PART11_RELEASE.md](docs/PART11_RELEASE.md).
 
 ## From scratch, honestly
 
@@ -256,6 +256,10 @@ Part 9 benchmarks (`python3 benchmarks/profile/run.py`, raw data `benchmarks/res
 
 The release audit removed all 10 compiler warnings, fixed `fluxc help` (stdout, exit 0), added `fluxc doctor`, `scripts/install.sh` and `Makefile`, replaced the stable-sort merge tail copy with `memcpy`, and added game-engine workloads (2D particles, sprite transform/culling, and a Metal soft-sprite render compared to native Metal). Final reruns of all suites are aggregated in `benchmarks/results/part10.json` and reported with losses in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md). Highlights on Apple M3: FLUX wins `vec_grow` and beats Rust/C++ on `mem_stream`, is at parity on `fib`/`matmul`/`poly`/`par_sum`, loses `sieve`/`array_sum` to C/C++ and `str_build`/`alloc_churn` to C, and wins `matmul_f32` (5.56 ms, 20.4 GFLOPS); it loses on stdlib `sort_i64` vs Rust (43.21 vs 20.08 ms), `hashmap_i64`/`deque_i64` vs C (~1.8×), game `particles` vs C/C++ (1.17×), concurrency `memory`/`array`/`reduce`/`producer_consumer`, GPU `image` (22.66 vs native Metal 4.22 ms) and `matmul` (4.48 vs 2.14 ms), and the game GPU sprite render (44.41 vs native Metal 29.85 ms, 1.49× slower) with matching checksums. PGO runtime deltas were within noise (medium −1.7%, large +0.0%; small +13.1% is startup noise and not claimed). CUDA/ROCm remain unverified without hardware, Vulkan only tested through MoltenVK, Linux and macOS x86-64 untested, and Windows unsupported. Full test suite: **308 PASS, 0 failures, 0 skips**; zero compiler warnings; install script smoke-tested.
 
+### Part 11 language expansion and 0.3.0 release (December 27, 2026)
+
+Part 11 adds native enums and pattern matching, methods/impls/traits, modules and imports with visibility, closures and callable types, non-lexical lifetimes, and an `async fn`/`.await` foundation built on the existing task pool. The Part 11 FLUX-versus-Rust suite benchmarks six paired workloads with verified checksums, compile time, binary size and peak RSS; results go both ways, and the async benchmark measures eager task fan-out/fan-in, not a lazy poll scheduler. Final verification is **433 PASS, 0 failures, 0 skips** plus 5 Rust tests, with a warning-free release build. Feature details, limits, benchmark tables and the Part 11 audit are in [docs/PART11_RELEASE.md](docs/PART11_RELEASE.md); release notes are in [CHANGELOG.md](CHANGELOG.md).
+
 ## Repository layout
 
 ```text
@@ -279,6 +283,7 @@ docs/           language, architecture, GPU, benchmarks, profiling, install, aud
 - [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md) — Part 10 final release benchmark report with losses, caveats and raw-data map
 - [docs/INSTALL.md](docs/INSTALL.md) — installation, platform status, reproducible build instructions and limits
 - [docs/AUDIT.md](docs/AUDIT.md) — Part 10 audit findings, fixes, verification and known limitations
+- [docs/PART11_RELEASE.md](docs/PART11_RELEASE.md) — Part 11 release report: features, limits, benchmarks, audit and verification
 - [CHANGELOG.md](CHANGELOG.md) — version history
 - [docs/ROADMAP.md](docs/ROADMAP.md) — what is needed to beat Rust safely
 

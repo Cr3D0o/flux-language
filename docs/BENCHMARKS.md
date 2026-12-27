@@ -23,9 +23,9 @@ python3 -u benchmarks/part11/run.py --out benchmarks/results/part11_language.jso
 |---|---|
 | Machine | Apple M3 MacBook Pro, 8 GB unified memory, 8 CPU cores (4 performance + 4 efficiency), 10-core GPU |
 | OS | macOS 27.2.0, Darwin 27.2.0 arm64 (T8122), Metal 4 framework |
-| Compilers | `fluxc 0.2.0` (release, this repo; historical Part 1–9 runs used `fluxc 0.1.0`), `rustc 1.100.1`, Apple `clang 21.0.0`, Apple `clang++ 21.0.0` |
+| Compilers | `fluxc 0.2.0` for the CPU/memory suite (release, this repo; historical Part 1–9 runs used `fluxc 0.1.0`; the Part 11 suite used `fluxc 0.3.0`, see the Part 11 section), `rustc 1.100.1`, Apple `clang 21.0.0`, Apple `clang++ 21.0.0` |
 | Optimization | FLUX: own `--opt 2` pipeline + `clang -O2 -mcpu=native` (fallback without native if needed) + `-Wl,-dead_strip`; Rust: `rustc -O`; C: `clang -O2 -lm`; C++: `clang++ -O2 -std=c++17 -lm` |
-| Date | December 21, 2026 |
+| Date | December 21, 2026 (CPU/memory suite; Part 11 suite: December 27, 2026) |
 
 The machine was not isolated: other desktop processes, power management, and thermal state add noise. Each benchmark runs one warm-up execution, then records the full process wall-clock time for 5 runs (`fib`, `matmul`, `array_sum`, `mem_stream`, `vec_grow`, `str_build`) or 7 runs (`sieve`, `par_sum`, `alloc_churn`); the table reports the median. Every variant must print the same verified output; a mismatch fails the run after timing. Peak RSS is measured for one execution with `/usr/bin/time -l` (reported below in MB = 10^6 bytes). Compile time is one measured build of source to native binary, including driver process startup and linking; it excludes the one-time `cargo build --release` of the compiler itself. On macOS, a separate one-shot run under the interposer `benchmarks/mem_track.c` records process-wide allocation and copy counts; the interposer is not present in timing runs.
 
@@ -715,7 +715,7 @@ cargo build --release --locked
 python3 -u benchmarks/part11/run.py --out benchmarks/results/part11_language.json
 ```
 
-Machine, compilers and method: Apple M3, 8 logical CPUs, macOS 27.3.1 arm64, `fluxc 0.2.0` (release, own `--opt 2` pipeline plus `clang -O2` host linking) and `rustc 1.100.1` (`rustc -O --edition 2021`). The machine was shared and unpinned (load average was about 4–12 during the recorded runs); wall times vary with system load. Every variant was checked against the same expected checksum on each warmup and timed run; a mismatch fails the run. Each workload ran 2 warmups, then 9 timed full-process wall runs (7 for `nll` and `async`); the tables report medians. Child CPU time is user plus system time from `getrusage(RUSAGE_CHILDREN)`. Compile times are the median of 5 clean builds from a fresh source copy and a fresh FLUX cache directory (7 for `nll`), including driver startup and linking but excluding the compiler build itself. Peak RSS is from one separate `/usr/bin/time -l` run whose output is also verified. `FLUX_THREADS=8` is pinned by the runner for `async` to match the eight Rust worker threads.
+Machine, compilers and method: Apple M3, 8 logical CPUs, macOS 27.3.1 arm64, `fluxc 0.3.0` (release, own `--opt 2` pipeline plus `clang -O2` host linking) and `rustc 1.100.1` (`rustc -O --edition 2021`). The machine was shared and unpinned; wall times vary with system load. Every variant was checked against the same expected checksum on each warmup and timed run; a mismatch fails the run. Each workload ran 2 warmups, then 9 timed full-process wall runs (7 for `nll` and `async`); the tables report medians. Child CPU time is user plus system time from `getrusage(RUSAGE_CHILDREN)`. Compile times are the median of 5 clean builds from a fresh source copy and a fresh FLUX cache directory (7 for `nll`), including driver startup and linking but excluding the compiler build itself. Peak RSS is from one separate `/usr/bin/time -l` run whose output is also verified. `FLUX_THREADS=8` is pinned by the runner for `async` to match the eight Rust worker threads.
 
 ### Workload definitions and verified checksums
 
@@ -732,34 +732,34 @@ Machine, compilers and method: Apple M3, 8 logical CPUs, macOS 27.3.1 arm64, `fl
 
 | Workload | FLUX ms | FLUX min/max | Rust ms | Rust min/max | FLUX/Rust median ratio | FLUX CPU ms | Rust CPU ms |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `enums` | 41.56 | 39.92 / 42.93 | 42.27 | 39.99 / 44.11 | 0.983× (FLUX 1.7% faster; ranges overlap) | 40.06 | 40.53 |
-| `methods_traits` | 63.81 | 62.91 / 64.14 | 57.67 | 56.97 / 60.42 | 1.106× (FLUX 10.6% slower) | 61.95 | 55.72 |
-| `modules` | 25.13 | 24.35 / 26.52 | 25.18 | 24.67 / 27.74 | 0.998× (FLUX 0.2% faster; ranges overlap) | 23.52 | 23.76 |
-| `closures` | 37.23 | 36.99 / 61.32 | 32.00 | 31.46 / 32.66 | 1.164× (FLUX 16.4% slower) | 35.83 | 30.25 |
-| `nll` | 2.17 | 2.00 / 2.56 | 2.29 | 2.08 / 2.88 | 0.949× (startup-only; see note) | 1.12 | 1.31 |
-| `async` | 256.39 | 231.57 / 259.48 | 235.17 | 229.83 / 260.42 | 1.090× (FLUX 9.0% slower in this run; high variance) | 1,441.98 | 1,448.05 |
+| `enums` | 38.49 | 37.02 / 39.69 | 42.87 | 40.12 / 47.90 | 0.898× (FLUX 10.2% faster) | 36.81 | 40.80 |
+| `methods_traits` | 85.45 | 69.09 / 142.69 | 54.03 | 52.98 / 60.26 | 1.582× (FLUX 58.2% slower; wide FLUX range) | 68.78 | 52.29 |
+| `modules` | 23.80 | 22.94 / 24.71 | 25.14 | 23.67 / 45.26 | 0.947× (FLUX 5.3% faster) | 22.19 | 23.26 |
+| `closures` | 34.74 | 33.38 / 39.66 | 31.34 | 29.17 / 39.72 | 1.108× (FLUX 10.8% slower) | 32.92 | 28.95 |
+| `nll` | 3.19 | 2.52 / 5.19 | 3.92 | 3.08 / 5.43 | 0.814× (startup-only; see note) | 1.78 | 2.53 |
+| `async` | 243.34 | 234.34 / 274.09 | 254.59 | 235.05 / 289.38 | 0.956× (FLUX 4.4% faster in this run; high variance) | 1,441.77 | 1,450.77 |
 
-`nll` runtime is just process startup plus a single checksum path (about 2 ms); it is not a runtime performance claim. The meaningful NLL number is its compile time below. For `async`, CPU time is about 1.44–1.45 s in both languages; the wall times correspond to about 5.6 average active cores for FLUX (562%) and 6.2 for Rust (616%) on the 4-performance/4-efficiency-core M3. Wall times for `async` have high run-to-run variance on the shared machine: recorded runs in this session measured both directions (for example 252.53 vs 297.40 ms in the previous run, then 256.39 vs 235.17 ms in this final run; 266.11 vs 269.01 ms and 297.10 vs 279.83 ms in earlier runs), so the 9% wall gap in this run is not a stable ranking; total CPU work is nearly equal.
+`nll` runtime is just process startup plus a single checksum path (about 3–4 ms); it is not a runtime performance claim. The meaningful NLL number is its compile time below. For `async`, CPU time is about 1.44–1.45 s in both languages; the wall times correspond to about 5.9 average active cores for FLUX (592%) and 5.7 for Rust (570%) on the 4-performance/4-efficiency-core M3. Wall times for `async` have high run-to-run variance on the shared machine: recorded runs in this session measured both directions (for example 256.39 vs 235.17 ms in the previous run, then 243.34 vs 254.59 ms in this final run), so the 4% wall gap in this run is not a stable ranking; total CPU work is nearly equal.
 
 ### Compile time, binary size and peak RSS
 
 | Workload | FLUX compile ms | Rust compile ms | FLUX/Rust compile ratio | FLUX binary B | Rust binary B | FLUX RSS MB | Rust RSS MB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `enums` | 48.29 | 78.25 | 0.62× | 33,688 | 436,616 | 1.43 | 1.62 |
-| `methods_traits` | 50.89 | 88.54 | 0.57× | 33,688 | 436,664 | 1.43 | 1.61 |
-| `modules` | 48.13 | 103.89 | 0.46× | 33,688 | 436,632 | 1.43 | 1.62 |
-| `closures` | 52.49 | 89.82 | 0.58× | 34,520 | 436,632 | 1.43 | 1.61 |
-| `nll` | 80.08 | 126.41 | 0.63× | 33,688 | 436,600 | 1.41 | 1.62 |
-| `async` | 53.40 | 195.87 | 0.27× | 53,928 | 483,592 | 1.72 | 1.85 |
+| `enums` | 43.74 | 77.22 | 0.57× | 33,688 | 436,616 | 1.41 | 1.62 |
+| `methods_traits` | 52.01 | 101.42 | 0.51× | 33,688 | 436,664 | 1.43 | 1.62 |
+| `modules` | 43.75 | 82.81 | 0.53× | 33,688 | 436,632 | 1.43 | 1.62 |
+| `closures` | 46.02 | 84.59 | 0.54× | 34,520 | 436,632 | 1.43 | 1.61 |
+| `nll` | 75.14 | 118.33 | 0.63× | 33,688 | 436,600 | 1.41 | 1.62 |
+| `async` | 56.64 | 183.09 | 0.31× | 53,928 | 483,592 | 1.70 | 1.84 |
 
-Compile timings for non-`nll` rows are medians of 5 clean builds; `nll` rows are medians of 7 clean builds (its compile range was 75.70–86.88 ms for FLUX and 121.47–155.00 ms for Rust). The Rust compile ranges for `enums` (77.43–328.15 ms versus 43.97–53.98 ms for FLUX) and `closures` (84.95–752.91 ms versus 48.37–56.69 ms for FLUX) were wide under system load, so medians are noisy. FLUX binaries are 33.7–34.5 KB (53.9 KB for `async`, which includes the task pool) versus 436.6–483.6 KB for Rust.
+Compile timings for non-`nll` rows are medians of 5 clean builds; `nll` rows are medians of 7 clean builds (its compile range was 71.46–92.68 ms for FLUX and 115.67–155.67 ms for Rust). The `enums` Rust compile range was wide under system load (76.58–493.88 ms versus 42.58–44.29 ms for FLUX), so medians are noisy. FLUX binaries are 33.7–34.5 KB (53.9 KB for `async`, which includes the task pool) versus 436.6–483.6 KB for Rust.
 
 ### What the results show
 
-- **Enums and pattern matching:** FLUX is 1.7% faster in this run (41.56 vs 42.27 ms; CPU 40.06 vs 40.53 ms). The min/max ranges overlap (FLUX 39.92–42.93 ms, Rust 39.99–44.11 ms), so this is near parity within run noise; the previous run had Rust 2.9% faster.
-- **Methods and traits:** FLUX is 10.6% slower than Rust on this mixed `&mut self`/`&self`/default-method loop (63.81 vs 57.67 ms; CPU 61.95 vs 55.72 ms).
-- **Modules:** FLUX is 0.2% faster in this run (25.13 vs 25.18 ms; CPU 23.52 vs 23.76 ms), with overlapping ranges (FLUX 24.35–26.52 ms, Rust 24.67–27.74 ms). FLUX compiles the four-file crate in 48.13 vs 103.89 ms (2.16× faster). Modules themselves have no runtime cost beyond the function calls in the loop.
-- **Closures:** FLUX is 16.4% slower than Rust (37.23 vs 32.00 ms; CPU 35.83 vs 30.25 ms). FLUX calls the returned closure through its 16-byte `{code, env}` value and heap environment, while Rust returns a monomorphized `impl Fn` value that LLVM can inline. The difference is consistent with that returned-closure call path.
-- **NLL:** on the 120-function borrow-heavy program, both compilers accept every last-use-then-mutate scope. FLUX compiles in 80.08 ms versus 126.41 ms for Rust (0.63× time, 1.58× faster). This measures total compile time on an NLL-heavy file, not the isolated borrow-checker phase and not a runtime effect; NLL has no runtime effect.
-- **Async/await tasks:** the table reports the measured wall and CPU times for FLUX `async fn` calls with `.await` on 8 pinned workers versus Rust `async fn` futures on 8 scoped threads: 256.39 vs 235.17 ms (1.090×, FLUX 9.0% slower in this run) with similar total CPU work (~1.44 vs ~1.45 s). FLUX reuses its work-stealing pool; Rust creates 8 scoped threads per round and drives each future with a minimal `block_on` executor. The benchmark jobs on both sides have no internal suspension points (Rust completes each future in one poll), and FLUX async functions are eager pool tasks rather than lazy futures, so this is a task fan-out/fan-in benchmark, not a lazy-future poll scheduler benchmark. Wall ordering varied across runs (see the note above); it is not a comparison of GPU async features (covered in the scheduler suites above).
-- **Compiler footprint:** FLUX compiles all six workloads faster (48.13–80.08 ms versus 78.25–195.87 ms for Rust), though some Rust compile ranges were noisy. FLUX produces about 13× smaller binaries on the five single-feature workloads and has slightly lower peak RSS on every workload. **FLUX does not beat Rust on every runtime workload:** Rust is faster on `methods_traits` and `closures`; `enums` and `modules` are near parity (within 2%, overlapping ranges); `async` went to FLUX in the previous run and to Rust in this one (high wall variance, nearly equal CPU time); the `nll` advantage is compile time only (80.08 vs 126.41 ms).
+- **Enums and pattern matching:** FLUX is 10.2% faster in this run (38.49 vs 42.87 ms; CPU 36.81 vs 40.80 ms), with barely separated ranges (FLUX 37.02–39.69 ms, Rust 40.12–47.90 ms). Earlier runs split (Rust 2.9% faster, then FLUX 1.7% faster), so the size of the gap varies across runs, but FLUX was faster in this final run.
+- **Methods and traits:** FLUX is 58.2% slower by median wall time on this mixed `&mut self`/`&self`/default-method loop (85.45 vs 54.03 ms), with a wide FLUX range under shared-machine load (69.09–142.69 ms; Rust 52.98–60.26 ms) and more CPU time (68.78 vs 52.29 ms). Even the FLUX minimum is above the Rust maximum, so FLUX is consistently slower on this workload here.
+- **Modules:** FLUX is 5.3% faster in this run (23.80 vs 25.14 ms; CPU 22.19 vs 23.26 ms), with overlapping ranges (FLUX 22.94–24.71 ms, Rust 23.67–45.26 ms). FLUX compiles the four-file crate in 43.75 vs 82.81 ms (1.89× faster). Modules themselves have no runtime cost beyond the function calls in the loop.
+- **Closures:** FLUX is 10.8% slower than Rust (34.74 vs 31.34 ms; CPU 32.92 vs 28.95 ms), with overlapping ranges (FLUX 33.38–39.66 ms, Rust 29.17–39.72 ms). FLUX calls the returned closure through its 16-byte `{code, env}` value and heap environment, while Rust returns a monomorphized `impl Fn` value that LLVM can inline. The difference is consistent with that returned-closure call path.
+- **NLL:** on the 120-function borrow-heavy program, both compilers accept every last-use-then-mutate scope. FLUX compiles in 75.14 ms versus 118.33 ms for Rust (0.63× time, 1.57× faster). This measures total compile time on an NLL-heavy file, not the isolated borrow-checker phase and not a runtime effect; NLL has no runtime effect.
+- **Async/await tasks:** the table reports the measured wall and CPU times for FLUX `async fn` calls with `.await` on 8 pinned workers versus Rust `async fn` futures on 8 scoped threads: 243.34 vs 254.59 ms (0.956×, FLUX 4.4% faster in this run) with similar total CPU work (~1.44 vs ~1.45 s). FLUX reuses its work-stealing pool; Rust creates 8 scoped threads per round and drives each future with a minimal `block_on` executor. The benchmark jobs on both sides have no internal suspension points (Rust completes each future in one poll), and FLUX async functions are eager pool tasks rather than lazy futures, so this is a task fan-out/fan-in benchmark, not a lazy-future poll scheduler benchmark. Wall ordering varied across runs (see the note above); it is not a comparison of GPU async features (covered in the scheduler suites above).
+- **Compiler footprint:** FLUX compiles all six workloads faster (43.74–75.14 ms versus 77.22–183.09 ms for Rust), though the `enums` Rust compile range was noisy. FLUX produces about 13× smaller binaries on the five single-feature workloads and has slightly lower peak RSS on every workload. **FLUX does not beat Rust on every runtime workload:** Rust is faster on `methods_traits` and `closures`; FLUX was faster on `enums`, `modules` and `async` in this run (`enums` and `async` varied across runs; `modules` ranges overlap); the `nll` advantage is compile time only (75.14 vs 118.33 ms).

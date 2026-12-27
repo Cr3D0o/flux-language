@@ -3,7 +3,13 @@
 All notable changes to FLUX are recorded here. Versions are pre-1.0 and may
 change language or CLI behaviour without compatibility guarantees.
 
-## Unreleased — Part 11 language expansion
+## 0.3.0 — 2026-12-27
+
+Part 11 language-expansion release: native enums and pattern matching,
+methods/impls/traits, modules and imports, closures and callable types,
+non-lexical lifetimes, an eager `async fn`/`.await` foundation, FLUX-versus-Rust
+language-feature benchmarks, and release/audit documentation. Still
+experimental and not production-ready.
 
 ### Added
 
@@ -34,6 +40,11 @@ change language or CLI behaviour without compatibility guarantees.
 
 - Part 11 FLUX-versus-Rust language-feature benchmarks in `benchmarks/part11/`: paired programs and a runner for enums/pattern matching, methods/traits, modules, closures, NLL, and async/tasks, with verified matching checksums, median wall/CPU times, compile-time medians (NLL stresses 120 borrow-heavy functions), binary size and peak RSS. Results are recorded in `docs/BENCHMARKS.md` and `benchmarks/results/part11_language.json`; run with `python3 -u benchmarks/part11/run.py`.
 
+### Changed
+
+- Version bumped to 0.3.0 for the Part 11 release, with updated release report, benchmark tables and documentation.
+- `tests/runtime/sched_async.flux` auto-scheduler stencil check now accepts any valid target (CPU, GPU or hybrid) because the choice is calibration-dependent under shared-machine load; the output checks remain and matmul still must not pick CPU.
+
 ### Limits
 
 - Async/await limits: the foundation uses eager tasks on the existing work-stealing pool, not a lazy `Future`/`poll` state machine. Async functions accept only `Copy` scalar parameters and `Copy` scalar or unit returns; async blocks, async methods and trait methods, generic async functions, async `main`, and `spawn` of an async function are rejected. Task handles have no destructor yet, so every handle must be awaited or joined, and `Task<T>` values cannot be moved out of struct fields or other aggregates in this milestone (the general move rule). This is not a full async runtime or scheduler; GPU async futures (`gpu.launch_async`, `sched.*_async`) remain separate.
@@ -41,6 +52,16 @@ change language or CLI behaviour without compatibility guarantees.
 - NLL limits: loans stay root-place granular (a field/element loan keeps the whole binding borrowed), raw pointers remain untracked after creation, and returning references or storing references in fields/enums/arrays/`Vec` is still rejected with diagnostics. Liveness merges are conservative at branches and loops, and receiver protection can reject some nested mutating calls on complex/index receivers.
 - Tuple types/patterns, or-patterns, rest patterns and enum/`match` inside GPU kernels are not implemented yet. Match guards on owned non-Copy enum scrutinees are rejected; borrowed matches restrict bindings to `Copy` payloads. Enums use a 4-byte tag (not byte-packed).
 - Traits use static dispatch only in this milestone: no trait objects/`dyn Trait`, generic trait declarations, associated types or supertraits. Generic bodies are checked per instantiation, so trait bounds constrain which concrete instantiations are accepted but do not hide inherent methods of the concrete type inside a generic body. Item/module visibility and struct field/method visibility are enforced; `pub` on named enum-variant fields is not enforced yet, and `use` inside function bodies is not supported. Qualified type names in type annotations need a `use` import. GPU kernels inside modules are not verified.
+
+### Verified
+
+- Apple M3, macOS arm64: `cargo build --release --locked` succeeds without
+  warnings; `cargo test --release --locked` passes 5 unit tests; the Python
+  suite reports **433 PASS, 0 failures, 0 skips**; the Part 11 benchmark rerun
+  verified all six checksum pairs with `fluxc 0.3.0`.
+- Release details, benchmark tables, limits and audit findings are in
+  `docs/PART11_RELEASE.md`; CUDA/ROCm hardware and Linux/macOS x86-64 remain
+  unverified as listed there and in `docs/INSTALL.md`.
 
 ## 0.2.0 — 2026-12-21
 
