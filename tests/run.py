@@ -18,6 +18,7 @@ FLUXC = Path(os.environ.get("FLUXC", str(DEFAULT_FLUXC if DEFAULT_FLUXC.exists()
 ASYNC_EXPECTED = "42\n40\n91\n720\ntrue\n5\n10\n99\n3\n7\n42\n45\n10100\n21\n16\n101\n5"
 ASYNC_OWNED_EXPECTED = "owned\nkeep\nitem\n5\n9\n5\n110\nmsg\n18\n16\n7\n51\nnested\nspawned\n11\nspawngen\n123\nsecond"
 OPTION_RESULT_EXPECTED = "7\n0\n2\n5\n3\n1\n3\n7\n6\n3\n10\n6\n-1\n0\n14\n13\n11\n6\n8\n9\n-1\n6\n-3\n5\n0\n1\n0\n3\n9\n10\n10\n3\n105\n3\n12\n3\n12\n9\n5\n3\n7\n0\n0\n6\n0\n6\n0\n6\n0\n6\n19\n11\n19\n11\n19\n11\n19\n11\n6\n0\n5\n6\n9\n7\n6"
+OWNED_COLLECTIONS_EXPECTED = "200\nnew-0\nval-2\nval-398\nfallback\ntrue\nnew-42\ngone\n199\n199\n0\n1284\n80\n80\n160\n34760\n3\n1\n99\n2\n2\n2\n7\n2\n2\n2\nmap-scope-dropped\nalpha2\n32\nbeta\n3\n1\nalpha2\n30\n3\n98\n60\n125\n35\nf19\ns59\nf19\nf0\ns45\ns59\nf18-clone\nf18\n35\n45\n0\n35\ns59\n80\nf39\nb39\n220\n30\n3\n99\n2\n5\n10\n30\n29\n58\n1\n77\n0\n2\ntwo\n12\none\n1\n2\ntwo\n2\none\n3\nfront\ntwo\nempty\n3\n0\n10\n100\nl99\nl98\n180\nl39-copy\nl39\n40\n0\n3\n70\nr0\n90\n3\n55\n2\n90\n89\n189\n0\n1\n2\nl-two\n12\n2\nl-one\nl-one\n3\n0\n10\n1\n1\nscope-dropped"
 IO_EXPECTED = """Point { x: 3, y: -4 }!
 Point { x: 3, y: -4 }
 Point { x: 1, y: 2 }
@@ -294,6 +295,7 @@ def main():
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),
         ("concurrency_channels_matmul.flux", "17171200\n16770000\n203998000\n203998000\n100\n33"),
         ("stdlib_collections.flux", "251\ntrue\n84\n167\ntrue\n0\ntrue\n137\n9316\n102476\n137\n137\n0\ntrue\n38\n-1\n2\n2\n4\n4\n3\n98\n2\nscope-dropped\n3\n3\n-1\ntrue\n2\n0\n2\n2\nuno\ntwo\nnone\ntwo\nnone\n1\n2\n30\n20\ntrue\n20\nfalse\n2\ntrue\ntrue\ntrue\nfalse\n1\n181\n16290\n90\ntrue\ntrue\ntrue\n50\n119\n49\n100\n20\n190\n50\n119\n100\n20\n49\n925\n25\ntrue\n42\n43\n44\n45\n9\n9\n27\n20\n190\n27\n20\n109\n1521\n777\n8\n-50\ntrue\n73\n123\n124\n-1.25\n-1.25\n0\n3.5\n1\n9223372036854775808\n18446744073709551615\n150\n149\n148\n8760\n70\n69\n68\n5\n6\n0\n79\n80\ntrue\na\nc\nb\n!\n0\n300\n0\n7\n249\n45\n257\n0\n257\ntrue"),
+        ("stdlib_owned_collections.flux", OWNED_COLLECTIONS_EXPECTED),
         ("stdlib_algorithms.flux", "true\n-8\n-2\n17\n7\n1\n2\n3\n9\n1\n2\n9\n0\n1\n42\n18446744073709551615\n-100\n-1\n7\n2\n2\n9\n-2\n-0\n3.5\n-1\n0\n-0\n2\n4\nNaN\ntrue\n-3\ntrue\n-2.5\n1.5\ntrue\n-48\n48\n0\n5\n3\n-1\n-1\n-1\n-1\ntrue\n2\n-1\ntrue\n5\n5\n1\n2\n3\n1\n5\n0\n1\n4\n4\ntrue\ntrue\ntrue\n10\n90\n80\n8\n999\n9\n888\n999\n0\n10\n10\n7\n3\n30\n3\ntrue\ntrue\n-7\n5\ntrue\ntrue\ntrue\ntrue\n11\nhello world\n0\ntrue\ntrue\n1\ntrue\nx\n9\n49\n57\n3421780262\n0\n0\n0\n10\n3\n97\n4\n98\n20\ntrue\n6\n255\n255\n90\n600\ntrue\n2840928002\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue"),
         ("stdlib_numeric.flux", "36\n4.5\n5.25\n2.29128784747792\n1\n8\n120\n7.5\n6\n42.5\n42.5\n0\n0\n42.5\n42.5\n2.75\n0.6875\n-2.5\n4\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n24994.75\n62497.375\ntrue\n68744.53125\n-1.5\n2.5\n175000\n175000\ntrue\n175000\n175000\ntrue\n875000\n36\n120\n1\n8\ntrue\n5.25\n7\n5.5\n-10\ntrue\n2.28125\n1.6875\ntrue\n5.25\n7"),
         ("stdlib_par_determinism.flux", "24994.75\n68744.53125\n-1.5\n2.5\n12498.625\n16014.20703125"),
@@ -601,6 +603,18 @@ def main():
                     print("  rc:", rl.returncode, text[-800:])
             else:
                 print("SKIP async ownership leak check (build failed)")
+            owned_collections_exe = td / "stdlib_owned_collections"
+            bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "stdlib_owned_collections.flux"), "-o", str(owned_collections_exe)])
+            if bb.returncode == 0 and owned_collections_exe.exists():
+                rl = run(["leaks", "--atExit", "--", str(owned_collections_exe)])
+                text = rl.stdout + rl.stderr
+                ok = "0 leaks for 0 total leaked bytes" in text
+                print(f"{'PASS' if ok else 'FAIL'} stdlib owned collections leak check (leaks)")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rl.returncode, text[-800:])
+            else:
+                print("SKIP stdlib owned collections leak check (build failed)")
             option_result_exe = td / "language_option_result"
             bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "language_option_result.flux"), "-o", str(option_result_exe)])
             if bb.returncode == 0 and option_result_exe.exists():
@@ -749,6 +763,7 @@ def main():
                 ("tests/runtime/language_async.flux", ASYNC_EXPECTED),
                 ("tests/runtime/language_async_owned.flux", ASYNC_OWNED_EXPECTED),
                 ("tests/runtime/language_option_result.flux", OPTION_RESULT_EXPECTED),
+                ("tests/runtime/stdlib_owned_collections.flux", OWNED_COLLECTIONS_EXPECTED),
             ):
                 name = Path(rel).name
                 exe = td / (Path(name).stem + "_scribble")

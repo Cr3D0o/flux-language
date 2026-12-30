@@ -1,7 +1,9 @@
 // FLUX standard library runtime: collections, algorithms, numeric kernels,
 // byte buffers and compression primitives.
 //
-// All collections store copyable scalar/str values inline (at most 16 bytes).
+// Collections store arbitrary FLUX values inline. Copy scalar/str values use
+// the shared kind codes below; owned values carry compiler-generated drop and
+// clone callbacks so collection runtime code never needs their field layout.
 // Unsigned/signed ordering and floating-point behaviour are shared with the
 // compiler's type checks; see docs/LANGUAGE.md for the public contracts.
 #define _GNU_SOURCE
@@ -83,8 +85,13 @@ enum {
     FK_F32 = 4,
     FK_F64 = 5,
     FK_BOOL = 6,
-    FK_STR = 7
+    FK_STR = 7,
+    FK_STRING = 8,
+    FK_OWNED = 9
 };
+
+typedef void (*FluxDropFn)(void *);
+typedef void (*FluxCloneFn)(void *, const void *);
 
 static uint64_t kind_size(int kind) {
     switch (kind) {
@@ -93,6 +100,7 @@ static uint64_t kind_size(int kind) {
         case FK_F32: return 4;
         case FK_BOOL: return 1;
         case FK_STR: return 16;
+        case FK_STRING: return 24;
         default: __flux_panic("invalid standard library value kind");
     }
 }
@@ -141,7 +149,8 @@ static int elem_eq(int kind, const void *a, const void *b) {
         case FK_I64: case FK_U64: case FK_USIZE: return memcmp(a, b, 8) == 0;
         case FK_F64: { double x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); return x == y; }
         case FK_BOOL: return memcmp(a, b, 1) == 0;
-        case FK_STR: {
+        case FK_STR:
+        case FK_STRING: {
             const char *pa, *pb;
             uint64_t la, lb;
             memcpy(&pa, a, 8); memcpy(&la, a + 8, 8);
@@ -233,7 +242,8 @@ static uint64_t key_hash(int kind, const void *k) {
         case FK_I64: { int64_t v; memcpy(&v, k, 8); h = flux_mix((uint64_t)v); break; }
         case FK_U64: case FK_USIZE: { uint64_t v; memcpy(&v, k, 8); h = flux_mix(v); break; }
         case FK_BOOL: { unsigned char v; memcpy(&v, k, 1); h = flux_mix(v ? 1u : 0u); break; }
-        case FK_STR: {
+        case FK_STR:
+        case FK_STRING: {
             const char *p; uint64_t len;
             memcpy(&p, k, 8); memcpy(&len, k + 8, 8);
             h = flux_hash_bytes((const unsigned char *)p, len);
@@ -246,11 +256,11 @@ static uint64_t key_hash(int kind, const void *k) {
 
 static int key_kind_valid(int kind) {
     return kind == FK_I32 || kind == FK_I64 || kind == FK_U64 || kind == FK_USIZE ||
-           kind == FK_BOOL || kind == FK_STR;
+           kind == FK_BOOL || kind == FK_STR || kind == FK_STRING;
 }
 
 static int value_kind_valid(int kind) {
-    return kind >= FK_I32 && kind <= FK_STR;
+    return kind >= FK_I32 && kind <= FK_STRING;
 }
 
 // ---------------------------------------------------------------------------
@@ -617,6 +627,17 @@ void __flux_bytes_free(void *obj) {
     b->ptr = NULL; b->len = 0; b->cap = 0;
 }
 
+void __flux_bytes_clone(void *dst, const void *src) {
+    const FluxBytes *s = (const FluxBytes *)src;
+    FluxBytes *d = (FluxBytes *)dst;
+    d->ptr = NULL; d->len = 0; d->cap = 0;
+    if (s->len == 0) return;
+    d->ptr = (unsigned char *)std_alloc((size_t)s->len);
+    d->cap = s->len;
+    d->len = s->len;
+    memcpy(d->ptr, s->ptr, (size_t)s->len);
+}
+
 void __flux_bytes_reserve(void *obj, uint64_t extra) {
     bytes_reserve_extra((FluxBytes *)obj, extra);
 }
@@ -756,8 +777,13 @@ typedef struct FluxHashMap {
     int vkind;
     uint64_t ksize;
     uint64_t vsize;
+    uint64_t voff;   /* value offset inside an entry (8-byte aligned) */
     uint64_t stride; /* hash (8 bytes) + key + value, padded to 8 bytes */
     unsigned char *entries;
+    FluxDropFn kdrop;
+    FluxDropFn vdrop;
+    FluxCloneFn kclone;
+    FluxCloneFn vclone;
 } FluxHashMap;
 
 static inline unsigned char *map_entry(const FluxHashMap *m, uint64_t idx) {
@@ -779,7 +805,12 @@ static inline unsigned char *map_entry_key(const FluxHashMap *m, uint64_t idx) {
 }
 
 static inline unsigned char *map_entry_val(const FluxHashMap *m, uint64_t idx) {
-    return map_entry(m, idx) + 8 + m->ksize;
+    return map_entry(m, idx) + m->voff;
+}
+
+static void map_drop_entry(FluxHashMap *m, uint64_t idx) {
+    if (m->kdrop) m->kdrop(map_entry_key(m, idx));
+    if (m->vdrop) m->vdrop(map_entry_val(m, idx));
 }
 
 static void map_copy_entry(const FluxHashMap *m, uint64_t dst_idx, uint64_t src_idx) {
@@ -896,17 +927,32 @@ static void map_grow_for_insert(FluxHashMap *m) {
     map_rehash(m, m->cap * 2);
 }
 
-void *__flux_hashmap_new(int kkind, int vkind, uint64_t cap_hint) {
-    if (!key_kind_valid(kkind) || !value_kind_valid(vkind)) __flux_panic("unsupported hash map key or value type");
+void *__flux_hashmap_new_ex(int kkind, int vkind, uint64_t ksize, uint64_t vsize,
+                            FluxDropFn kdrop, FluxCloneFn kclone,
+                            FluxDropFn vdrop, FluxCloneFn vclone, uint64_t cap_hint) {
+    if (!key_kind_valid(kkind)) __flux_panic("unsupported hash map key type");
+    if (ksize == 0) __flux_panic("unsupported hash map key size");
+    if (ksize > UINT64_MAX - 7) __flux_panic("unsupported hash map entry size");
+    uint64_t kpad = (ksize + 7) & ~UINT64_C(7);
+    if (kpad > UINT64_MAX - 8) __flux_panic("unsupported hash map entry size");
+    uint64_t voff = 8 + kpad;
+    if (vsize > UINT64_MAX - 7) __flux_panic("unsupported hash map entry size");
+    uint64_t vpad = (vsize + 7) & ~UINT64_C(7);
+    if (voff > UINT64_MAX - vpad) __flux_panic("unsupported hash map entry size");
+    uint64_t stride = voff + vpad;
+    if (stride < 8) __flux_panic("unsupported hash map entry size");
     FluxHashMap *m = (FluxHashMap *)std_alloc(sizeof(FluxHashMap));
     memset(m, 0, sizeof(*m));
     m->kkind = kkind;
     m->vkind = vkind;
-    m->ksize = kind_size(kkind);
-    m->vsize = kind_size(vkind);
-    uint64_t stride = 8 + m->ksize + m->vsize;
-    if (stride < 8 || stride > UINT64_MAX - 7) __flux_panic("unsupported hash map entry size");
-    m->stride = (stride + 7) & ~UINT64_C(7);
+    m->ksize = ksize;
+    m->vsize = vsize;
+    m->voff = voff;
+    m->stride = stride;
+    m->kdrop = kdrop;
+    m->vdrop = vdrop;
+    m->kclone = kclone;
+    m->vclone = vclone;
     uint64_t cap = map_pow2_for(cap_hint);
     if (cap) {
         map_alloc_table(m, cap, &m->entries);
@@ -916,9 +962,24 @@ void *__flux_hashmap_new(int kkind, int vkind, uint64_t cap_hint) {
     return m;
 }
 
+void *__flux_hashmap_new(int kkind, int vkind, uint64_t cap_hint) {
+    if (!key_kind_valid(kkind) || !value_kind_valid(vkind)) __flux_panic("unsupported hash map key or value type");
+    return __flux_hashmap_new_ex(kkind, vkind, kind_size(kkind), kind_size(vkind),
+                                 NULL, NULL, NULL, NULL, cap_hint);
+}
+
+static void map_drop_all(FluxHashMap *m) {
+    if (m->cap && (m->kdrop || m->vdrop)) {
+        for (uint64_t i = 0; i < m->cap; i++) {
+            if (map_entry_hash(m, i) != 0) map_drop_entry(m, i);
+        }
+    }
+}
+
 void __flux_hashmap_free(void *obj) {
     FluxHashMap *m = (FluxHashMap *)obj;
     if (!m) return;
+    map_drop_all(m);
     std_free(m->entries);
     std_free(m);
 }
@@ -936,16 +997,19 @@ int32_t __flux_hashmap_insert(void *obj, const void *k, const void *v) {
             memcpy(&sh, e, 8);
             if (sh == 0) { idx = probe; break; }
             if (sh == h) {
+                int match = 0;
                 if (int64_fast) {
                     int64_t kk, kv;
                     memcpy(&kk, e + 8, 8);
                     memcpy(&kv, k, 8);
-                    if (kk == kv) {
-                        copy_val(e + 8 + m->ksize, v, m->vsize);
-                        return 0;
-                    }
-                } else if (elem_eq(m->kkind, e + 8, k)) {
-                    copy_val(e + 8 + m->ksize, v, m->vsize);
+                    match = kk == kv;
+                } else {
+                    match = elem_eq(m->kkind, e + 8, k);
+                }
+                if (match) {
+                    if (m->vdrop) m->vdrop(map_entry_val(m, probe));
+                    if (m->kdrop) m->kdrop(k);
+                    copy_val(map_entry_val(m, probe), v, m->vsize);
                     return 0;
                 }
             }
@@ -960,8 +1024,8 @@ int32_t __flux_hashmap_insert(void *obj, const void *k, const void *v) {
     }
     unsigned char *e = map_entry(m, idx);
     memcpy(e, &h, 8);
-    copy_val(e + 8, k, m->ksize);
-    copy_val(e + 8 + m->ksize, v, m->vsize);
+    copy_val(map_entry_key(m, idx), k, m->ksize);
+    copy_val(map_entry_val(m, idx), v, m->vsize);
     m->len++;
     return 1;
 }
@@ -970,8 +1034,15 @@ void __flux_hashmap_get_or(const void *obj, const void *k, const void *def, void
     const FluxHashMap *m = (const FluxHashMap *)obj;
     uint64_t h = key_hash(m->kkind, k);
     uint64_t idx = map_find_slot(m, k, h);
-    if (idx == UINT64_MAX) copy_val(out, def, m->vsize);
-    else copy_val(out, map_entry_val(m, idx), m->vsize);
+    if (idx == UINT64_MAX) {
+        copy_val(out, def, m->vsize);
+    } else {
+        const unsigned char *src = map_entry_val(m, idx);
+        if (m->vclone) m->vclone(out, src);
+        else copy_val(out, src, m->vsize);
+        if (m->vdrop) m->vdrop((void *)def);
+    }
+    if (m->kdrop) m->kdrop((void *)k);
 }
 
 void __flux_hashmap_remove_or(void *obj, const void *k, const void *def, void *out) {
@@ -980,15 +1051,21 @@ void __flux_hashmap_remove_or(void *obj, const void *k, const void *def, void *o
     uint64_t idx = map_find_slot(m, k, h);
     if (idx == UINT64_MAX) {
         copy_val(out, def, m->vsize);
+        if (m->kdrop) m->kdrop((void *)k);
         return;
     }
     copy_val(out, map_entry_val(m, idx), m->vsize);
+    if (m->kdrop) m->kdrop(map_entry_key(m, idx));
+    if (m->vdrop) m->vdrop((void *)def);
     map_delete_at(m, idx);
+    if (m->kdrop) m->kdrop((void *)k);
 }
 
 int32_t __flux_hashmap_contains(const void *obj, const void *k) {
     const FluxHashMap *m = (const FluxHashMap *)obj;
-    return map_find_slot(m, k, key_hash(m->kkind, k)) != UINT64_MAX;
+    int32_t found = map_find_slot(m, k, key_hash(m->kkind, k)) != UINT64_MAX;
+    if (m->kdrop) m->kdrop((void *)k);
+    return found;
 }
 
 uint64_t __flux_hashmap_len(const void *obj) {
@@ -997,6 +1074,7 @@ uint64_t __flux_hashmap_len(const void *obj) {
 
 void __flux_hashmap_clear(void *obj) {
     FluxHashMap *m = (FluxHashMap *)obj;
+    map_drop_all(m);
     if (m->cap) memset(m->entries, 0, (size_t)(m->cap * m->stride));
     m->len = 0;
 }
@@ -1017,10 +1095,12 @@ static void map_copy_field_to_vec(const FluxHashMap *m, void *out_vec, int use_k
     if (esz && m->len > UINT64_MAX / esz) __flux_panic("vector capacity overflow");
     unsigned char *dst = (unsigned char *)std_alloc((size_t)(m->len * esz));
     uint64_t w = 0;
+    FluxCloneFn clone = use_keys ? m->kclone : m->vclone;
     for (uint64_t i = 0; i < m->cap; i++) {
         if (map_entry_hash(m, i) == 0) continue;
         const unsigned char *src = use_keys ? map_entry_key(m, i) : map_entry_val(m, i);
-        copy_val(dst + w * esz, src, esz);
+        if (clone) clone(dst + w * esz, src);
+        else copy_val(dst + w * esz, src, esz);
         w++;
     }
     v->ptr = dst;
@@ -1059,6 +1139,7 @@ int32_t __flux_hashset_remove(void *obj, const void *k) {
     const FluxHashMap *m = (const FluxHashMap *)obj;
     uint64_t idx = map_find_slot(m, k, key_hash(m->kkind, k));
     if (idx == UINT64_MAX) return 0;
+    if (m->kdrop) m->kdrop(map_entry_key(m, idx));
     map_delete_at((FluxHashMap *)obj, idx);
     return 1;
 }
@@ -1078,6 +1159,8 @@ typedef struct FluxRing {
     uint64_t len;
     uint64_t cap;
     uint64_t esz;
+    FluxDropFn drop;
+    FluxCloneFn clone;
 } FluxRing;
 
 static uint64_t ring_pow2_for(uint64_t hint) {
@@ -1089,12 +1172,30 @@ static uint64_t ring_pow2_for(uint64_t hint) {
 }
 
 static void ring_alloc(FluxRing *r, uint64_t cap) {
-    if (r->esz == 0 || r->esz > 16) __flux_panic("unsupported element size");
+    if (r->esz == 0) __flux_panic("unsupported element size");
     if (cap > UINT64_MAX / r->esz) __flux_panic("deque capacity overflow");
     r->data = (unsigned char *)std_alloc((size_t)(cap * r->esz));
+
     r->cap = cap;
     r->head = 0;
     r->len = 0;
+}
+
+static void ring_drop_all(FluxRing *r) {
+    if (r->drop && r->len > 0) {
+        uint64_t mask = r->cap - 1;
+        for (uint64_t i = 0; i < r->len; i++) {
+            uint64_t idx = (r->head + i) & mask;
+            r->drop(r->data + idx * r->esz);
+        }
+    }
+    r->len = 0;
+    r->head = 0;
+}
+
+static void ring_clone_elem(const FluxRing *r, const unsigned char *src, void *dst) {
+    if (r->clone) r->clone(dst, src);
+    else copy_val(dst, src, r->esz);
 }
 
 static void ring_grow(FluxRing *r) {
@@ -1118,20 +1219,28 @@ static void ring_grow(FluxRing *r) {
     r->cap = newcap;
 }
 
-void *__flux_deque_new(uint64_t esz, uint64_t eal, uint64_t cap_hint) {
+void *__flux_deque_new_ex(uint64_t esz, uint64_t eal, FluxDropFn drop, FluxCloneFn clone, uint64_t cap_hint) {
     (void)eal;
-    if (esz == 0 || esz > 16) __flux_panic("unsupported element size");
+    if (esz == 0) __flux_panic("unsupported element size");
     FluxRing *r = (FluxRing *)std_alloc(sizeof(FluxRing));
     memset(r, 0, sizeof(*r));
     r->esz = esz;
+    r->drop = drop;
+    r->clone = clone;
     uint64_t cap = ring_pow2_for(cap_hint);
     if (cap) ring_alloc(r, cap);
     return r;
 }
 
+void *__flux_deque_new(uint64_t esz, uint64_t eal, uint64_t cap_hint) {
+    if (esz == 0 || esz > 16) __flux_panic("unsupported element size");
+    return __flux_deque_new_ex(esz, eal, NULL, NULL, cap_hint);
+}
+
 void __flux_deque_free(void *obj) {
     FluxRing *r = (FluxRing *)obj;
     if (!r) return;
+    ring_drop_all(r);
     std_free(r->data);
     std_free(r);
 }
@@ -1156,6 +1265,7 @@ static void ring_pop_front_or(FluxRing *r, const void *def, void *out) {
     r->head = (r->head + 1) & (r->cap - 1);
     r->len--;
     if (r->len == 0) r->head = 0;
+    if (r->drop) r->drop((void *)def);
 }
 
 static void ring_pop_back_or(FluxRing *r, const void *def, void *out) {
@@ -1164,17 +1274,20 @@ static void ring_pop_back_or(FluxRing *r, const void *def, void *out) {
     copy_val(out, r->data + idx * r->esz, r->esz);
     r->len--;
     if (r->len == 0) r->head = 0;
+    if (r->drop) r->drop((void *)def);
 }
 
 static void ring_front_or(const FluxRing *r, const void *def, void *out) {
     if (r->len == 0) { copy_val(out, def, r->esz); return; }
-    copy_val(out, r->data + r->head * r->esz, r->esz);
+    ring_clone_elem(r, r->data + r->head * r->esz, out);
+    if (r->drop) r->drop((void *)def);
 }
 
 static void ring_back_or(const FluxRing *r, const void *def, void *out) {
     if (r->len == 0) { copy_val(out, def, r->esz); return; }
     uint64_t idx = (r->head + r->len - 1) & (r->cap - 1);
-    copy_val(out, r->data + idx * r->esz, r->esz);
+    ring_clone_elem(r, r->data + idx * r->esz, out);
+    if (r->drop) r->drop((void *)def);
 }
 
 static void ring_to_vec(const FluxRing *r, void *out_vec) {
@@ -1186,7 +1299,7 @@ static void ring_to_vec(const FluxRing *r, void *out_vec) {
     uint64_t mask = r->cap - 1;
     for (uint64_t i = 0; i < r->len; i++) {
         uint64_t src = (r->head + i) & mask;
-        copy_val(dst + i * r->esz, r->data + src * r->esz, r->esz);
+        ring_clone_elem(r, r->data + src * r->esz, dst + i * r->esz);
     }
     v->ptr = dst;
     v->len = r->len;
@@ -1204,15 +1317,14 @@ void __flux_deque_get(const void *obj, uint64_t index, void *out) {
     const FluxRing *r = (const FluxRing *)obj;
     if (index >= r->len) __flux_bounds_fail(index, r->len);
     uint64_t idx = (r->head + index) & (r->cap - 1);
-    copy_val(out, r->data + idx * r->esz, r->esz);
+    ring_clone_elem(r, r->data + idx * r->esz, out);
 }
 
 uint64_t __flux_deque_len(const void *obj) { return ((const FluxRing *)obj)->len; }
 
 void __flux_deque_clear(void *obj) {
     FluxRing *r = (FluxRing *)obj;
-    r->len = 0;
-    r->head = 0;
+    ring_drop_all(r);
 }
 
 void __flux_deque_to_vec(const void *obj, void *out_vec) { ring_to_vec((const FluxRing *)obj, out_vec); }
@@ -1346,12 +1458,12 @@ void __flux_pq_to_vec(const void *obj, void *out_vec) {
 typedef struct LlNode {
     struct LlNode *prev;
     struct LlNode *next;
-    unsigned char data[16];
+    unsigned char data[];
 } LlNode;
 
 typedef struct LlBlock {
     struct LlBlock *next;
-    LlNode nodes[LL_BLOCK_NODES];
+    unsigned char storage[];
 } LlBlock;
 
 typedef struct FluxLinkedList {
@@ -1361,16 +1473,22 @@ typedef struct FluxLinkedList {
     LlBlock *blocks;
     uint64_t len;
     uint64_t esz;
+    uint64_t node_stride;
+    FluxDropFn drop;
+    FluxCloneFn clone;
 } FluxLinkedList;
 
 static void ll_add_block(FluxLinkedList *l) {
-    LlBlock *b = (LlBlock *)std_alloc(sizeof(LlBlock));
+    if (l->node_stride > (UINT64_MAX - sizeof(LlBlock)) / LL_BLOCK_NODES) __flux_panic("linked list capacity overflow");
+    size_t block_size = sizeof(LlBlock) + (size_t)(LL_BLOCK_NODES * l->node_stride);
+    LlBlock *b = (LlBlock *)std_alloc(block_size);
     b->next = l->blocks;
     l->blocks = b;
     for (int i = LL_BLOCK_NODES - 1; i >= 0; i--) {
-        b->nodes[i].next = l->free_list;
-        b->nodes[i].prev = NULL;
-        l->free_list = &b->nodes[i];
+        LlNode *n = (LlNode *)(b->storage + (uint64_t)i * l->node_stride);
+        n->next = l->free_list;
+        n->prev = NULL;
+        l->free_list = n;
     }
 }
 
@@ -1389,18 +1507,38 @@ static void ll_node_release(FluxLinkedList *l, LlNode *n) {
     l->free_list = n;
 }
 
-void *__flux_linked_list_new(uint64_t esz, uint64_t eal) {
+void *__flux_linked_list_new_ex(uint64_t esz, uint64_t eal, FluxDropFn drop, FluxCloneFn clone) {
     (void)eal;
-    if (esz == 0 || esz > 16) __flux_panic("unsupported element size");
+    if (esz == 0 || esz > UINT64_MAX - 16 - 7) __flux_panic("unsupported element size");
     FluxLinkedList *l = (FluxLinkedList *)std_alloc(sizeof(FluxLinkedList));
     memset(l, 0, sizeof(*l));
     l->esz = esz;
+    l->node_stride = (16 + esz + 7) & ~UINT64_C(7);
+    l->drop = drop;
+    l->clone = clone;
     return l;
+}
+
+void *__flux_linked_list_new(uint64_t esz, uint64_t eal) {
+    if (esz == 0 || esz > 16) __flux_panic("unsupported element size");
+    return __flux_linked_list_new_ex(esz, eal, NULL, NULL);
+}
+
+static void ll_drop_all(FluxLinkedList *l) {
+    if (l->drop) {
+        for (LlNode *n = l->head; n; n = n->next) {
+            l->drop(n->data);
+        }
+    }
+    l->head = NULL;
+    l->tail = NULL;
+    l->len = 0;
 }
 
 void __flux_linked_list_free(void *obj) {
     FluxLinkedList *l = (FluxLinkedList *)obj;
     if (!l) return;
+    if (l->drop) ll_drop_all(l);
     LlBlock *b = l->blocks;
     while (b) {
         LlBlock *next = b->next;
@@ -1434,6 +1572,11 @@ void __flux_linked_list_push_front(void *obj, const void *v) {
     l->len++;
 }
 
+static void ll_clone_elem(const FluxLinkedList *l, const LlNode *n, void *dst) {
+    if (l->clone) l->clone(dst, n->data);
+    else copy_val(dst, n->data, l->esz);
+}
+
 void __flux_linked_list_pop_front_or(void *obj, const void *def, void *out) {
     FluxLinkedList *l = (FluxLinkedList *)obj;
     if (!l->head) { copy_val(out, def, l->esz); return; }
@@ -1444,6 +1587,7 @@ void __flux_linked_list_pop_front_or(void *obj, const void *def, void *out) {
     else l->tail = NULL;
     l->len--;
     ll_node_release(l, n);
+    if (l->drop) l->drop((void *)def);
 }
 
 void __flux_linked_list_pop_back_or(void *obj, const void *def, void *out) {
@@ -1456,18 +1600,21 @@ void __flux_linked_list_pop_back_or(void *obj, const void *def, void *out) {
     else l->head = NULL;
     l->len--;
     ll_node_release(l, n);
+    if (l->drop) l->drop((void *)def);
 }
 
 void __flux_linked_list_front_or(const void *obj, const void *def, void *out) {
     const FluxLinkedList *l = (const FluxLinkedList *)obj;
     if (!l->head) { copy_val(out, def, l->esz); return; }
-    copy_val(out, l->head->data, l->esz);
+    ll_clone_elem(l, l->head, out);
+    if (l->drop) l->drop((void *)def);
 }
 
 void __flux_linked_list_back_or(const void *obj, const void *def, void *out) {
     const FluxLinkedList *l = (const FluxLinkedList *)obj;
     if (!l->tail) { copy_val(out, def, l->esz); return; }
-    copy_val(out, l->tail->data, l->esz);
+    ll_clone_elem(l, l->tail, out);
+    if (l->drop) l->drop((void *)def);
 }
 
 uint64_t __flux_linked_list_len(const void *obj) {
@@ -1476,6 +1623,11 @@ uint64_t __flux_linked_list_len(const void *obj) {
 
 void __flux_linked_list_clear(void *obj) {
     FluxLinkedList *l = (FluxLinkedList *)obj;
+    if (l->drop) {
+        for (LlNode *n = l->head; n; n = n->next) {
+            l->drop(n->data);
+        }
+    }
     LlNode *n = l->head;
     while (n) {
         LlNode *next = n->next;
@@ -1496,7 +1648,7 @@ void __flux_linked_list_to_vec(const void *obj, void *out_vec) {
     unsigned char *dst = (unsigned char *)std_alloc((size_t)(l->len * l->esz));
     uint64_t i = 0;
     for (const LlNode *n = l->head; n; n = n->next, i++) {
-        copy_val(dst + i * l->esz, n->data, l->esz);
+        ll_clone_elem(l, n, dst + i * l->esz);
     }
     v->ptr = dst;
     v->len = l->len;

@@ -89,15 +89,16 @@ pub fn lower_program(checked: &CheckedProgram, gpu: GpuProgram) -> Result<IrModu
         .values()
         .any(|ci| matches!(ci.kind, CallKind::Builtin(Builtin::Args)));
     let mut outlines: Vec<PendingOutline> = Vec::new();
+    let mut helpers: Vec<PendingTypeHelper> = Vec::new();
     for idx in 0..checked.functions.len() {
         if checked.functions[idx].body.is_some() {
-            let f = lower_function(checked, idx, &mut module, &mut outlines)?;
+            let f = lower_function(checked, idx, &mut module, &mut outlines, &mut helpers)?;
             module.functions.push(f);
         }
     }
     for cid in 0..checked.closures.len() {
         if checked.closures[cid].finalized {
-            let f = lower_closure_function(checked, cid, &mut module, &mut outlines)?;
+            let f = lower_closure_function(checked, cid, &mut module, &mut outlines, &mut helpers)?;
             module.functions.push(f);
             let d = lower_closure_drop(checked, cid, &mut module)?;
             module.functions.push(d);
@@ -107,7 +108,7 @@ pub fn lower_program(checked: &CheckedProgram, gpu: GpuProgram) -> Result<IrModu
     while cursor < outlines.len() {
         let spec = outlines[cursor].clone();
         cursor += 1;
-        let f = lower_outline(checked, &spec, &mut module, &mut outlines)?;
+        let f = lower_outline(checked, &spec, &mut module, &mut outlines, &mut helpers)?;
         module.functions.push(f);
         if spec.arg_tys.iter().any(|t| needs_drop(t, &checked.structs, &checked.enums)) {
             let name = format!("{}__drop_args", spec.name);
@@ -119,6 +120,34 @@ pub fn lower_program(checked: &CheckedProgram, gpu: GpuProgram) -> Result<IrModu
             let d = lower_outline_drop_result(checked, &spec, &mut module, &name)?;
             module.functions.push(d);
         }
+    }
+    let mut hi = 0usize;
+    while hi < helpers.len() {
+        let h = helpers[hi].clone();
+        hi += 1;
+        let mut dummy_outlines = Vec::new();
+        let mut dummy_helpers = Vec::new();
+        let mut fl = FnLower::new(checked, &mut module, &mut dummy_outlines, &mut dummy_helpers, h.name.clone(), Ty::Unit, false);
+        fl.cleanup_scopes.push(Vec::new());
+        let mut params = Vec::new();
+        if h.clone {
+            let dst = fl.fresh();
+            let src = fl.fresh();
+            params.push(IrParam { name: "dst".into(), ty: IrTy::Ptr, val: dst });
+            params.push(IrParam { name: "src".into(), ty: IrTy::Ptr, val: src });
+            fl.emit_clone_value(dst, src, &h.ty);
+        } else {
+            let ptr = fl.fresh();
+            params.push(IrParam { name: "value".into(), ty: IrTy::Ptr, val: ptr });
+            fl.emit_drop_value(ptr, &h.ty);
+        }
+        if fl.cur.is_some() {
+            fl.terminate(Term::Return(None));
+        }
+        let mut f = fl.finish();
+        f.params = params;
+        f.ret = IrTy::Unit;
+        module.functions.push(f);
     }
     Ok(module)
 }
@@ -144,10 +173,18 @@ fn scalar_size_align(ty: &Ty) -> (u64, u64) {
     }
 }
 
+#[derive(Clone)]
+struct PendingTypeHelper {
+    name: String,
+    ty: Ty,
+    clone: bool,
+}
+
 struct FnLower<'a> {
     checked: &'a CheckedProgram,
     module: &'a mut IrModule,
     outlines: &'a mut Vec<PendingOutline>,
+    helpers: &'a mut Vec<PendingTypeHelper>,
     name: String,
     ret_ty: Ty,
     sret: Option<Val>,
@@ -163,12 +200,13 @@ struct FnLower<'a> {
 }
 
 impl<'a> FnLower<'a> {
-    fn new(checked: &'a CheckedProgram, module: &'a mut IrModule, outlines: &'a mut Vec<PendingOutline>, name: String, ret_ty: Ty, is_main: bool) -> Self {
+    fn new(checked: &'a CheckedProgram, module: &'a mut IrModule, outlines: &'a mut Vec<PendingOutline>, helpers: &'a mut Vec<PendingTypeHelper>, name: String, ret_ty: Ty, is_main: bool) -> Self {
         let blocks = vec![IrBlock { id: 0, insts: Vec::new(), term: Term::Unreachable }];
         Self {
             checked,
             module,
             outlines,
+            helpers,
             name,
             ret_ty,
             sret: None,
@@ -431,6 +469,186 @@ impl<'a> FnLower<'a> {
                 self.terminate(Term::Br(cont_bb));
             }
             self.switch(cont_bb);
+        }
+    }
+
+    fn request_type_helper(&mut self, ty: &Ty, clone: bool) -> String {
+        let name = format!("__flux_type_{}_{}", if clone { "clone" } else { "drop" }, mangle_ty(ty));
+        if !self.helpers.iter().any(|h| h.name == name) {
+            self.helpers.push(PendingTypeHelper { name: name.clone(), ty: ty.clone(), clone });
+        }
+        name
+    }
+
+    fn type_drop_callback(&mut self, ty: &Ty) -> Operand {
+        if needs_drop(ty, &self.checked.structs, &self.checked.enums) {
+            let name = self.request_type_helper(ty, false);
+            Operand::Const(Const::FuncPtr(name))
+        } else {
+            Operand::Const(Const::Null)
+        }
+    }
+
+    fn type_clone_callback(&mut self, ty: &Ty) -> Operand {
+        if !is_copy_ty(ty, &self.checked.structs, &self.checked.enums) {
+            let name = self.request_type_helper(ty, true);
+            Operand::Const(Const::FuncPtr(name))
+        } else {
+            Operand::Const(Const::Null)
+        }
+    }
+
+    fn emit_clone_value(&mut self, dst: Val, src: Val, ty: &Ty) {
+        let sz = size_of(ty, &self.checked.structs, &self.checked.enums);
+        if is_copy_ty(ty, &self.checked.structs, &self.checked.enums) {
+            self.memcpy(dst, src, sz);
+            return;
+        }
+        match ty {
+            Ty::String => {
+                let ptr = self.load(Operand::Val(src), IrTy::Ptr);
+                let len = self.load_i64(src, 8);
+                self.extern_call(
+                    "__flux_string_from",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(ptr), Operand::Val(len), Operand::Val(dst)],
+                    IrTy::Unit,
+                );
+            }
+            Ty::Bytes => {
+                self.extern_call(
+                    "__flux_bytes_clone",
+                    vec![IrTy::Ptr, IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(dst), Operand::Val(src)],
+                    IrTy::Unit,
+                );
+            }
+            Ty::Vec(elem) => {
+                let elem = (**elem).clone();
+                let sp = self.load(Operand::Val(src), IrTy::Ptr);
+                let len = self.load_i64(src, 8);
+                let esz = size_of(&elem, &self.checked.structs, &self.checked.enums);
+                let eal = align_of(&elem, &self.checked.structs, &self.checked.enums);
+                let dp = self.extern_call(
+                    "__flux_vec_alloc",
+                    vec![IrTy::I64, IrTy::I64, IrTy::I64],
+                    IrTy::Ptr,
+                    vec![Operand::Val(len), Operand::int(esz as i128), Operand::int(eal as i128)],
+                    IrTy::Ptr,
+                ).unwrap();
+                let idx_slot = self.new_alloca(8, 8, Some(IrTy::I64));
+                self.store(Operand::Val(idx_slot), Operand::int(0), IrTy::I64);
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.terminate(Term::Br(cond_bb));
+                self.switch(cond_bb);
+                let iv = self.load(Operand::Val(idx_slot), IrTy::I64);
+                let c = self.cmp(CmpOp::LtU, Operand::Val(iv), Operand::Val(len), IrTy::I64);
+                self.terminate(Term::CondBr { cond: c, t: body_bb, f: exit_bb });
+                self.switch(body_bb);
+                let iv2 = self.load(Operand::Val(idx_slot), IrTy::I64);
+                let sp_elem = self.addr_index(Operand::Val(sp), Operand::Val(iv2), esz);
+                let dp_elem = self.addr_index(Operand::Val(dp), Operand::Val(iv2), esz);
+                self.emit_clone_value(dp_elem, sp_elem, &elem);
+                if self.cur.is_some() {
+                    let iv3 = self.load(Operand::Val(idx_slot), IrTy::I64);
+                    let next = self.bin(IrBinOp::Add, Operand::Val(iv3), Operand::int(1), IrTy::I64);
+                    self.store(Operand::Val(idx_slot), next, IrTy::I64);
+                    self.terminate(Term::Br(cond_bb));
+                }
+                self.switch(exit_bb);
+                self.store(Operand::Val(dst), Operand::Val(dp), IrTy::Ptr);
+                self.store_i64(dst, 8, Operand::Val(len));
+                self.store_i64(dst, 16, Operand::Val(len));
+            }
+            Ty::Array(elem, n) => {
+                let elem = (**elem).clone();
+                if *n > 0 {
+                    let esz = size_of(&elem, &self.checked.structs, &self.checked.enums);
+                    let idx_slot = self.new_alloca(8, 8, Some(IrTy::I64));
+                    self.store(Operand::Val(idx_slot), Operand::int(0), IrTy::I64);
+                    let cond_bb = self.new_block();
+                    let body_bb = self.new_block();
+                    let exit_bb = self.new_block();
+                    self.terminate(Term::Br(cond_bb));
+                    self.switch(cond_bb);
+                    let iv = self.load(Operand::Val(idx_slot), IrTy::I64);
+                    let c = self.cmp(CmpOp::LtU, Operand::Val(iv), Operand::int(*n as i128), IrTy::I64);
+                    self.terminate(Term::CondBr { cond: c, t: body_bb, f: exit_bb });
+                    self.switch(body_bb);
+                    let iv2 = self.load(Operand::Val(idx_slot), IrTy::I64);
+                    let sp_elem = self.addr_index(Operand::Val(src), Operand::Val(iv2), esz);
+                    let dp_elem = self.addr_index(Operand::Val(dst), Operand::Val(iv2), esz);
+                    self.emit_clone_value(dp_elem, sp_elem, &elem);
+                    if self.cur.is_some() {
+                        let iv3 = self.load(Operand::Val(idx_slot), IrTy::I64);
+                        let next = self.bin(IrBinOp::Add, Operand::Val(iv3), Operand::int(1), IrTy::I64);
+                        self.store(Operand::Val(idx_slot), next, IrTy::I64);
+                        self.terminate(Term::Br(cond_bb));
+                    }
+                    self.switch(exit_bb);
+                }
+            }
+            Ty::Struct(id) => {
+                let inst = self.checked.structs[*id as usize].clone();
+                let lay = layout(ty, &self.checked.structs, &self.checked.enums);
+                for (i, (_, fty)) in inst.fields.iter().enumerate() {
+                    let off = lay.fields[i];
+                    let d = self.addr(dst, off);
+                    let s = self.addr(src, off);
+                    if is_copy_ty(fty, &self.checked.structs, &self.checked.enums) {
+                        let fsz = size_of(fty, &self.checked.structs, &self.checked.enums);
+                        self.memcpy(d, s, fsz);
+                    } else {
+                        self.emit_clone_value(d, s, fty);
+                    }
+                }
+            }
+            Ty::Enum(id) => {
+                let inst = self.checked.enums[*id as usize].clone();
+                let lay = layout(ty, &self.checked.structs, &self.checked.enums);
+                let tag = self.load(Operand::Val(src), IrTy::I32);
+                self.store(Operand::Val(dst), Operand::Val(tag), IrTy::I32);
+                let cont_bb = self.new_block();
+                for (vi, v) in inst.variants.iter().enumerate() {
+                    if v.fields.is_empty() || self.cur.is_none() {
+                        continue;
+                    }
+                    let eq = self.cmp(CmpOp::Eq, Operand::Val(tag), Operand::int(vi as i128), IrTy::I32);
+                    let v_bb = self.new_block();
+                    let next_bb = self.new_block();
+                    self.terminate(Term::CondBr { cond: eq, t: v_bb, f: next_bb });
+                    self.switch(v_bb);
+                    for (fi, (_, fty)) in v.fields.iter().enumerate() {
+                        let off = lay.variant_fields[vi][fi];
+                        let d = self.addr(dst, off);
+                        let s = self.addr(src, off);
+                        if is_copy_ty(fty, &self.checked.structs, &self.checked.enums) {
+                            let fsz = size_of(fty, &self.checked.structs, &self.checked.enums);
+                            self.memcpy(d, s, fsz);
+                        } else {
+                            self.emit_clone_value(d, s, fty);
+                        }
+                        if self.cur.is_none() {
+                            break;
+                        }
+                    }
+                    if self.cur.is_some() {
+                        self.terminate(Term::Br(cont_bb));
+                    }
+                    self.switch(next_bb);
+                }
+                if self.cur.is_some() {
+                    self.terminate(Term::Br(cont_bb));
+                }
+                self.switch(cont_bb);
+            }
+            _ => {
+                self.memcpy(dst, src, sz);
+            }
         }
     }
 
@@ -2244,6 +2462,9 @@ impl<'a> FnLower<'a> {
             let p = Self::as_place(val)?;
             let tmp = self.new_alloca(sz.max(1), al.max(1), None);
             self.memcpy(tmp, p.ptr, sz);
+            if !is_copy_ty(ty, &self.checked.structs, &self.checked.enums) {
+                self.kill_place(&p);
+            }
             Ok(tmp)
         } else {
             let (op, irty) = Self::as_scalar(val)?;
@@ -2658,15 +2879,27 @@ impl<'a> FnLower<'a> {
             }
             Builtin::HashMapNew | Builtin::HashMapWithCapacity => {
                 let Ty::HashMap(k, v) = &ret_ty else { return Err(CompileError::new("internal error: hash_map_new return type", e.span)); };
-                let kk = k.std_kind().ok_or_else(|| CompileError::new("internal error: invalid HashMap key kind", e.span))?;
-                let vk = v.std_kind().ok_or_else(|| CompileError::new("internal error: invalid HashMap value kind", e.span))?;
+                let k = (**k).clone();
+                let v = (**v).clone();
+                let kk = k.std_kind().unwrap_or_else(|| if matches!(k, Ty::String) { 8 } else { 9 });
+                let vk = v.std_kind().unwrap_or_else(|| if matches!(v, Ty::String) { 8 } else { 9 });
+                let ksize = size_of(&k, &self.checked.structs, &self.checked.enums);
+                let vsize = size_of(&v, &self.checked.structs, &self.checked.enums);
+                let kdrop = self.type_drop_callback(&k);
+                let kclone = self.type_clone_callback(&k);
+                let vdrop = self.type_drop_callback(&v);
+                let vclone = self.type_clone_callback(&v);
                 let cap = if b == Builtin::HashMapWithCapacity { self.lower_usize_arg(&args[0])? } else { Operand::int(0) };
                 let p = self.make_temp(&ret_ty);
                 let h = self.extern_call(
-                    "__flux_hashmap_new",
-                    vec![IrTy::I32, IrTy::I32, IrTy::I64],
+                    "__flux_hashmap_new_ex",
+                    vec![IrTy::I32, IrTy::I32, IrTy::I64, IrTy::I64, IrTy::Ptr, IrTy::Ptr, IrTy::Ptr, IrTy::Ptr, IrTy::I64],
                     IrTy::Ptr,
-                    vec![Operand::int(kk as i128), Operand::int(vk as i128), cap],
+                    vec![
+                        Operand::int(kk as i128), Operand::int(vk as i128),
+                        Operand::int(ksize as i128), Operand::int(vsize as i128),
+                        kdrop, kclone, vdrop, vclone, cap,
+                    ],
                     IrTy::Ptr,
                 ).unwrap();
                 self.store(Operand::Val(p.ptr), Operand::Val(h), IrTy::Ptr);
@@ -2699,16 +2932,24 @@ impl<'a> FnLower<'a> {
                 let cap = if with_cap { self.lower_usize_arg(&args[0])? } else { Operand::int(0) };
                 let p = self.make_temp(&ret_ty);
                 let h = match &ret_ty {
-                    Ty::Deque(_) | Ty::Queue(_) => {
-                        let name = if matches!(ret_ty, Ty::Deque(_)) { "__flux_deque_new" } else { "__flux_queue_new" };
+                    Ty::Deque(_) => {
+                        let drop = self.type_drop_callback(&elem);
+                        let clone = self.type_clone_callback(&elem);
                         self.extern_call(
-                            name,
-                            vec![IrTy::I64, IrTy::I64, IrTy::I64],
+                            "__flux_deque_new_ex",
+                            vec![IrTy::I64, IrTy::I64, IrTy::Ptr, IrTy::Ptr, IrTy::I64],
                             IrTy::Ptr,
-                            vec![Operand::int(esz as i128), Operand::int(eal as i128), cap],
+                            vec![Operand::int(esz as i128), Operand::int(eal as i128), drop, clone, cap],
                             IrTy::Ptr,
                         ).unwrap()
                     }
+                    Ty::Queue(_) => self.extern_call(
+                        "__flux_queue_new",
+                        vec![IrTy::I64, IrTy::I64, IrTy::I64],
+                        IrTy::Ptr,
+                        vec![Operand::int(esz as i128), Operand::int(eal as i128), cap],
+                        IrTy::Ptr,
+                    ).unwrap(),
                     Ty::PriorityQueue(_) => {
                         let kind = elem.std_kind().ok_or_else(|| CompileError::new("internal error: invalid PriorityQueue kind", e.span))?;
                         self.extern_call(
@@ -2719,13 +2960,17 @@ impl<'a> FnLower<'a> {
                             IrTy::Ptr,
                         ).unwrap()
                     }
-                    _ => self.extern_call(
-                        "__flux_linked_list_new",
-                        vec![IrTy::I64, IrTy::I64],
-                        IrTy::Ptr,
-                        vec![Operand::int(esz as i128), Operand::int(eal as i128)],
-                        IrTy::Ptr,
-                    ).unwrap(),
+                    _ => {
+                        let drop = self.type_drop_callback(&elem);
+                        let clone = self.type_clone_callback(&elem);
+                        self.extern_call(
+                            "__flux_linked_list_new_ex",
+                            vec![IrTy::I64, IrTy::I64, IrTy::Ptr, IrTy::Ptr],
+                            IrTy::Ptr,
+                            vec![Operand::int(esz as i128), Operand::int(eal as i128), drop, clone],
+                            IrTy::Ptr,
+                        ).unwrap()
+                    }
                 };
                 self.store(Operand::Val(p.ptr), Operand::Val(h), IrTy::Ptr);
                 Ok(Value::Place(p))
@@ -4561,10 +4806,10 @@ fn task_arg_layout(arg_tys: &[Ty], structs: &[StructInstance], enums: &[EnumInst
     (offsets, off)
 }
 
-fn lower_function(checked: &CheckedProgram, fn_idx: usize, module: &mut IrModule, outlines: &mut Vec<PendingOutline>) -> Result<IrFunction, CompileError> {
+fn lower_function(checked: &CheckedProgram, fn_idx: usize, module: &mut IrModule, outlines: &mut Vec<PendingOutline>, helpers: &mut Vec<PendingTypeHelper>) -> Result<IrFunction, CompileError> {
     let inst = checked.functions[fn_idx].clone();
     let body = inst.body.clone().ok_or_else(|| CompileError::new("internal error: missing body", inst.span))?;
-    let mut fl = FnLower::new(checked, module, outlines, inst.name.clone(), inst.ret.clone(), inst.name == "main");
+    let mut fl = FnLower::new(checked, module, outlines, helpers, inst.name.clone(), inst.ret.clone(), inst.name == "main");
     let mut params = Vec::new();
     if is_aggregate(&inst.ret) {
         let v = fl.fresh();
@@ -4664,9 +4909,10 @@ fn lower_closure_function(
     cid: usize,
     module: &mut IrModule,
     outlines: &mut Vec<PendingOutline>,
+    helpers: &mut Vec<PendingTypeHelper>,
 ) -> Result<IrFunction, CompileError> {
     let info = checked.closures[cid].clone();
-    let mut fl = FnLower::new(checked, module, outlines, info.symbol.clone(), info.ret.clone(), false);
+    let mut fl = FnLower::new(checked, module, outlines, helpers, info.symbol.clone(), info.ret.clone(), false);
     let mut params = Vec::new();
     if is_aggregate(&info.ret) {
         let v = fl.fresh();
@@ -4737,7 +4983,8 @@ fn lower_closure_drop(checked: &CheckedProgram, cid: usize, module: &mut IrModul
     let info = checked.closures[cid].clone();
     let name = format!("flux_closure_drop_{cid}");
     let mut outlines = Vec::new();
-    let mut fl = FnLower::new(checked, module, &mut outlines, name, Ty::Unit, false);
+    let mut helpers = Vec::new();
+    let mut fl = FnLower::new(checked, module, &mut outlines, &mut helpers, name, Ty::Unit, false);
     let env = fl.fresh();
     let params = vec![IrParam { name: "env".into(), ty: IrTy::Ptr, val: env }];
     fl.cleanup_scopes.push(Vec::new());
@@ -4772,9 +5019,9 @@ fn lower_closure_drop(checked: &CheckedProgram, cid: usize, module: &mut IrModul
     Ok(func)
 }
 
-fn lower_outline(checked: &CheckedProgram, spec: &PendingOutline, module: &mut IrModule, outlines: &mut Vec<PendingOutline>) -> Result<IrFunction, CompileError> {
+fn lower_outline(checked: &CheckedProgram, spec: &PendingOutline, module: &mut IrModule, outlines: &mut Vec<PendingOutline>, helpers: &mut Vec<PendingTypeHelper>) -> Result<IrFunction, CompileError> {
     let (arg_offsets, _) = task_arg_layout(&spec.arg_tys, &checked.structs, &checked.enums);
-    let mut fl = FnLower::new(checked, module, outlines, spec.name.clone(), Ty::Unit, false);
+    let mut fl = FnLower::new(checked, module, outlines, helpers, spec.name.clone(), Ty::Unit, false);
     let argp = fl.fresh();
     let resp = fl.fresh();
     let params = vec![
@@ -4816,7 +5063,8 @@ fn lower_outline(checked: &CheckedProgram, spec: &PendingOutline, module: &mut I
 fn lower_outline_drop_args(checked: &CheckedProgram, spec: &PendingOutline, module: &mut IrModule, name: &str) -> Result<IrFunction, CompileError> {
     let (arg_offsets, _) = task_arg_layout(&spec.arg_tys, &checked.structs, &checked.enums);
     let mut dummy_outlines = Vec::new();
-    let mut fl = FnLower::new(checked, module, &mut dummy_outlines, name.to_string(), Ty::Unit, false);
+    let mut dummy_helpers = Vec::new();
+    let mut fl = FnLower::new(checked, module, &mut dummy_outlines, &mut dummy_helpers, name.to_string(), Ty::Unit, false);
     let argp = fl.fresh();
     fl.cleanup_scopes.push(Vec::new());
     for (i, ty) in spec.arg_tys.iter().enumerate() {
@@ -4839,7 +5087,8 @@ fn lower_outline_drop_args(checked: &CheckedProgram, spec: &PendingOutline, modu
 
 fn lower_outline_drop_result(checked: &CheckedProgram, spec: &PendingOutline, module: &mut IrModule, name: &str) -> Result<IrFunction, CompileError> {
     let mut dummy_outlines = Vec::new();
-    let mut fl = FnLower::new(checked, module, &mut dummy_outlines, name.to_string(), Ty::Unit, false);
+    let mut dummy_helpers = Vec::new();
+    let mut fl = FnLower::new(checked, module, &mut dummy_outlines, &mut dummy_helpers, name.to_string(), Ty::Unit, false);
     let resp = fl.fresh();
     fl.cleanup_scopes.push(Vec::new());
     fl.emit_drop_value(resp, &spec.ret_ty);

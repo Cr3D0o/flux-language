@@ -125,6 +125,9 @@ impl Ty {
     pub fn is_hash_key(&self) -> bool {
         matches!(self, Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::Bool | Ty::Str)
     }
+    pub fn is_hash_map_key(&self) -> bool {
+        self.is_hash_key() || matches!(self, Ty::String)
+    }
     pub fn is_collection_handle(&self) -> bool {
         matches!(self, Ty::HashMap(_, _) | Ty::HashSet(_) | Ty::Deque(_) | Ty::Queue(_) | Ty::PriorityQueue(_) | Ty::LinkedList(_))
     }
@@ -1564,11 +1567,11 @@ impl Checker {
                     }
                     let k = self.resolve_type(&args[0], env, false)?;
                     let v = self.resolve_type(&args[1], env, false)?;
-                    if !k.is_hash_key() {
-                        return Err(CompileError::new("HashMap key type must be bool, an integer, or str", span));
+                    if !k.is_hash_map_key() {
+                        return Err(CompileError::new("HashMap key type must be bool, an integer, str, or String", span));
                     }
-                    if !v.is_std_value() {
-                        return Err(CompileError::new("HashMap value type must be a Copy scalar or str", span));
+                    if !is_collection_owned_value(&v, &self.out.structs, &self.out.enums) {
+                        return Err(CompileError::new("HashMap value type must be a non-zero-sized Copy scalar, str, String, Vec, or a struct/enum of supported owned values", span));
                     }
                     return Ok(Ty::HashMap(Box::new(k), Box::new(v)));
                 }
@@ -1587,8 +1590,18 @@ impl Checker {
                         return Err(CompileError::new(format!("{name} expects exactly one type argument"), span));
                     }
                     let t = self.resolve_type(&args[0], env, false)?;
-                    if !t.is_std_value() {
-                        return Err(CompileError::new(format!("{name} element type must be a Copy scalar or str"), span));
+                    let ok = if name == "Deque" || name == "LinkedList" {
+                        is_collection_owned_value(&t, &self.out.structs, &self.out.enums)
+                    } else {
+                        t.is_std_value()
+                    };
+                    if !ok {
+                        let msg = if name == "Queue" {
+                            "Queue element type must be a Copy scalar or str".to_string()
+                        } else {
+                            format!("{name} element type must be a non-zero-sized Copy scalar, str, String, Vec, or a struct/enum of supported owned values")
+                        };
+                        return Err(CompileError::new(msg, span));
                     }
                     return Ok(match name.as_str() {
                         "Deque" => Ty::Deque(Box::new(t)),
@@ -1877,6 +1890,31 @@ fn impl_targets_overlap_raw(target1: &TypeExpr, params1: &[String], target2: &Ty
 
 fn is_primitive_type_name(name: &str) -> bool {
     matches!(name, "bool" | "i32" | "i64" | "u64" | "usize" | "f32" | "f64" | "str" | "String" | "Bytes")
+}
+
+/// Returns true when `ty` is a non-zero-sized owned value accepted in owned
+/// HashMap value slots and Deque/LinkedList element slots. Copy scalars,
+/// `str`, `String`, `Bytes`, `Vec`/arrays, and structs/enums of supported
+/// owned fields are accepted; references, raw pointers, collection handles,
+/// GPU/task handles, and callables are rejected.
+pub fn is_collection_owned_value(ty: &Ty, structs: &[StructInstance], enums: &[EnumInstance]) -> bool {
+    if crate::layout::size_of(ty, structs, enums) == 0 {
+        return false;
+    }
+    match ty {
+        Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64
+        | Ty::Str | Ty::String | Ty::Bytes => true,
+        Ty::Vec(t) | Ty::Array(t, _) => is_collection_owned_value(t, structs, enums),
+        Ty::Struct(id) => structs
+            .get(*id as usize)
+            .map(|s| s.fields.iter().all(|(_, t)| is_collection_owned_value(t, structs, enums)))
+            .unwrap_or(false),
+        Ty::Enum(id) => enums
+            .get(*id as usize)
+            .map(|e| e.variants.iter().all(|v| v.fields.iter().all(|(_, t)| is_collection_owned_value(t, structs, enums))))
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 /// Returns true when `ty` is an owned, self-contained value that can cross a

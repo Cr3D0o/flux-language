@@ -1760,8 +1760,8 @@ impl Checker {
                     return Err(CompileError::new("hash_map_new expects no arguments", span));
                 }
                 let (k, v) = self.two_type_args(type_args, expected, ctx, "hash_map_new", span)?;
-                if !k.is_hash_key() { return Err(CompileError::new("HashMap key type must be bool, an integer, or str", span)); }
-                if !v.is_std_value() { return Err(CompileError::new("HashMap value type must be a Copy scalar or str", span)); }
+                if !k.is_hash_map_key() { return Err(CompileError::new("HashMap key type must be bool, an integer, str, or String", span)); }
+                if !is_collection_owned_value(&v, &self.out.structs, &self.out.enums) { return Err(CompileError::new("HashMap value type must be a non-zero-sized Copy scalar, str, String, Vec, or a struct/enum of supported owned values", span)); }
                 let ret = Ty::HashMap(Box::new(k), Box::new(v));
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::HashMapNew), ret: ret.clone() });
                 return Ok(ret);
@@ -1769,8 +1769,8 @@ impl Checker {
             "hash_map_with_capacity" => {
                 if args.len() != 1 { return Err(CompileError::new("hash_map_with_capacity expects one capacity argument", span)); }
                 let (k, v) = self.two_type_args(type_args, expected, ctx, "hash_map_with_capacity", span)?;
-                if !k.is_hash_key() { return Err(CompileError::new("HashMap key type must be bool, an integer, or str", span)); }
-                if !v.is_std_value() { return Err(CompileError::new("HashMap value type must be a Copy scalar or str", span)); }
+                if !k.is_hash_map_key() { return Err(CompileError::new("HashMap key type must be bool, an integer, str, or String", span)); }
+                if !is_collection_owned_value(&v, &self.out.structs, &self.out.enums) { return Err(CompileError::new("HashMap value type must be a non-zero-sized Copy scalar, str, String, Vec, or a struct/enum of supported owned values", span)); }
                 self.expect_arg(args, 0, &Ty::Usize, ctx)?;
                 let ret = Ty::HashMap(Box::new(k), Box::new(v));
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::HashMapWithCapacity), ret: ret.clone() });
@@ -1808,9 +1808,9 @@ impl Checker {
                 };
                 let elem = self.one_type_arg(type_args, expected, ctx, name, family, span)?;
                 let ret = match family {
-                    "Deque" => { if !elem.is_std_value() { return Err(CompileError::new("Deque element type must be a Copy scalar or str", span)); } Ty::Deque(Box::new(elem)) }
+                    "Deque" => { if !is_collection_owned_value(&elem, &self.out.structs, &self.out.enums) { return Err(CompileError::new("Deque element type must be a non-zero-sized Copy scalar, str, String, Vec, or a struct/enum of supported owned values", span)); } Ty::Deque(Box::new(elem)) }
                     "Queue" => { if !elem.is_std_value() { return Err(CompileError::new("Queue element type must be a Copy scalar or str", span)); } Ty::Queue(Box::new(elem)) }
-                    "LinkedList" => { if !elem.is_std_value() { return Err(CompileError::new("LinkedList element type must be a Copy scalar or str", span)); } Ty::LinkedList(Box::new(elem)) }
+                    "LinkedList" => { if !is_collection_owned_value(&elem, &self.out.structs, &self.out.enums) { return Err(CompileError::new("LinkedList element type must be a non-zero-sized Copy scalar, str, String, Vec, or a struct/enum of supported owned values", span)); } Ty::LinkedList(Box::new(elem)) }
                     _ => { if !elem.is_numeric() { return Err(CompileError::new("PriorityQueue element type must be numeric", span)); } Ty::PriorityQueue(Box::new(elem)) }
                 };
                 if with_cap { self.expect_arg(args, 0, &Ty::Usize, ctx)?; }
