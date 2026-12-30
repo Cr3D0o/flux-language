@@ -314,10 +314,11 @@ def main():
         ("nested_spawn.flux", "42"),
         ("repeated_spawn.flux", "40000"),
         ("concurrency_features.flux", "799967\n799967\n8\n8\n10\n18\n111\n15\n19\n199990\n199990\n8\n295\n42\n83\n50"),
+        ("par_repeat_loops.flux", "true\ntrue\ntrue\ntrue\ntrue\n1499975\n7\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue"),
         ("concurrency_channels_matmul.flux", "17171200\n16770000\n203998000\n203998000\n100\n33"),
         ("stdlib_collections.flux", "251\ntrue\n84\n167\ntrue\n0\ntrue\n137\n9316\n102476\n137\n137\n0\ntrue\n38\n-1\n2\n2\n4\n4\n3\n98\n2\nscope-dropped\n3\n3\n-1\ntrue\n2\n0\n2\n2\nuno\ntwo\nnone\ntwo\nnone\n1\n2\n30\n20\ntrue\n20\nfalse\n2\ntrue\ntrue\ntrue\nfalse\n1\n181\n16290\n90\ntrue\ntrue\ntrue\n50\n119\n49\n100\n20\n190\n50\n119\n100\n20\n49\n925\n25\ntrue\n42\n43\n44\n45\n9\n9\n27\n20\n190\n27\n20\n109\n1521\n777\n8\n-50\ntrue\n73\n123\n124\n-1.25\n-1.25\n0\n3.5\n1\n9223372036854775808\n18446744073709551615\n150\n149\n148\n8760\n70\n69\n68\n5\n6\n0\n79\n80\ntrue\na\nc\nb\n!\n0\n300\n0\n7\n249\n45\n257\n0\n257\ntrue"),
         ("stdlib_owned_collections.flux", OWNED_COLLECTIONS_EXPECTED),
-        ("stdlib_algorithms.flux", "true\n-8\n-2\n17\n7\n1\n2\n3\n9\n1\n2\n9\n0\n1\n42\n18446744073709551615\n-100\n-1\n7\n2\n2\n9\n-2\n-0\n3.5\n-1\n0\n-0\n2\n4\nNaN\ntrue\n-3\ntrue\n-2.5\n1.5\ntrue\n-48\n48\n0\n5\n3\n-1\n-1\n-1\n-1\ntrue\n2\n-1\ntrue\n5\n5\n1\n2\n3\n1\n5\n0\n1\n4\n4\ntrue\ntrue\ntrue\n10\n90\n80\n8\n999\n9\n888\n999\n0\n10\n10\n7\n3\n30\n3\ntrue\ntrue\n-7\n5\ntrue\ntrue\ntrue\ntrue\n11\nhello world\n0\ntrue\ntrue\n1\ntrue\nx\n9\n49\n57\n3421780262\n0\n0\n0\n10\n3\n97\n4\n98\n20\ntrue\n6\n255\n255\n90\n600\ntrue\n2840928002\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue"),
+        ("stdlib_algorithms.flux", "true\n-8\n-2\n17\n7\n1\n2\n3\n9\n1\n2\n9\n0\n1\n42\n18446744073709551615\n-100\n-1\n7\n2\n2\n9\n-2\n-0\n3.5\n-1\n0\n-0\n2\n4\nNaN\ntrue\n-3\ntrue\n-2.5\n1.5\ntrue\n-48\n48\n0\n5\n3\n-1\n-1\n-1\n-1\ntrue\n2\n-1\ntrue\n5\n5\n1\n2\n3\n1\n5\n0\n1\n4\n4\ntrue\ntrue\ntrue\n10\n90\n80\n8\n999\n9\n888\n999\n0\n10\n10\n7\n3\n30\n3\ntrue\ntrue\n-7\n5\ntrue\ntrue\ntrue\ntrue\n11\nhello world\n0\ntrue\ntrue\n1\ntrue\nx\n9\n49\n57\n3421780262\n0\n0\n0\n10\n3\n97\n4\n98\n20\ntrue\n6\n255\n255\n90\n600\ntrue\n2840928002\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue"),
         ("stdlib_numeric.flux", "36\n4.5\n5.25\n2.29128784747792\n1\n8\n120\n7.5\n6\n42.5\n42.5\n0\n0\n42.5\n42.5\n2.75\n0.6875\n-2.5\n4\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n24994.75\n62497.375\ntrue\n68744.53125\n-1.5\n2.5\n175000\n175000\ntrue\n175000\n175000\ntrue\n875000\n36\n120\n1\n8\ntrue\n5.25\n7\n5.5\n-10\ntrue\n2.28125\n1.6875\ntrue\n5.25\n7"),
         ("stdlib_par_determinism.flux", "24994.75\n68744.53125\n-1.5\n2.5\n12498.625\n16014.20703125"),
         ("stdlib_numeric_accuracy.flux", "1e+308\n0\n-1e+308\n1\n1\ntrue\ninf"),
@@ -454,6 +455,78 @@ def main():
     if not ok:
         failures += 1
         print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+    # Repeated parallel-loop fusion must emit the repeat runtime calls only for
+    # recognised shapes; non-matching outer loops must keep normal lowering.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        fused = td / "repeat_fused.flux"
+        fused.write_text(
+            "fn main() -> i32 {\n"
+            "    let n: usize = 128;\n"
+            "    let mut a = vec_with_capacity::<i64>(n);\n"
+            "    let mut i: usize = 0;\n"
+            "    while i < n { a.push(1); i += 1; }\n"
+            "    for pass in 0..3 {\n"
+            "        let _ = pass;\n"
+            "        for j in 0..n { a[j] += 1; }\n"
+            "    }\n"
+            "    let mut total: i64 = 0;\n"
+            "    for rep in 0..2 {\n"
+            "        let _ = rep;\n"
+            "        let mut s: i64 = 0;\n"
+            "        for j in 0..n { s += a[j]; }\n"
+            "        total += s;\n"
+            "    }\n"
+            "    println(total);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        r = run([str(FLUXC), "build", str(fused), "--emit-llvm", "-o", str(td / "fused_bin")])
+        lines = r.stdout.splitlines()
+        fused_ok = (
+            r.returncode == 0
+            and any("call " in line and "@__flux_par_map_repeat(" in line for line in lines)
+            and any("call " in line and "@__flux_par_sum_range_repeat(" in line for line in lines)
+        )
+        fallback = td / "repeat_fallback.flux"
+        fallback.write_text(
+            "fn main() -> i32 {\n"
+            "    let n: usize = 128;\n"
+            "    let mut a = vec_with_capacity::<i64>(n);\n"
+            "    let mut w = vec_with_capacity::<usize>(n);\n"
+            "    let mut i: usize = 0;\n"
+            "    while i < n { a.push(1); w.push(1); i += 1; }\n"
+            "    let mut side: i64 = 0;\n"
+            "    for pass in 0..2 {\n"
+            "        let _ = pass;\n"
+            "        side += 1;\n"
+            "        for j in 0..n { a[j] += 1; }\n"
+            "    }\n"
+            "    let mut dyn_total: usize = 5;\n"
+            "    for rep in 0..3 {\n"
+            "        let _ = rep;\n"
+            "        let mut s: usize = 0;\n"
+            "        for j in 0..dyn_total { s += w[j]; }\n"
+            "        dyn_total += s;\n"
+            "    }\n"
+            "    println(side);\n"
+            "    println(dyn_total);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        rf = run([str(FLUXC), "build", str(fallback), "--emit-llvm", "-o", str(td / "fallback_bin")])
+        fallback_ok = (
+            rf.returncode == 0
+            and "@__flux_par_map_repeat" not in rf.stdout
+            and "@__flux_par_sum_range_repeat" not in rf.stdout
+        )
+        ok = fused_ok and fallback_ok
+        print(f"{'PASS' if ok else 'FAIL'} LLVM repeated parallel-loop fusion emission and fallback")
+        if not ok:
+            failures += 1
+            print("  fused_rc:", r.returncode, "fallback_rc:", rf.returncode,
+                  "fused_calls:", [line.strip() for line in lines if "_repeat" in line],
+                  "fallback_errors:", rf.stderr[:400])
     # Concurrency runtime safety harness: channels, parallel helpers, spawn/join,
     # cancellation, shutdown, worker-creation failure and completion events.
     with tempfile.TemporaryDirectory() as td:
@@ -466,7 +539,7 @@ def main():
             "-o", str(harness),
         ])
         modes = ("basic", "nested", "cancel", "cancel_running", "task_drop", "stress",
-                 "event", "worker_fail", "channel", "par_ops", "matmul")
+                 "event", "worker_fail", "channel", "par_ops", "par_fallback", "matmul")
         if rb.returncode == 0:
             for mode in modes:
                 rr = run([str(harness), mode])

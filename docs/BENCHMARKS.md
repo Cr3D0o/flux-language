@@ -1,6 +1,6 @@
 # FLUX Benchmarks
 
-All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the original CPU/memory suite is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json), with snapshots at [part1.json](../benchmarks/results/part1.json), the pre-optimisation baseline [part2_baseline.json](../benchmarks/results/part2_baseline.json), the Part 5 baseline [part5_baseline.json](../benchmarks/results/part5_baseline.json), the final Part 5 run [part5.json](../benchmarks/results/part5.json), the interleaved old-vs-new codegen comparison [part5_ab.json](../benchmarks/results/part5_ab.json), the Part 6 scheduler suite [part6.json](../benchmarks/results/part6.json), its pre-change GPU baseline [part6_baseline_gpu.json](../benchmarks/results/part6_baseline_gpu.json), the Part 8 standard-library suite [part8.json](../benchmarks/results/part8.json), and the Part 11 FLUX-versus-Rust language-feature suite [part11_language.json](../benchmarks/results/part11_language.json). The latest post-v0.3.0 FLUX-versus-Rust comparison (December 30, 2026) is in [cpu_2026-12-30.json](../benchmarks/results/cpu_2026-12-30.json), [stdlib_2026-12-30.json](../benchmarks/results/stdlib_2026-12-30.json), [concurrency_2026-12-30.json](../benchmarks/results/concurrency_2026-12-30.json), [part11_language_2026-12-30.json](../benchmarks/results/part11_language_2026-12-30.json), [game_2026-12-30.json](../benchmarks/results/game_2026-12-30.json) and [gpu_2026-12-30.json](../benchmarks/results/gpu_2026-12-30.json). Part 4 concurrency measurements are in [concurrency_part4.json](../benchmarks/results/concurrency_part4.json), the pre-change baseline in [part4_baseline.json](../benchmarks/results/part4_baseline.json), and the same-source old-vs-new runtime scheduler comparison in [concurrency_part4_scheduler_baseline.json](../benchmarks/results/concurrency_part4_scheduler_baseline.json). GPU measurements are in [gpu_memory.json](../benchmarks/results/gpu_memory.json), the Part 3 cross-language GPU suite in [gpu_part3.json](../benchmarks/results/gpu_part3.json), and the Part 2 vs Part 3 probe comparison in [gpu_part3_baseline_probes.json](../benchmarks/results/gpu_part3_baseline_probes.json). Re-run with:
+All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the original CPU/memory suite is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json), with snapshots at [part1.json](../benchmarks/results/part1.json), the pre-optimisation baseline [part2_baseline.json](../benchmarks/results/part2_baseline.json), the Part 5 baseline [part5_baseline.json](../benchmarks/results/part5_baseline.json), the final Part 5 run [part5.json](../benchmarks/results/part5.json), the interleaved old-vs-new codegen comparison [part5_ab.json](../benchmarks/results/part5_ab.json), the Part 6 scheduler suite [part6.json](../benchmarks/results/part6.json), its pre-change GPU baseline [part6_baseline_gpu.json](../benchmarks/results/part6_baseline_gpu.json), the Part 8 standard-library suite [part8.json](../benchmarks/results/part8.json), and the Part 11 FLUX-versus-Rust language-feature suite [part11_language.json](../benchmarks/results/part11_language.json). The latest post-v0.3.0 FLUX-versus-Rust comparison (December 30, 2026) is in [cpu_2026-12-30.json](../benchmarks/results/cpu_2026-12-30.json), [stdlib_2026-12-30.json](../benchmarks/results/stdlib_2026-12-30.json), the post-optimization standard-library rerun [stdlib_2026-12-30_opt.json](../benchmarks/results/stdlib_2026-12-30_opt.json), its interleaved before/after data [stdlib_2026-12-30_ab.json](../benchmarks/results/stdlib_2026-12-30_ab.json), [concurrency_2026-12-30.json](../benchmarks/results/concurrency_2026-12-30.json), [part11_language_2026-12-30.json](../benchmarks/results/part11_language_2026-12-30.json), [game_2026-12-30.json](../benchmarks/results/game_2026-12-30.json) and [gpu_2026-12-30.json](../benchmarks/results/gpu_2026-12-30.json). Part 4 concurrency measurements are in [concurrency_part4.json](../benchmarks/results/concurrency_part4.json), the pre-change baseline in [part4_baseline.json](../benchmarks/results/part4_baseline.json), and the same-source old-vs-new runtime scheduler comparison in [concurrency_part4_scheduler_baseline.json](../benchmarks/results/concurrency_part4_scheduler_baseline.json). GPU measurements are in [gpu_memory.json](../benchmarks/results/gpu_memory.json), the Part 3 cross-language GPU suite in [gpu_part3.json](../benchmarks/results/gpu_part3.json), and the Part 2 vs Part 3 probe comparison in [gpu_part3_baseline_probes.json](../benchmarks/results/gpu_part3_baseline_probes.json). Re-run with:
 
 ```sh
 cargo build --release --locked
@@ -16,6 +16,7 @@ python3 -u benchmarks/part11/run.py --out benchmarks/results/part11_language.jso
 # December 30, 2026 post-v0.3.0 comparison snapshots
 python3 -u benchmarks/run.py --out benchmarks/results/cpu_2026-12-30.json
 python3 -u benchmarks/stdlib/run.py --out benchmarks/results/stdlib_2026-12-30.json
+python3 -u benchmarks/stdlib/run.py --out benchmarks/results/stdlib_2026-12-30_opt.json
 python3 -u benchmarks/concurrency/run.py --rebuild --out benchmarks/results/concurrency_2026-12-30.json
 python3 -u benchmarks/part11/run.py --out benchmarks/results/part11_language_2026-12-30.json
 python3 -u benchmarks/game/run.py --out benchmarks/results/game_2026-12-30.json
@@ -773,7 +774,9 @@ Compile timings for non-`nll` rows are medians of 5 clean builds; `nll` rows are
 
 ## Post-v0.3.0 full comparison with Rust (December 30, 2026)
 
-This section records a fresh full comparison of the current tree (`fluxc 0.3.0`, commit `cdfc231`) against Rust. The raw snapshots are [cpu_2026-12-30.json](../benchmarks/results/cpu_2026-12-30.json), [stdlib_2026-12-30.json](../benchmarks/results/stdlib_2026-12-30.json), [concurrency_2026-12-30.json](../benchmarks/results/concurrency_2026-12-30.json), [part11_language_2026-12-30.json](../benchmarks/results/part11_language_2026-12-30.json), [game_2026-12-30.json](../benchmarks/results/game_2026-12-30.json) and [gpu_2026-12-30.json](../benchmarks/results/gpu_2026-12-30.json). Earlier sections are kept as historical runs; do not compare absolute times across sections.
+This section records a fresh full comparison of the current tree (`fluxc 0.3.0`, commit `cdfc231`) against Rust. The raw snapshots are [cpu_2026-12-30.json](../benchmarks/results/cpu_2026-12-30.json), [stdlib_2026-12-30.json](../benchmarks/results/stdlib_2026-12-30.json), the post-optimization standard-library rerun [stdlib_2026-12-30_opt.json](../benchmarks/results/stdlib_2026-12-30_opt.json), its interleaved before/after data [stdlib_2026-12-30_ab.json](../benchmarks/results/stdlib_2026-12-30_ab.json), [concurrency_2026-12-30.json](../benchmarks/results/concurrency_2026-12-30.json), [part11_language_2026-12-30.json](../benchmarks/results/part11_language_2026-12-30.json), [game_2026-12-30.json](../benchmarks/results/game_2026-12-30.json) and [gpu_2026-12-30.json](../benchmarks/results/gpu_2026-12-30.json). Earlier sections are kept as historical runs; do not compare absolute times across sections.
+
+**Follow-up:** the [standard-library optimization pass](#standard-library-optimization-pass-december-30-2026) at the end of this file reruns the standard-library suite after optimizing `sort_i64`, `hashmap_i64` and `deque_i64`. Use that section for current standard-library results; the tables in this section remain the pre-optimization baseline snapshot.
 
 ### Method and environment
 
@@ -875,5 +878,107 @@ FLUX Metal wall time is lower than Rust's CPU wall time on seven of eight worklo
 ### Summary of the comparison
 
 - **Where FLUX wins or ties:** compile speed (all six Part 11 workloads; core suite 49–76 ms versus 94–274 ms for Rust apart from one 650 ms outlier), binary size (33.7–54.0 KB versus 436.6–483.6 KB, decimal KB), task scheduling (`nested`, `steal`), GPU compute (Metal beats Rust CPU on seven of eight workloads and is close to native Metal on all eight), core `vec_grow`, `matmul`, `array_sum`, `mem_stream`, `poly`, and worker-pool `matmul_f32`. `fib`, `sieve`, `par_sum`, game CPU, `matrix` and `producer_consumer` are at parity.
-- **Where FLUX loses:** standard library `sort_i64` (2.65×), `hashmap_i64` (1.35×, with 51.7 vs 37.3 MB peak RSS), `deque_i64` (1.39×), `bytes_rle` (1.18×) and `par_sum_f64` (1.08×); core `alloc_churn` and `str_build`; concurrency `array`, `reduce` and `memory`; `methods_traits` slightly; GPU `multi` against Rust CPU. **FLUX does not beat Rust overall in this run.**
+- **Where FLUX loses:** in this baseline snapshot, standard library `sort_i64` (2.65×), `hashmap_i64` (1.35×, with 51.7 vs 37.3 MB peak RSS), `deque_i64` (1.39×), `bytes_rle` (1.18×) and `par_sum_f64` (1.08×); core `alloc_churn` and `str_build`; concurrency `array`, `reduce` and `memory`; `methods_traits` slightly; GPU `multi` against Rust CPU. **FLUX does not beat Rust overall in this run.** The standard-library optimization pass below changes the `sort_i64`, `hashmap_i64` and `deque_i64` results; `bytes_rle` remains slower.
 - **Limits:** the machine was shared and unpinned; wall times vary 10–30% between runs, and several Part 11 and GPU rows have wide ranges. These numbers cover macOS arm64 with Metal only; no native Vulkan, CUDA, ROCm or Linux timings were measured here.
+
+## Standard-library optimization pass (December 30, 2026)
+
+Follow-up to the full comparison above: optimized the three largest standard-library gaps (`sort_i64`, `hashmap_i64`, `deque_i64`), then reran the Part 8 standard-library suite on the same Apple M3, libc and toolchain setup. Raw snapshots: pre-optimization baseline [stdlib_2026-12-30.json](../benchmarks/results/stdlib_2026-12-30.json), optimized rerun [stdlib_2026-12-30_opt.json](../benchmarks/results/stdlib_2026-12-30_opt.json), and interleaved before/after binaries [stdlib_2026-12-30_ab.json](../benchmarks/results/stdlib_2026-12-30_ab.json). The earlier section remains the baseline snapshot.
+
+### Method
+
+- Official rerun uses the same runner and 5-run medians (7 runs for `par_sum_f64`) after 1 warm-up; the runner checked that all 72 variants produced identical output across languages.
+- The A/B snapshot compares pre-optimization and optimized benchmark binaries compiled from identical benchmark sources, alternating runs (2 warm-ups, 9 timed runs per variant), median process wall time. It isolates the effect of this pass from host drift.
+- The host was shared and unpinned, so wall times vary 10–30% between runs. Baseline and optimized medians in the official table come from separate runs; compare ratios within one run and use the interleaved A/B table for the pass's speedup.
+
+### Large-size results (official rerun)
+
+| Workload | n | Baseline FLUX ms | Optimized FLUX ms | Change vs baseline median | Rust ms | FLUX/Rust | Peak RSS MB FLUX/Rust |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `hashmap_i64` | 1,000,000 | 88.08 | 54.59 | 1.61× faster | 67.05 | 0.814× | 51.7 / 37.3 |
+| `sort_i64` | 1,000,000 | 54.55 | 6.75 | 8.09× faster | 19.55 | 0.345× | 17.4 / 17.7 |
+| `deque_i64` | 4,000,000 | 37.97 | 13.72 | 2.77× faster | 20.14 | 0.681× | 35.6 / 35.8 |
+
+Interleaved pre/post binary comparison (large sizes, median of 9 alternating timed runs):
+
+| Workload | Baseline ms | Optimized ms | Speedup |
+|---|---:|---:|---:|
+| `sort_i64` | 44.14 | 6.56 | 6.72× |
+| `hashmap_i64` | 65.29 | 44.27 | 1.47× |
+| `deque_i64` | 28.68 | 11.96 | 2.40× |
+
+Full optimized large-size table for the suite:
+
+| Workload | n | FLUX ms | Rust ms | FLUX/Rust | Peak RSS MB FLUX/Rust | Throughput FLUX/Rust |
+|---|---:|---:|---:|---:|---:|---:|
+| `hashmap_i64` | 1,000,000 | 54.59 | 67.05 | 0.814× | 51.7 / 37.3 | — |
+| `sort_i64` | 1,000,000 | 6.75 | 19.55 | 0.345× | 17.4 / 17.7 | — |
+| `deque_i64` | 4,000,000 | 13.72 | 20.14 | 0.681× | 35.6 / 35.8 | — |
+| `bytes_rle` | 2,000,000 | 23.06 | 19.59 | 1.177× | 5.5 / 5.7 | — |
+| `par_sum_f64` | 4,000,000 | 8.74 | 9.50 | 0.921× | 33.7 / 33.7 | 11.0 / 10.1 GB/s |
+| `matmul_f32` | 384 | 8.24 | 14.29 | 0.577× | 3.5 / 3.4 | 13.7 / 7.9 GFLOPS |
+
+In this rerun FLUX is faster than Rust on `hashmap_i64` (1.23× faster), `sort_i64` (2.90× faster), `deque_i64` (1.47× faster), `par_sum_f64` and `matmul_f32`. `bytes_rle`, which this pass did not touch, remains slower than Rust (1.18×); its change from 28.84 to 23.06 ms and the shifted `par_sum_f64`/`matmul_f32` absolute times are host-run variation, not attributed to this work. C remains faster than FLUX on `hashmap_i64` (36.32 vs 54.59 ms), `bytes_rle` (17.91 vs 23.06 ms) and `par_sum_f64` (6.30 vs 8.74 ms) in this run. `hashmap_i64` peak RSS is still higher than Rust's (51.7 vs 37.3 MB) because FLUX keeps a power-of-two table at ≤75% load; `deque_i64` peak RSS is unchanged and its allocation count drops from 76 to 75. **No overall FLUX-versus-Rust claim is changed**; the core, concurrency, Part 11, game and GPU suites were not rerun in this pass.
+
+### What changed
+
+1. **`sort_i64` (stable integer sort):** integer keys now use a stable LSD radix sort with 11-bit digits (2048 buckets), a difference mask that skips digit positions that are constant across all keys, and sign-bit flipping for signed types (`i32`, `i64`, `u64`, `usize`). Small inputs keep the existing merge-sort fallback; floating-point and other non-integer stable sorts still use merge sort. Unstable integer sorting keeps the existing introsort.
+2. **`hashmap_i64` (`HashMap<i64, i64>`):** lowering emits direct scalar runtime calls (`__flux_hashmap_insert_i64`, `__flux_hashmap_get_or_i64`, `__flux_hashmap_remove_or_i64`) instead of the generic callback/slot ABI. The specialized table uses 24-byte key/value/state entries, splitmix hashing, linear probing and backward-shift deletion. The generic map ABI and owned/non-`i64` map paths are unchanged.
+3. **`deque_i64` (`Deque<i64>`):** the deque value now stores its 56-byte ring inline instead of an 8-byte handle to separately allocated metadata. Constructors initialize the ring in place; push/pop/len on `Deque<i64>` lower directly to IR so LLVM keeps ring fields in registers; growth calls a by-value helper that writes `{data, cap, head}` back to the inline fields and reuses the buffer when `head + len <= cap`; drop uses a field-based element-destroy helper. All `Deque<T>` values now use this inline 56-byte ring representation and inline construction/drop; only `Deque<i64>` hot push/pop/len operations are specialized in IR, while other element types keep the generic runtime element operations. `Queue` remains an 8-byte runtime handle.
+
+### Verification
+
+- `cargo test --release --locked`: 5 tests pass.
+- `python3 -u tests/run.py`: 498 PASS lines, 0 failures, including stdlib collection/algorithm tests, owned collections, deque capacity-overflow panic test, MallocScribble runs, macOS `leaks`, and the C stdlib runtime harness in basic/alloc/threads modes under ASAN/UBSAN and TSAN.
+- Benchmark outputs matched between baseline and optimized binaries for all three workloads; the official runner completed all 72 variants and checked identical output across languages.
+- `tests/runtime/stdlib_algorithms.flux` adds large (>16-element) stable sort checks for `i64`, `i32`, `u64` and `usize` with duplicates and signed/unsigned boundary values. The C runtime enforces the shared `FluxRing` layout with `_Static_assert`s.
+
+## Concurrency optimization pass (December 30, 2026)
+
+Follow-up to the full comparison above: reduced parallel-loop dispatch overhead and fused repeated canonical map and sum loops for the `array`, `reduce` and `memory` concurrency benchmarks, then reran the full Part 4 concurrency suite on the same Apple M3 host and toolchain. Raw snapshots: pre-optimization baseline [concurrency_2026-12-30.json](../benchmarks/results/concurrency_2026-12-30.json), optimized rerun [concurrency_2026-12-30_opt.json](../benchmarks/results/concurrency_2026-12-30_opt.json), and interleaved before/after binaries [concurrency_2026-12-30_ab.json](../benchmarks/results/concurrency_2026-12-30_ab.json). The earlier section remains the baseline snapshot.
+
+### Method
+
+- The official rerun uses the same runner, 5 small / 3 large timed runs after 1 warm-up; the runner checked that every FLUX, C, C++ and Rust variant produced identical output.
+- The A/B snapshot compares pre-optimization and optimized benchmark binaries compiled from identical benchmark sources, with 2 warm-ups and 20 alternating-order timed runs at 8 threads (median process wall time). It isolates the effect of this pass from host drift. Reproduce it with `python3 benchmarks/concurrency/ab.py --baseline-dir <dir-of-pre-pass-large-binaries> --out <path>`; the pre-pass binaries used for this run were built from the tree before this pass and kept in `/tmp/flux_opt/conc_base`.
+- The host was shared and unpinned, so wall times vary between runs. Baseline and optimized medians in the official table come from separate runs; compare ratios inside one run and use the interleaved A/B table for the pass's speedup.
+
+### Large-size results (official rerun, 8 threads)
+
+| Workload | Baseline FLUX ms | Optimized FLUX ms | Optimized/Rust | Rust ms | C ms | C++ ms |
+|---|---:|---:|---:|---:|---:|---:|
+| `matrix` | 10.55 | 6.88 | 0.92× | 7.49 | 7.39 | 7.71 |
+| `array` | 15.38 | 8.46 | 0.90× | 9.36 | 9.74 | 10.50 |
+| `reduce` | 21.35 | 9.31 | 0.54× | 17.23 | 18.38 | 18.41 |
+| `nested` | 4.97 | 3.92 | 0.03× | 137.34 | 156.62 | 138.51 |
+| `steal` | 3.50 | 2.64 | 0.23× | 11.54 | 8.69 | 8.69 |
+| `producer_consumer` | 17.09 | 15.34 | 1.00× | 15.31 | 12.62 | 17.02 |
+| `memory` | 13.05 | 7.44 | 0.88× | 8.50 | 9.11 | 8.47 |
+
+The optimized workloads are `array`, `reduce` and `memory`. In this rerun FLUX is faster than Rust on all three at 8 threads (0.90×, 0.54× and 0.88× Rust time) and ahead of the C and C++ rows too. At 1 thread, `array` (16.55 vs 13.46 ms) and `memory` (18.78 vs 13.86 ms) remain slower than Rust because loop fusion does not reduce their element work, while `reduce` (14.90 vs 24.89 ms) is faster because the repeated integer reduction does one pass and scales the sum. `matrix`, `nested`, `steal` and `producer_consumer` were not targeted by this pass: `matrix` uses the unchanged `par_matmul` job path, so its shift is shared-host run variation, and the other rows also include run variation; `producer_consumer` remains at parity with Rust (1.00×).
+
+Interleaved pre/post binary comparison (large sizes, 8 threads, 2 warm-ups, 20 alternating-order timed runs):
+
+| Workload | Baseline ms | Optimized ms | Speedup | Optimized wins |
+|---|---:|---:|---:|---:|
+| `array` | 12.69 | 8.83 | 1.44× | 19/20 |
+| `reduce` | 19.68 | 8.98 | 2.19× | 20/20 |
+| `memory` | 11.07 | 7.39 | 1.50× | 20/20 |
+
+Absolute A/B times are higher than in the official rerun because they come from a different time window on the shared host; the alternating run ratios are the useful measure of this pass.
+
+### What changed
+
+1. **Runtime parallel fast path (`runtime/flux_rt.c`):** A single active parallel region now uses a stack-resident `FluxParCtx` and a generation handshake rather than creating, pushing and joining one `FluxJob` per worker task. Workers poll the fast context at the top of their loop and from their idle scan; the host works on chunks too and waits for chunk completion and reader quiescence before clearing the context. Chunk sizing is adaptive (`max(16,384, ceil(count / (8 * workers)))` elements) to reduce load imbalance without adding too many chunks. A 200 µs timed wait lets a non-worker host help when no worker joins. If another fast region is already active when a region starts (the entry CAS fails), the existing job-based path handles that region; a nested parallel call inside a worker uses the fast path when the slot is free. Pools with one worker or ranges below 32,768 elements use the direct sequential path. Nested and concurrent parallel regions keep working.
+2. **Repeated-loop fusion (`src/sema_check.rs`, `src/lower.rs`, `runtime/flux_rt.c`):** The checker recognises two additional patterns and lowers them through new runtime entry points:
+   - An outer counted loop starting at literal `0` whose body (after ignoring `let _ = outer_var;`) is one or two elementwise map loops with matching simple inner bounds (`Int`/`Var`) and the same element type is recorded as `MapRepeat` and lowers to `__flux_par_map_repeat`. Each worker chunk runs all repetitions and map operations for its elements in order, so per-element operation order is preserved (including floating-point maps). Scalar local operands must be loop-invariantly safe, and bounds or scalars that reference the outer loop variable are rejected.
+   - The exact pattern `let mut total = 0; for rep in 0..R { let _ = rep; let mut s = 0; for i in start..end { s += a[i]; } total += s; }` with integer elements and simple inner bounds is recorded as `SumRepeat` and lowers to `__flux_par_sum_range_repeat`. The runtime computes one parallel sum and multiplies it by the repetition count using wrapping integer arithmetic, which matches FLUX's modular integer add/multiply semantics; inner bounds that reference the per-pass accumulator or the repeatedly updated total are rejected. Floating-point sums are not fused. Zero repetitions return before any inner bounds validation so an unexecuted inner loop cannot panic.
+   - Loops with side-effect statements, differing inner bounds, outer-loop-variable scalars, or any other shape keep the existing parallel or sequential lowering.
+
+### Verification
+
+- `cargo test --release --locked`: 5 tests pass.
+- `python3 -u tests/run.py`: 503 PASS lines, 0 failures, including the concurrency runtime safety harness in all 12 modes under normal, ThreadSanitizer and ASan/UBSan builds. Its `par_ops` mode checks `__flux_par_sum_range_repeat` and `__flux_par_map_repeat`, and the new `par_fallback` mode runs two host threads through parallel regions at once (exercising the CAS-failure job fallback) and exercises zero-worker pools for plain and repeat operations.
+- `tests/run.py` also emits LLVM for a fused example and checks that it calls `__flux_par_map_repeat` and `__flux_par_sum_range_repeat`, while examples with a side-effect statement or a mutated-total sum bound emit neither repeat call. `--stats` `auto-parallel loops` counts all recognised parallel loop headers, including inner loops fused into a repeated-region call.
+- `tests/runtime/par_repeat_loops.flux` covers repeated scalar maps, repeated two-map sequences, a loop-invariant scalar variable, floating-point per-element order, repeated `i64` and wrapping `u64` sums, zero repetitions with out-of-range inner bounds, small sequential-size and large parallel-size paths, and non-fused fallbacks (mutated total bound, side-effect statement, outer-loop-variable scalar, different inner bounds).
+- The official runner checked identical output across all four languages for every workload variant; the interleaved A/B binaries matched each other's output on all three workloads.

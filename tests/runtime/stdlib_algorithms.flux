@@ -307,5 +307,89 @@ fn main() -> i32 {
     println(hash_str("hello") == hash_str("hello"));
     println(hash_str("hello") != hash_str("hellp"));
     println(hash_str("") != 0);
+
+    // Large stable sorts (> 16 elements) exercise the radix path for every
+    // integer width, with duplicates and signed/unsigned boundaries.
+    let mut ri: usize = 0;
+    let imax: i64 = 9223372036854775807;
+    let imin: i64 = -imax - 1;
+    let mut r64 = vec_with_capacity::<i64>(4098);
+    r64.push(imax);
+    r64.push(imin);
+    ri = 1;
+    while ri <= 4096 {
+        r64.push(((ri % 1009) as i64) - 500);
+        ri += 1;
+    }
+    sort(&mut r64);
+    let mut ok64 = r64.len() == 4098 && r64[0] == imin && r64[4097] == imax;
+    ri = 1;
+    while ri < r64.len() {
+        if r64[ri - 1] > r64[ri] {
+            ok64 = false;
+        }
+        ri += 1;
+    }
+    println(ok64);
+
+    let i32max: i32 = 2147483647;
+    let i32min: i32 = -i32max - 1;
+    let mut r32 = vec_with_capacity::<i32>(4098);
+    r32.push(i32max);
+    r32.push(i32min);
+    ri = 1;
+    while ri <= 4096 {
+        r32.push(((ri % 1009) as i32) - 500);
+        ri += 1;
+    }
+    sort(&mut r32);
+    let mut ok32 = r32.len() == 4098 && r32[0] == i32min && r32[4097] == i32max;
+    ri = 1;
+    while ri < r32.len() {
+        if r32[ri - 1] > r32[ri] {
+            ok32 = false;
+        }
+        ri += 1;
+    }
+    println(ok32);
+
+    let mut ru64 = vec_with_capacity::<u64>(4098);
+    ru64.push(18446744073709551615);
+    ru64.push(0);
+    ri = 1;
+    while ri <= 4096 {
+        ru64.push((ri % 1009) as u64);
+        ri += 1;
+    }
+    sort(&mut ru64);
+    let mut oku64 = ru64.len() == 4098 && ru64[0] == 0 && ru64[4097] == 18446744073709551615;
+    ri = 1;
+    while ri < ru64.len() {
+        if ru64[ri - 1] > ru64[ri] {
+            oku64 = false;
+        }
+        ri += 1;
+    }
+    println(oku64);
+
+    let usmax: usize = 18446744073709551615;
+    let mut rus = vec_with_capacity::<usize>(4098);
+    rus.push(usmax);
+    rus.push(0);
+    ri = 1;
+    while ri <= 4096 {
+        rus.push((ri % 1009) as usize);
+        ri += 1;
+    }
+    sort(&mut rus);
+    let mut okus = rus.len() == 4098 && rus[0] == 0 && rus[4097] == usmax;
+    ri = 1;
+    while ri < rus.len() {
+        if rus[ri - 1] > rus[ri] {
+            okus = false;
+        }
+        ri += 1;
+    }
+    println(okus);
     return 0;
 }

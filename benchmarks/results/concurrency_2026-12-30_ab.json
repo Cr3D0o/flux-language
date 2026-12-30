@@ -1,0 +1,39 @@
+{
+  "date": "2026-12-30T21:38:43",
+  "machine": "macOS-27.3.1-arm64-arm-64bit",
+  "threads": 8,
+  "warmups": 2,
+  "runs": 20,
+  "method": "alternating order per run; median process wall time, ms",
+  "baseline_dir": "/tmp/flux_opt/conc_base",
+  "current_dir": "/Users/kanishk/Documents/Flux_Language/benchmarks/concurrency/build/flux",
+  "workloads": {
+    "array": {
+      "base_ms": 12.688,
+      "opt_ms": 8.834,
+      "diff_ms": -3.854,
+      "speedup": 1.436,
+      "opt_wins": 19,
+      "runs": 20,
+      "output": "32099\n1513599"
+    },
+    "reduce": {
+      "base_ms": 19.677,
+      "opt_ms": 8.979,
+      "diff_ms": -10.698,
+      "speedup": 2.191,
+      "opt_wins": 20,
+      "runs": 20,
+      "output": "65471991808"
+    },
+    "memory": {
+      "base_ms": 11.067,
+      "opt_ms": 7.39,
+      "diff_ms": -3.677,
+      "speedup": 1.498,
+      "opt_wins": 20,
+      "runs": 20,
+      "output": "0\n999799"
+    }
+  }
+}

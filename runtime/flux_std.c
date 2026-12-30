@@ -377,6 +377,46 @@ DEFINE_SORTS(u64, uint64_t, flux_cmp_u64)
 DEFINE_SORTS(f32, float, flux_cmp_f32)
 DEFINE_SORTS(f64, double, flux_cmp_f64)
 
+// Stable LSD radix sort for integer elements. Constant 11-bit digits are
+// skipped using a difference mask, so narrow integer ranges need few passes;
+// the count scatter is stable and produces the same total order as the
+// comparators above. Floats keep the merge sort because of NaN/-0.0 rules.
+#define DEFINE_RADIX(SUFFIX, TYPE, KEY)                                                         \
+static void flux_radix_##SUFFIX(TYPE *a, uint64_t n) {                                          \
+    if (n < 2) return;                                                                          \
+    if (n <= STABLE_SORT_BLOCK) { flux_stable_##SUFFIX(a, n); return; }                         \
+    if (n > UINT64_MAX / sizeof(TYPE)) __flux_panic("sort capacity overflow");                  \
+    uint64_t first = (uint64_t)(KEY(a[0]));                                                      \
+    uint64_t diff = 0;                                                                           \
+    for (uint64_t i = 1; i < n; i++) diff |= (uint64_t)(KEY(a[i])) ^ first;                     \
+    if (diff == 0) return;                                                                       \
+    TYPE *tmp = (TYPE *)std_alloc((size_t)(n * sizeof(TYPE)));                                  \
+    TYPE *src = a, *dst = tmp;                                                                   \
+    for (uint64_t shift = 0; shift < 64; shift += 11) {                                         \
+        uint64_t bits = shift == 55 ? 9 : 11;                                                   \
+        uint64_t mask = (UINT64_C(1) << bits) - 1;                                              \
+        if (((diff >> shift) & mask) == 0) continue;                                            \
+        uint64_t count[2048];                                                                   \
+        memset(count, 0, (size_t)((mask + 1) * sizeof(uint64_t)));                              \
+        for (uint64_t i = 0; i < n; i++) count[((uint64_t)(KEY(src[i])) >> shift) & mask]++;    \
+        uint64_t sum = 0;                                                                       \
+        for (uint64_t d = 0; d <= mask; d++) { uint64_t c = count[d]; count[d] = sum; sum += c; }\
+        for (uint64_t i = 0; i < n; i++) {                                                      \
+            uint64_t key = (uint64_t)(KEY(src[i]));                                             \
+            dst[count[(key >> shift) & mask]++] = src[i];                                       \
+        }                                                                                       \
+        TYPE *t = src; src = dst; dst = t;                                                      \
+    }                                                                                           \
+    if (src != a) memcpy(a, src, (size_t)(n * sizeof(TYPE)));                                   \
+    std_free(tmp);                                                                              \
+}
+#define RADIX_KEY_I32(v) ((uint64_t)((uint32_t)(v) ^ UINT32_C(0x80000000)))
+#define RADIX_KEY_I64(v) ((uint64_t)(v) ^ (UINT64_C(1) << 63))
+#define RADIX_KEY_U64(v) ((uint64_t)(v))
+DEFINE_RADIX(i32, int32_t, RADIX_KEY_I32)
+DEFINE_RADIX(i64, int64_t, RADIX_KEY_I64)
+DEFINE_RADIX(u64, uint64_t, RADIX_KEY_U64)
+
 typedef struct FluxVec {
     void *ptr;
     uint64_t len;
@@ -386,10 +426,10 @@ typedef struct FluxVec {
 static void sort_dispatch(void *data, uint64_t len, int kind, int stable) {
     if (len < 2) return;
     switch (kind) {
-        case FK_I32: if (stable) flux_stable_i32((int32_t *)data, len); else flux_unstable_i32((int32_t *)data, len); break;
-        case FK_I64: if (stable) flux_stable_i64((int64_t *)data, len); else flux_unstable_i64((int64_t *)data, len); break;
+        case FK_I32: if (stable) flux_radix_i32((int32_t *)data, len); else flux_unstable_i32((int32_t *)data, len); break;
+        case FK_I64: if (stable) flux_radix_i64((int64_t *)data, len); else flux_unstable_i64((int64_t *)data, len); break;
         case FK_U64: case FK_USIZE:
-            if (stable) flux_stable_u64((uint64_t *)data, len); else flux_unstable_u64((uint64_t *)data, len);
+            if (stable) flux_radix_u64((uint64_t *)data, len); else flux_unstable_u64((uint64_t *)data, len);
             break;
         case FK_F32: if (stable) flux_stable_f32((float *)data, len); else flux_unstable_f32((float *)data, len); break;
         case FK_F64: if (stable) flux_stable_f64((double *)data, len); else flux_unstable_f64((double *)data, len); break;
@@ -786,6 +826,12 @@ typedef struct FluxHashMap {
     FluxCloneFn vclone;
 } FluxHashMap;
 
+typedef struct FluxI64Entry {
+    uint64_t hash;
+    int64_t key;
+    int64_t value;
+} FluxI64Entry;
+
 static inline unsigned char *map_entry(const FluxHashMap *m, uint64_t idx) {
     return m->entries + idx * m->stride;
 }
@@ -1068,6 +1114,97 @@ int32_t __flux_hashmap_contains(const void *obj, const void *k) {
     return found;
 }
 
+// Direct scalar fast paths for HashMap<i64, i64>: keys and values travel in
+// registers, entries use the fixed 24-byte i64 layout, and the hot probes avoid
+// kind dispatch and callback checks.
+static inline uint64_t map_i64_hash(int64_t k) {
+    uint64_t h = flux_mix((uint64_t)k);
+    return h ? h : 1;
+}
+
+int32_t __flux_hashmap_insert_i64(void *obj, int64_t k, int64_t v) {
+    FluxHashMap *m = (FluxHashMap *)obj;
+    uint64_t h = map_i64_hash(k);
+    if (m->cap != 0) {
+        uint64_t mask = m->mask;
+        FluxI64Entry *entries = (FluxI64Entry *)m->entries;
+        uint64_t probe = h & mask;
+        for (;;) {
+            FluxI64Entry *e = entries + probe;
+            if (e->hash == 0) {
+                if (m->len + 1 <= m->cap - m->cap / 4) {
+                    e->hash = h; e->key = k; e->value = v;
+                    m->len++;
+                    return 1;
+                }
+                break;
+            }
+            if (e->hash == h && e->key == k) {
+                e->value = v;
+                return 0;
+            }
+            probe = (probe + 1) & mask;
+        }
+    }
+    map_grow_for_insert(m);
+    uint64_t mask = m->mask;
+    FluxI64Entry *entries = (FluxI64Entry *)m->entries;
+    uint64_t probe = h & mask;
+    while (entries[probe].hash != 0) probe = (probe + 1) & mask;
+    entries[probe].hash = h;
+    entries[probe].key = k;
+    entries[probe].value = v;
+    m->len++;
+    return 1;
+}
+
+int64_t __flux_hashmap_get_or_i64(const void *obj, int64_t k, int64_t def) {
+    const FluxHashMap *m = (const FluxHashMap *)obj;
+    if (m->cap == 0) return def;
+    uint64_t h = map_i64_hash(k);
+    uint64_t mask = m->mask;
+    const FluxI64Entry *entries = (const FluxI64Entry *)m->entries;
+    uint64_t probe = h & mask;
+    for (;;) {
+        const FluxI64Entry *e = entries + probe;
+        if (e->hash == 0) return def;
+        if (e->hash == h && e->key == k) return e->value;
+        probe = (probe + 1) & mask;
+    }
+}
+
+int64_t __flux_hashmap_remove_or_i64(void *obj, int64_t k, int64_t def) {
+    FluxHashMap *m = (FluxHashMap *)obj;
+    if (m->cap == 0) return def;
+    uint64_t h = map_i64_hash(k);
+    uint64_t mask = m->mask;
+    FluxI64Entry *entries = (FluxI64Entry *)m->entries;
+    uint64_t probe = h & mask;
+    for (;;) {
+        FluxI64Entry *e = entries + probe;
+        if (e->hash == 0) return def;
+        if (e->hash == h && e->key == k) break;
+        probe = (probe + 1) & mask;
+    }
+    int64_t removed = entries[probe].value;
+    uint64_t hole = probe;
+    uint64_t cur = (hole + 1) & mask;
+    for (;;) {
+        FluxI64Entry *ce = entries + cur;
+        uint64_t ch = ce->hash;
+        if (ch == 0) break;
+        uint64_t ideal = ch & mask;
+        if (((hole - ideal) & mask) < ((cur - ideal) & mask)) {
+            entries[hole] = *ce;
+            hole = cur;
+        }
+        cur = (cur + 1) & mask;
+    }
+    entries[hole].hash = 0;
+    m->len--;
+    return removed;
+}
+
 uint64_t __flux_hashmap_len(const void *obj) {
     return ((const FluxHashMap *)obj)->len;
 }
@@ -1163,6 +1300,17 @@ typedef struct FluxRing {
     FluxCloneFn clone;
 } FluxRing;
 
+// The compiler's Deque<T> layout and lowering offsets (src/layout.rs,
+// src/lower.rs) must match this struct.
+_Static_assert(sizeof(FluxRing) == 56, "FluxRing size must match compiler Deque layout");
+_Static_assert(offsetof(FluxRing, data) == 0, "FluxRing.data offset");
+_Static_assert(offsetof(FluxRing, head) == 8, "FluxRing.head offset");
+_Static_assert(offsetof(FluxRing, len) == 16, "FluxRing.len offset");
+_Static_assert(offsetof(FluxRing, cap) == 24, "FluxRing.cap offset");
+_Static_assert(offsetof(FluxRing, esz) == 32, "FluxRing.esz offset");
+_Static_assert(offsetof(FluxRing, drop) == 40, "FluxRing.drop offset");
+_Static_assert(offsetof(FluxRing, clone) == 48, "FluxRing.clone offset");
+
 static uint64_t ring_pow2_for(uint64_t hint) {
     if (hint == 0) return 0;
     if (hint > (UINT64_C(1) << 62)) __flux_panic("deque capacity overflow");
@@ -1179,6 +1327,54 @@ static void ring_alloc(FluxRing *r, uint64_t cap) {
     r->cap = cap;
     r->head = 0;
     r->len = 0;
+}
+
+uint64_t __flux_deque_cap_for(uint64_t hint) {
+    return ring_pow2_for(hint);
+}
+
+void *__flux_deque_alloc_data(uint64_t cap, uint64_t esz, uint64_t eal) {
+    (void)eal;
+    if (cap == 0) return NULL;
+    if (esz == 0) __flux_panic("unsupported element size");
+    if (cap > UINT64_MAX / esz) __flux_panic("deque capacity overflow");
+    return std_alloc((size_t)(cap * esz));
+}
+
+// Field-based growth for inline Deque<i64>: the ring struct stays in the
+// caller's stack slot and never escapes to this call.
+void __flux_deque_grow_i64(void *out, void *old_data, uint64_t head, uint64_t len, uint64_t cap) {
+    if (cap > UINT64_MAX / 2) __flux_panic("deque capacity overflow");
+    uint64_t newcap = cap ? cap * 2 : 8;
+    if (newcap > UINT64_MAX / 8) __flux_panic("deque capacity overflow");
+    int64_t *nd;
+    uint64_t newhead;
+    if (cap != 0 && head + len <= cap) {
+        nd = (int64_t *)std_realloc(old_data, (size_t)(newcap * 8));
+        newhead = head;
+    } else {
+        nd = (int64_t *)std_alloc((size_t)(newcap * 8));
+        uint64_t mask = cap ? cap - 1 : 0;
+        for (uint64_t i = 0; i < len; i++) {
+            uint64_t src = cap ? ((head + i) & mask) : 0;
+            nd[i] = ((int64_t *)old_data)[src];
+        }
+        std_free(old_data);
+        newhead = 0;
+    }
+    unsigned char *o = (unsigned char *)out;
+    memcpy(o, &nd, 8);
+    memcpy(o + 8, &newcap, 8);
+    memcpy(o + 16, &newhead, 8);
+}
+
+void __flux_deque_drop_elements(void *data, uint64_t head, uint64_t len, uint64_t cap, uint64_t esz, FluxDropFn drop) {
+    if (!drop || len == 0) return;
+    uint64_t mask = cap - 1;
+    for (uint64_t i = 0; i < len; i++) {
+        uint64_t idx = (head + i) & mask;
+        drop((unsigned char *)data + idx * esz);
+    }
 }
 
 static void ring_drop_all(FluxRing *r) {

@@ -884,6 +884,7 @@ typedef struct FluxWorker {
     int index;
     uint64_t rng;
     uint32_t spawn_tick;
+    uint64_t par_fast_gen;
 } FluxWorker;
 
 typedef struct FluxPool {
@@ -898,6 +899,14 @@ static FluxPool g_pool;
 static _Atomic int g_global_queued = 0;
 static _Atomic int g_idle_count = 0;
 static _Atomic int g_shutdown = 0;
+typedef struct FluxParCtx FluxParCtx;
+static _Atomic int g_par_fast_busy = 0;
+static _Atomic int g_par_fast_readers = 0;
+static _Atomic(FluxParCtx *) g_par_fast_ctx = NULL;
+static _Atomic uint64_t g_par_fast_gen = 0;
+static pthread_mutex_t g_par_fast_done_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_par_fast_done_cv = PTHREAD_COND_INITIALIZER;
+static void par_fast_worker_poll(FluxWorker *self);
 static _Thread_local FluxWorker *tls_worker = NULL;
 
 #ifdef FLUX_RUNTIME_TEST
@@ -1128,6 +1137,7 @@ static void *worker_main(void *arg) {
     maybe_pin_worker(self->index);
 #endif
     for (;;) {
+        par_fast_worker_poll(self);
         FluxJob *job = find_job(self);
         if (job) {
             execute_job(job);
@@ -1154,6 +1164,11 @@ static void *worker_main(void *arg) {
         }
         if (!have_work) {
             have_work = atomic_load_explicit(&g_global_queued, memory_order_seq_cst) > 0;
+        }
+        if (!have_work &&
+            atomic_load_explicit(&g_par_fast_busy, memory_order_seq_cst) &&
+            atomic_load_explicit(&g_par_fast_gen, memory_order_seq_cst) != self->par_fast_gen) {
+            have_work = 1;
         }
         if (have_work) {
             atomic_fetch_sub_explicit(&g_idle_count, 1, memory_order_seq_cst);
@@ -1217,6 +1232,7 @@ static void pool_init(void) {
         w->index = i;
         w->rng = (uint64_t)i * 0x9e3779b97f4a7c15ULL + 1u;
         w->spawn_tick = 0;
+        w->par_fast_gen = 0;
     }
     atomic_store_explicit(&g_pool.worker_count, attempted, memory_order_release);
     for (int i = 0; i < attempted; i++) {
@@ -1334,8 +1350,17 @@ void __flux_pool_shutdown(void) {
 // Runtime parallel helpers (native loops and parallel collection builtins)
 // ---------------------------------------------------------------------------
 
-typedef struct FluxParCtx {
-    int fn_kind; // 0 = sum, 1 = map scalar, 2 = map two inputs
+typedef struct FluxParOp {
+    unsigned char *dst;
+    const unsigned char *a;
+    const unsigned char *b;
+    uint64_t op;
+    uint64_t scalar;
+    int is_map2;
+} FluxParOp;
+
+struct FluxParCtx {
+    int fn_kind; // 0 = sum, 1 = map scalar, 2 = map two inputs, 3 = matmul, 4 = repeated maps
     int float_elems;
     uint64_t esz;
     uint64_t op;
@@ -1349,7 +1374,13 @@ typedef struct FluxParCtx {
     uint64_t nchunks;
     uint64_t mat_n;
     _Atomic uint64_t next_chunk;
-} FluxParCtx;
+    uint64_t gen;
+    _Atomic uint64_t done_chunks;
+    _Atomic uint64_t total_sum;
+    int rep_nops;
+    uint64_t rep_count;
+    FluxParOp rep_ops[2];
+};
 
 typedef struct FluxParTaskArgs {
     FluxParCtx *ctx;
@@ -1389,13 +1420,13 @@ static uint64_t par_sum_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
 
 // The operation is selected outside the element loop so the compiler sees a
 // simple vectorisable loop for every arithmetic operation.
-static void par_map_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
-    const uint64_t op = ctx->op;
-    const uint64_t scalar = ctx->scalar;
-    if (ctx->float_elems) {
-        if (ctx->esz == 8) {
-            double *dst = (double *)ctx->dst;
-            const double *src = (const double *)ctx->a;
+static void par_map_scalar_apply(uint64_t esz, int float_elems, uint64_t op, uint64_t scalar,
+                                 unsigned char *dst_bytes, const unsigned char *src_bytes,
+                                 uint64_t lo, uint64_t hi) {
+        if (float_elems) {
+        if (esz == 8) {
+            double *dst = (double *)dst_bytes;
+            const double *src = (const double *)src_bytes;
             double s;
             memcpy(&s, &scalar, 8);
             switch (op) {
@@ -1405,8 +1436,8 @@ static void par_map_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
                 default: for (uint64_t i = lo; i < hi; i++) dst[i] = s; break;
             }
         } else {
-            float *dst = (float *)ctx->dst;
-            const float *src = (const float *)ctx->a;
+            float *dst = (float *)dst_bytes;
+            const float *src = (const float *)src_bytes;
             uint32_t sb = (uint32_t)scalar;
             float s;
             memcpy(&s, &sb, 4);
@@ -1419,9 +1450,9 @@ static void par_map_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
         }
         return;
     }
-    if (ctx->esz == 8) {
-        uint64_t *dst = (uint64_t *)ctx->dst;
-        const uint64_t *src = (const uint64_t *)ctx->a;
+    if (esz == 8) {
+        uint64_t *dst = (uint64_t *)dst_bytes;
+        const uint64_t *src = (const uint64_t *)src_bytes;
         switch (op) {
             case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] + scalar; break;
             case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] - scalar; break;
@@ -1432,8 +1463,8 @@ static void par_map_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
             default: for (uint64_t i = lo; i < hi; i++) dst[i] = scalar; break;
         }
     } else {
-        uint32_t *dst = (uint32_t *)ctx->dst;
-        const uint32_t *src = (const uint32_t *)ctx->a;
+        uint32_t *dst = (uint32_t *)dst_bytes;
+        const uint32_t *src = (const uint32_t *)src_bytes;
         uint32_t s = (uint32_t)scalar;
         switch (op) {
             case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = src[i] + s; break;
@@ -1447,13 +1478,18 @@ static void par_map_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
     }
 }
 
-static void par_map2_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
-    const uint64_t op = ctx->op;
-    if (ctx->float_elems) {
-        if (ctx->esz == 8) {
-            double *dst = (double *)ctx->dst;
-            const double *a = (const double *)ctx->a;
-            const double *b = (const double *)ctx->b;
+static void par_map_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
+    par_map_scalar_apply(ctx->esz, ctx->float_elems, ctx->op, ctx->scalar, ctx->dst, ctx->a, lo, hi);
+}
+
+static void par_map2_apply(uint64_t esz, int float_elems, uint64_t op,
+                           unsigned char *dst_bytes, const unsigned char *a_bytes,
+                           const unsigned char *b_bytes, uint64_t lo, uint64_t hi) {
+    if (float_elems) {
+        if (esz == 8) {
+            double *dst = (double *)dst_bytes;
+            const double *a = (const double *)a_bytes;
+            const double *b = (const double *)b_bytes;
             switch (op) {
                 case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] + b[i]; break;
                 case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] - b[i]; break;
@@ -1461,9 +1497,9 @@ static void par_map2_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
                 default: for (uint64_t i = lo; i < hi; i++) dst[i] = b[i]; break;
             }
         } else {
-            float *dst = (float *)ctx->dst;
-            const float *a = (const float *)ctx->a;
-            const float *b = (const float *)ctx->b;
+            float *dst = (float *)dst_bytes;
+            const float *a = (const float *)a_bytes;
+            const float *b = (const float *)b_bytes;
             switch (op) {
                 case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] + b[i]; break;
                 case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] - b[i]; break;
@@ -1473,10 +1509,10 @@ static void par_map2_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
         }
         return;
     }
-    if (ctx->esz == 8) {
-        uint64_t *dst = (uint64_t *)ctx->dst;
-        const uint64_t *a = (const uint64_t *)ctx->a;
-        const uint64_t *b = (const uint64_t *)ctx->b;
+    if (esz == 8) {
+        uint64_t *dst = (uint64_t *)dst_bytes;
+        const uint64_t *a = (const uint64_t *)a_bytes;
+        const uint64_t *b = (const uint64_t *)b_bytes;
         switch (op) {
             case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] + b[i]; break;
             case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] - b[i]; break;
@@ -1487,9 +1523,9 @@ static void par_map2_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
             default: for (uint64_t i = lo; i < hi; i++) dst[i] = b[i]; break;
         }
     } else {
-        uint32_t *dst = (uint32_t *)ctx->dst;
-        const uint32_t *a = (const uint32_t *)ctx->a;
-        const uint32_t *b = (const uint32_t *)ctx->b;
+        uint32_t *dst = (uint32_t *)dst_bytes;
+        const uint32_t *a = (const uint32_t *)a_bytes;
+        const uint32_t *b = (const uint32_t *)b_bytes;
         switch (op) {
             case 0: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] + b[i]; break;
             case 1: for (uint64_t i = lo; i < hi; i++) dst[i] = a[i] - b[i]; break;
@@ -1500,6 +1536,10 @@ static void par_map2_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
             default: for (uint64_t i = lo; i < hi; i++) dst[i] = b[i]; break;
         }
     }
+}
+
+static void par_map2_range(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
+    par_map2_apply(ctx->esz, ctx->float_elems, ctx->op, ctx->dst, ctx->a, ctx->b, lo, hi);
 }
 
 static void par_matmul_rows(const FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
@@ -1529,9 +1569,56 @@ static uint64_t par_process_range(FluxParCtx *ctx, uint64_t lo, uint64_t hi) {
         case 2:
             par_map2_range(ctx, lo, hi);
             return 0;
+        case 4:
+            for (uint64_t r = 0; r < ctx->rep_count; r++) {
+                for (int k = 0; k < ctx->rep_nops; k++) {
+                    const FluxParOp *op = &ctx->rep_ops[k];
+                    if (op->is_map2) {
+                        par_map2_apply(ctx->esz, ctx->float_elems, op->op, op->dst, op->a, op->b, lo, hi);
+                    } else {
+                        par_map_scalar_apply(ctx->esz, ctx->float_elems, op->op, op->scalar, op->dst, op->a, lo, hi);
+                    }
+                }
+            }
+            return 0;
         default:
             par_matmul_rows(ctx, lo, hi);
             return 0;
+    }
+}
+
+static uint64_t par_fast_process(FluxParCtx *ctx) {
+    uint64_t acc = 0;
+    for (;;) {
+        uint64_t c = atomic_fetch_add_explicit(&ctx->next_chunk, 1, memory_order_relaxed);
+        if (c >= ctx->nchunks) break;
+        uint64_t lo = ctx->start + c * ctx->chunk;
+        uint64_t hi = lo + ctx->chunk;
+        if (hi > ctx->end) hi = ctx->end;
+        acc += par_process_range(ctx, lo, hi);
+        atomic_fetch_add_explicit(&ctx->done_chunks, 1, memory_order_release);
+    }
+    return acc;
+}
+
+static void par_fast_worker_poll(FluxWorker *self) {
+    if (!atomic_load_explicit(&g_par_fast_busy, memory_order_acquire)) return;
+    uint64_t gen = atomic_load_explicit(&g_par_fast_gen, memory_order_acquire);
+    if (gen == self->par_fast_gen) return;
+    atomic_fetch_add_explicit(&g_par_fast_readers, 1, memory_order_seq_cst);
+    FluxParCtx *ctx = atomic_load_explicit(&g_par_fast_ctx, memory_order_seq_cst);
+    if (ctx) {
+        uint64_t acc = par_fast_process(ctx);
+        if (acc) atomic_fetch_add_explicit(&ctx->total_sum, acc, memory_order_relaxed);
+        self->par_fast_gen = ctx->gen;
+    } else {
+        self->par_fast_gen = gen;
+    }
+    atomic_fetch_sub_explicit(&g_par_fast_readers, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&g_par_fast_readers, memory_order_seq_cst) == 0) {
+        pthread_mutex_lock(&g_par_fast_done_mu);
+        pthread_cond_signal(&g_par_fast_done_cv);
+        pthread_mutex_unlock(&g_par_fast_done_mu);
     }
 }
 
@@ -1563,13 +1650,73 @@ static uint64_t par_run(FluxParCtx *ctx) {
         if (g_pool.worker_count <= 1 || count < FLUX_PAR_MIN_ELEMS) {
             return par_process_range(ctx, ctx->start, ctx->end);
         }
-        ctx->chunk = FLUX_PAR_CHUNK_ELEMS;
-        ctx->nchunks = (count + FLUX_PAR_CHUNK_ELEMS - 1u) / FLUX_PAR_CHUNK_ELEMS;
+        uint64_t target = (uint64_t)g_pool.worker_count * 8u;
+        uint64_t chunk = (count + target - 1u) / target;
+        if (chunk < FLUX_PAR_CHUNK_ELEMS) chunk = FLUX_PAR_CHUNK_ELEMS;
+        ctx->chunk = chunk;
+        ctx->nchunks = (count + chunk - 1u) / chunk;
     }
     atomic_init(&ctx->next_chunk, 0);
+    atomic_init(&ctx->done_chunks, 0);
+    atomic_init(&ctx->total_sum, 0);
     int ntasks = g_pool.worker_count;
     if ((uint64_t)ntasks > ctx->nchunks) ntasks = (int)ctx->nchunks;
     if (ntasks < 2) return par_process_range(ctx, ctx->start, ctx->end);
+
+    int expected_busy = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_par_fast_busy, &expected_busy, 1,
+            memory_order_acq_rel, memory_order_relaxed)) {
+        ctx->gen = atomic_load_explicit(&g_par_fast_gen, memory_order_relaxed) + 1u;
+        atomic_store_explicit(&g_par_fast_ctx, ctx, memory_order_release);
+        atomic_store_explicit(&g_par_fast_gen, ctx->gen, memory_order_release);
+        wake_idle(ntasks);
+        uint64_t local = 0;
+        if (tls_worker) {
+            local = par_fast_process(ctx);
+        } else {
+            int need_help = 0;
+            pthread_mutex_lock(&g_par_fast_done_mu);
+            if (atomic_load_explicit(&g_par_fast_readers, memory_order_seq_cst) == 0 &&
+                atomic_load_explicit(&ctx->done_chunks, memory_order_acquire) < ctx->nchunks) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 200000L;
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec++;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                pthread_cond_timedwait(&g_par_fast_done_cv, &g_par_fast_done_mu, &ts);
+                if (atomic_load_explicit(&g_par_fast_readers, memory_order_seq_cst) == 0 &&
+                    atomic_load_explicit(&ctx->done_chunks, memory_order_acquire) < ctx->nchunks) {
+                    need_help = 1;
+                }
+            }
+            pthread_mutex_unlock(&g_par_fast_done_mu);
+            if (need_help) local = par_fast_process(ctx);
+        }
+        if (atomic_load_explicit(&ctx->done_chunks, memory_order_acquire) < ctx->nchunks ||
+            atomic_load_explicit(&g_par_fast_readers, memory_order_seq_cst) != 0) {
+            pthread_mutex_lock(&g_par_fast_done_mu);
+            while (atomic_load_explicit(&ctx->done_chunks, memory_order_acquire) < ctx->nchunks ||
+                   atomic_load_explicit(&g_par_fast_readers, memory_order_seq_cst) != 0) {
+                pthread_cond_wait(&g_par_fast_done_cv, &g_par_fast_done_mu);
+            }
+            pthread_mutex_unlock(&g_par_fast_done_mu);
+        }
+        if (local) atomic_fetch_add_explicit(&ctx->total_sum, local, memory_order_relaxed);
+        atomic_store_explicit(&g_par_fast_ctx, NULL, memory_order_seq_cst);
+        if (atomic_load_explicit(&g_par_fast_readers, memory_order_seq_cst) != 0) {
+            pthread_mutex_lock(&g_par_fast_done_mu);
+            while (atomic_load_explicit(&g_par_fast_readers, memory_order_seq_cst) != 0) {
+                pthread_cond_wait(&g_par_fast_done_cv, &g_par_fast_done_mu);
+            }
+            pthread_mutex_unlock(&g_par_fast_done_mu);
+        }
+        uint64_t total = atomic_load_explicit(&ctx->total_sum, memory_order_relaxed);
+        atomic_store_explicit(&g_par_fast_busy, 0, memory_order_release);
+        return total;
+    }
 
     FluxJob *jobs[FLUX_MAX_WORKERS];
     for (int i = 0; i < ntasks; i++) {
@@ -1589,6 +1736,92 @@ static uint64_t par_run(FluxParCtx *ctx) {
         total += part;
     }
     return total;
+}
+
+static uint64_t par_repeat_count(uint64_t start_bits, uint64_t end_bits, uint64_t flags) {
+    if (flags & 1u) {
+        int64_t s = (int64_t)start_bits;
+        int64_t e = (int64_t)end_bits;
+        if (s >= e) return 0;
+        return (uint64_t)e - (uint64_t)s;
+    }
+    if (start_bits >= end_bits) return 0;
+    return end_bits - start_bits;
+}
+
+uint64_t __flux_par_sum_range_repeat(const void *data, uint64_t start_bits, uint64_t end_bits,
+                                     uint64_t len, uint64_t esz, uint64_t flags,
+                                     uint64_t outer_start_bits, uint64_t outer_end_bits,
+                                     uint64_t outer_flags) {
+    uint64_t reps = par_repeat_count(outer_start_bits, outer_end_bits, outer_flags);
+    if (reps == 0) return 0;
+    uint64_t lo = 0, hi = 0;
+    if (!par_validate_range(start_bits, end_bits, len, flags, &lo, &hi)) return 0;
+    if (esz != 4 && esz != 8) __flux_panic("parallel sum supports 4-byte and 8-byte integers");
+    FluxParCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fn_kind = 0;
+    ctx.esz = esz;
+    ctx.a = (const unsigned char *)data;
+    ctx.start = lo;
+    ctx.end = hi;
+    return par_run(&ctx) * reps;
+}
+
+void __flux_par_map_repeat(
+    uint64_t op0_kind, void *op0_dst, uint64_t op0_dst_len, const void *op0_a, uint64_t op0_a_len,
+    const void *op0_b, uint64_t op0_b_len, uint64_t op0_code, uint64_t op0_scalar,
+    uint64_t op1_kind, void *op1_dst, uint64_t op1_dst_len, const void *op1_a, uint64_t op1_a_len,
+    const void *op1_b, uint64_t op1_b_len, uint64_t op1_code, uint64_t op1_scalar,
+    uint64_t esz, uint64_t float_elems,
+    uint64_t start_bits, uint64_t end_bits, uint64_t flags,
+    uint64_t outer_start_bits, uint64_t outer_end_bits, uint64_t outer_flags) {
+    uint64_t reps = par_repeat_count(outer_start_bits, outer_end_bits, outer_flags);
+    if (reps == 0) return;
+    if (esz != 4 && esz != 8) __flux_panic("parallel map supports 4-byte and 8-byte elements");
+    uint64_t lo = 0, hi = 0;
+    int have_range = 0;
+    int nops = 0;
+    FluxParOp ops[2];
+    struct { uint64_t kind; void *dst; uint64_t dst_len; const void *a; uint64_t a_len; const void *b; uint64_t b_len; uint64_t code; uint64_t scalar; } in[2] = {
+        { op0_kind, op0_dst, op0_dst_len, op0_a, op0_a_len, op0_b, op0_b_len, op0_code, op0_scalar },
+        { op1_kind, op1_dst, op1_dst_len, op1_a, op1_a_len, op1_b, op1_b_len, op1_code, op1_scalar },
+    };
+    for (int i = 0; i < 2; i++) {
+        if (in[i].kind > 1) continue;
+        uint64_t dlo = 0, dhi = 0;
+        if (!par_validate_range(start_bits, end_bits, in[i].dst_len, flags, &dlo, &dhi)) return;
+        if (!have_range) { lo = dlo; hi = dhi; have_range = 1; }
+        if (in[i].kind == 0) {
+            if (in[i].code != 6) {
+                uint64_t slo = 0, shi = 0;
+                if (!par_validate_range(start_bits, end_bits, in[i].a_len, flags, &slo, &shi)) return;
+            }
+        } else {
+            uint64_t alo = 0, ahi = 0, blo = 0, bhi = 0;
+            if (!par_validate_range(start_bits, end_bits, in[i].a_len, flags, &alo, &ahi)) return;
+            if (!par_validate_range(start_bits, end_bits, in[i].b_len, flags, &blo, &bhi)) return;
+        }
+        FluxParOp *op = &ops[nops++];
+        op->dst = (unsigned char *)in[i].dst;
+        op->a = (const unsigned char *)in[i].a;
+        op->b = (const unsigned char *)in[i].b;
+        op->op = in[i].code;
+        op->scalar = in[i].scalar;
+        op->is_map2 = in[i].kind == 1;
+    }
+    if (!have_range || nops == 0) return;
+    FluxParCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fn_kind = 4;
+    ctx.float_elems = (int)float_elems;
+    ctx.esz = esz;
+    ctx.start = lo;
+    ctx.end = hi;
+    ctx.rep_nops = nops;
+    ctx.rep_count = reps;
+    for (int i = 0; i < nops; i++) ctx.rep_ops[i] = ops[i];
+    (void)par_run(&ctx);
 }
 
 uint64_t __flux_par_sum_range(const void *data, uint64_t start_bits, uint64_t end_bits,

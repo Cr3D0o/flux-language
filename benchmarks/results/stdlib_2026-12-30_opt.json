@@ -1,0 +1,3371 @@
+{
+  "suite": "Part 8 standard library",
+  "system": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "processor": "arm",
+    "cpu_count": 8,
+    "python": "3.9.6",
+    "fluxc": "/Users/kanishk/Documents/Flux_Language/target/release/fluxc",
+    "time_binary": "/usr/bin/time",
+    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "clang++": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)"
+  },
+  "notes": {
+    "timing": "median of process wall-clock runs after one warmup",
+    "memory": "peak RSS via /usr/bin/time -l; allocation counts via interposer on macOS",
+    "parallelism": "FLUX par_sum_f64 uses the persistent runtime worker pool; Rust/C/C++ use 4 scoped/pthread/std::thread workers.",
+    "throughput": "par_sum_f64 work is 24 bytes read per element (sum + dot); matmul_f32 work is 2*n^3 floating-point operations."
+  },
+  "benchmarks": {
+    "hashmap_i64": {
+      "description": "HashMap/HashMap<i64,i64> insert, lookup and removal",
+      "unit": "operations",
+      "sizes": {
+        "small": {
+          "n": 50000,
+          "expected_output": "48161\n1661366895",
+          "languages": {
+            "flux": {
+              "n": 50000,
+              "output": "48161\n1661366895",
+              "median_ms": 4.6543,
+              "min_ms": 4.0542,
+              "max_ms": 7.3037,
+              "median_cpu_ms": 3.351,
+              "cpu_percent": 70.1,
+              "runs_ms": [
+                7.3037,
+                7.004,
+                4.6543,
+                4.2778,
+                4.0542
+              ],
+              "peak_rss_bytes": 4554752,
+              "compile_s": 0.0421,
+              "compiler_peak_rss_bytes": 42319872,
+              "binary_bytes": 34648,
+              "codegen": {
+                "text_instructions": 581,
+                "simd_instructions": 5,
+                "load_store_instructions": 140
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 3169052,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 78,
+                "copied_bytes": 2589,
+                "allocation_events": 60,
+                "allocation_bytes_total": 3169052,
+                "allocation_events_per_s": 12891.2,
+                "copy_bytes_total": 2589,
+                "copy_bytes_per_s": 556255.9
+              },
+              "work_units": 112500,
+              "throughput_per_s": 24171025.15
+            },
+            "rust": {
+              "n": 50000,
+              "output": "48161\n1661366895",
+              "median_ms": 4.0604,
+              "min_ms": 3.7005,
+              "max_ms": 5.1106,
+              "median_cpu_ms": 2.966,
+              "cpu_percent": 73.1,
+              "runs_ms": [
+                4.1105,
+                3.7005,
+                5.1106,
+                4.0604,
+                3.9253
+              ],
+              "peak_rss_bytes": 2752512,
+              "compile_s": 0.476,
+              "compiler_peak_rss_bytes": 111689728,
+              "binary_bytes": 454136,
+              "codegen": {
+                "text_instructions": 55658,
+                "simd_instructions": 2836,
+                "load_store_instructions": 14535
+              },
+              "memory": {
+                "alloc_calls": 64,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 1122768,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 89,
+                "copied_bytes": 2743,
+                "allocation_events": 64,
+                "allocation_bytes_total": 1122768,
+                "allocation_events_per_s": 15761.9,
+                "copy_bytes_total": 2743,
+                "copy_bytes_per_s": 675546.4
+              },
+              "work_units": 112500,
+              "throughput_per_s": 27706513.89
+            },
+            "c": {
+              "n": 50000,
+              "output": "48161\n1661366895",
+              "median_ms": 3.3927,
+              "min_ms": 3.296,
+              "max_ms": 3.9416,
+              "median_cpu_ms": 2.202,
+              "cpu_percent": 65.3,
+              "runs_ms": [
+                3.4848,
+                3.3272,
+                3.296,
+                3.9416,
+                3.3927
+              ],
+              "peak_rss_bytes": 4554752,
+              "compile_s": 0.0564,
+              "compiler_peak_rss_bytes": 49283072,
+              "binary_bytes": 33576,
+              "codegen": {
+                "text_instructions": 164,
+                "simd_instructions": 0,
+                "load_store_instructions": 21
+              },
+              "memory": {
+                "alloc_calls": 59,
+                "realloc_calls": 0,
+                "free_calls": 15,
+                "memalign_calls": 4,
+                "alloc_bytes": 3168933,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 83,
+                "copied_bytes": 2597,
+                "allocation_events": 59,
+                "allocation_bytes_total": 3168933,
+                "allocation_events_per_s": 17390.5,
+                "copy_bytes_total": 2597,
+                "copy_bytes_per_s": 765474.7
+              },
+              "work_units": 112500,
+              "throughput_per_s": 33159762.85
+            },
+            "cpp": {
+              "n": 50000,
+              "output": "48161\n1661366895",
+              "median_ms": 6.571,
+              "min_ms": 5.0097,
+              "max_ms": 8.3127,
+              "median_cpu_ms": 4.838,
+              "cpu_percent": 73.6,
+              "runs_ms": [
+                8.3127,
+                6.8436,
+                6.571,
+                6.0542,
+                5.0097
+              ],
+              "peak_rss_bytes": 3801088,
+              "compile_s": 0.3163,
+              "compiler_peak_rss_bytes": 87670784,
+              "binary_bytes": 35672,
+              "codegen": {
+                "text_instructions": 629,
+                "simd_instructions": 2,
+                "load_store_instructions": 158
+              },
+              "memory": {
+                "alloc_calls": 48841,
+                "realloc_calls": 0,
+                "free_calls": 48797,
+                "memalign_calls": 4,
+                "alloc_bytes": 2384263,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 80,
+                "copied_bytes": 2585,
+                "allocation_events": 48841,
+                "allocation_bytes_total": 2384263,
+                "allocation_events_per_s": 7432858.3,
+                "copy_bytes_total": 2585,
+                "copy_bytes_per_s": 393397.7
+              },
+              "work_units": 112500,
+              "throughput_per_s": 17120791.21
+            }
+          }
+        },
+        "medium": {
+          "n": 250000,
+          "expected_output": "207135\n8649887133",
+          "languages": {
+            "flux": {
+              "n": 250000,
+              "output": "207135\n8649887133",
+              "median_ms": 13.0476,
+              "min_ms": 10.6842,
+              "max_ms": 13.8093,
+              "median_cpu_ms": 11.211,
+              "cpu_percent": 85.1,
+              "runs_ms": [
+                13.8093,
+                13.2013,
+                12.4883,
+                13.0476,
+                10.6842
+              ],
+              "peak_rss_bytes": 13991936,
+              "compile_s": 0.0479,
+              "compiler_peak_rss_bytes": 42303488,
+              "binary_bytes": 34648,
+              "codegen": {
+                "text_instructions": 586,
+                "simd_instructions": 5,
+                "load_store_instructions": 142
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 12606241,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 77,
+                "copied_bytes": 2588,
+                "allocation_events": 60,
+                "allocation_bytes_total": 12606241,
+                "allocation_events_per_s": 4598.5,
+                "copy_bytes_total": 2588,
+                "copy_bytes_per_s": 198350.3
+              },
+              "work_units": 562500,
+              "throughput_per_s": 43111294.2
+            },
+            "rust": {
+              "n": 250000,
+              "output": "207135\n8649887133",
+              "median_ms": 11.4633,
+              "min_ms": 10.2576,
+              "max_ms": 16.1122,
+              "median_cpu_ms": 9.945,
+              "cpu_percent": 86.4,
+              "runs_ms": [
+                16.1122,
+                12.3217,
+                10.5693,
+                11.4633,
+                10.2576
+              ],
+              "peak_rss_bytes": 10567680,
+              "compile_s": 0.1614,
+              "compiler_peak_rss_bytes": 111919104,
+              "binary_bytes": 454136,
+              "codegen": {
+                "text_instructions": 55658,
+                "simd_instructions": 2836,
+                "load_store_instructions": 14535
+              },
+              "memory": {
+                "alloc_calls": 64,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 8921557,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 81,
+                "copied_bytes": 2686,
+                "allocation_events": 64,
+                "allocation_bytes_total": 8921557,
+                "allocation_events_per_s": 5583.1,
+                "copy_bytes_total": 2686,
+                "copy_bytes_per_s": 234314.0
+              },
+              "work_units": 562500,
+              "throughput_per_s": 49069853.66
+            },
+            "c": {
+              "n": 250000,
+              "output": "207135\n8649887133",
+              "median_ms": 11.2294,
+              "min_ms": 10.1178,
+              "max_ms": 14.1376,
+              "median_cpu_ms": 9.384,
+              "cpu_percent": 85.1,
+              "runs_ms": [
+                14.1376,
+                12.6451,
+                10.1178,
+                10.22,
+                11.2294
+              ],
+              "peak_rss_bytes": 13991936,
+              "compile_s": 0.0557,
+              "compiler_peak_rss_bytes": 49283072,
+              "binary_bytes": 33576,
+              "codegen": {
+                "text_instructions": 164,
+                "simd_instructions": 0,
+                "load_store_instructions": 21
+              },
+              "memory": {
+                "alloc_calls": 59,
+                "realloc_calls": 0,
+                "free_calls": 15,
+                "memalign_calls": 4,
+                "alloc_bytes": 12606122,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 84,
+                "copied_bytes": 2612,
+                "allocation_events": 59,
+                "allocation_bytes_total": 12606122,
+                "allocation_events_per_s": 5254.1,
+                "copy_bytes_total": 2612,
+                "copy_bytes_per_s": 232603.3
+              },
+              "work_units": 562500,
+              "throughput_per_s": 50091647.68
+            },
+            "cpp": {
+              "n": 250000,
+              "output": "207135\n8649887133",
+              "median_ms": 18.066,
+              "min_ms": 16.4877,
+              "max_ms": 22.6428,
+              "median_cpu_ms": 16.28,
+              "cpu_percent": 90.1,
+              "runs_ms": [
+                22.6428,
+                19.3295,
+                18.066,
+                16.7232,
+                16.4877
+              ],
+              "peak_rss_bytes": 12550144,
+              "compile_s": 0.2048,
+              "compiler_peak_rss_bytes": 87638016,
+              "binary_bytes": 35672,
+              "codegen": {
+                "text_instructions": 631,
+                "simd_instructions": 2,
+                "load_store_instructions": 158
+              },
+              "memory": {
+                "alloc_calls": 221254,
+                "realloc_calls": 0,
+                "free_calls": 221210,
+                "memalign_calls": 4,
+                "alloc_bytes": 11101532,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 79,
+                "copied_bytes": 2584,
+                "allocation_events": 221254,
+                "allocation_bytes_total": 11101532,
+                "allocation_events_per_s": 12246983.3,
+                "copy_bytes_total": 2584,
+                "copy_bytes_per_s": 143031.1
+              },
+              "work_units": 562500,
+              "throughput_per_s": 31135835.27
+            }
+          }
+        },
+        "large": {
+          "n": 1000000,
+          "expected_output": "474780\n37978471540",
+          "languages": {
+            "flux": {
+              "n": 1000000,
+              "output": "474780\n37978471540",
+              "median_ms": 54.5915,
+              "min_ms": 46.9601,
+              "max_ms": 57.2021,
+              "median_cpu_ms": 52.359,
+              "cpu_percent": 95.9,
+              "runs_ms": [
+                55.9399,
+                57.2021,
+                54.5915,
+                51.6047,
+                46.9601
+              ],
+              "peak_rss_bytes": 51740672,
+              "compile_s": 0.0481,
+              "compiler_peak_rss_bytes": 42319872,
+              "binary_bytes": 34648,
+              "codegen": {
+                "text_instructions": 587,
+                "simd_instructions": 5,
+                "load_store_instructions": 142
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 50354972,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 74,
+                "copied_bytes": 2559,
+                "allocation_events": 60,
+                "allocation_bytes_total": 50354972,
+                "allocation_events_per_s": 1099.1,
+                "copy_bytes_total": 2559,
+                "copy_bytes_per_s": 46875.4
+              },
+              "work_units": 2250000,
+              "throughput_per_s": 41215175.79
+            },
+            "rust": {
+              "n": 1000000,
+              "output": "474780\n37978471540",
+              "median_ms": 67.0472,
+              "min_ms": 65.9773,
+              "max_ms": 69.7633,
+              "median_cpu_ms": 64.429,
+              "cpu_percent": 96.1,
+              "runs_ms": [
+                65.9773,
+                67.0869,
+                66.4702,
+                69.7633,
+                67.0472
+              ],
+              "peak_rss_bytes": 37289984,
+              "compile_s": 0.1546,
+              "compiler_peak_rss_bytes": 111869952,
+              "binary_bytes": 454136,
+              "codegen": {
+                "text_instructions": 55658,
+                "simd_instructions": 2836,
+                "load_store_instructions": 14535
+              },
+              "memory": {
+                "alloc_calls": 64,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 35660240,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 82,
+                "copied_bytes": 2689,
+                "allocation_events": 64,
+                "allocation_bytes_total": 35660240,
+                "allocation_events_per_s": 954.6,
+                "copy_bytes_total": 2689,
+                "copy_bytes_per_s": 40106.1
+              },
+              "work_units": 2250000,
+              "throughput_per_s": 33558444.37
+            },
+            "c": {
+              "n": 1000000,
+              "output": "474780\n37978471540",
+              "median_ms": 36.3177,
+              "min_ms": 34.4032,
+              "max_ms": 36.6539,
+              "median_cpu_ms": 33.883,
+              "cpu_percent": 92.7,
+              "runs_ms": [
+                36.6141,
+                36.3177,
+                35.0437,
+                34.4032,
+                36.6539
+              ],
+              "peak_rss_bytes": 51740672,
+              "compile_s": 0.0565,
+              "compiler_peak_rss_bytes": 49233920,
+              "binary_bytes": 33576,
+              "codegen": {
+                "text_instructions": 165,
+                "simd_instructions": 0,
+                "load_store_instructions": 21
+              },
+              "memory": {
+                "alloc_calls": 59,
+                "realloc_calls": 0,
+                "free_calls": 15,
+                "memalign_calls": 4,
+                "alloc_bytes": 50354853,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 74,
+                "copied_bytes": 2527,
+                "allocation_events": 59,
+                "allocation_bytes_total": 50354853,
+                "allocation_events_per_s": 1624.5,
+                "copy_bytes_total": 2527,
+                "copy_bytes_per_s": 69580.3
+              },
+              "work_units": 2250000,
+              "throughput_per_s": 61953177.17
+            },
+            "cpp": {
+              "n": 1000000,
+              "output": "474780\n37978471540",
+              "median_ms": 64.5682,
+              "min_ms": 63.9964,
+              "max_ms": 65.7042,
+              "median_cpu_ms": 62.128,
+              "cpu_percent": 96.2,
+              "runs_ms": [
+                64.0739,
+                64.5682,
+                63.9964,
+                65.409,
+                65.7042
+              ],
+              "peak_rss_bytes": 37765120,
+              "compile_s": 0.2199,
+              "compiler_peak_rss_bytes": 87654400,
+              "binary_bytes": 35672,
+              "codegen": {
+                "text_instructions": 630,
+                "simd_instructions": 2,
+                "load_store_instructions": 158
+              },
+              "memory": {
+                "alloc_calls": 632750,
+                "realloc_calls": 0,
+                "free_calls": 632706,
+                "memalign_calls": 4,
+                "alloc_bytes": 36269351,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 79,
+                "copied_bytes": 2579,
+                "allocation_events": 632750,
+                "allocation_bytes_total": 36269351,
+                "allocation_events_per_s": 9799720.7,
+                "copy_bytes_total": 2579,
+                "copy_bytes_per_s": 39942.3
+              },
+              "work_units": 2250000,
+              "throughput_per_s": 34846892.9
+            }
+          }
+        }
+      }
+    },
+    "sort_i64": {
+      "description": "stable sort of pseudo-random i64 values",
+      "unit": "elements",
+      "sizes": {
+        "small": {
+          "n": 50000,
+          "expected_output": "9\n1048543\n1643437967",
+          "languages": {
+            "flux": {
+              "n": 50000,
+              "output": "9\n1048543\n1643437967",
+              "median_ms": 4.1043,
+              "min_ms": 3.3582,
+              "max_ms": 7.0548,
+              "median_cpu_ms": 2.474,
+              "cpu_percent": 60.6,
+              "runs_ms": [
+                7.0548,
+                4.42,
+                3.5253,
+                3.3582,
+                4.1043
+              ],
+              "peak_rss_bytes": 2260992,
+              "compile_s": 0.0479,
+              "compiler_peak_rss_bytes": 42352640,
+              "binary_bytes": 52232,
+              "codegen": {
+                "text_instructions": 4134,
+                "simd_instructions": 113,
+                "load_store_instructions": 1045
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 823193,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 75,
+                "copied_bytes": 2530,
+                "allocation_events": 60,
+                "allocation_bytes_total": 823193,
+                "allocation_events_per_s": 14619.0,
+                "copy_bytes_total": 2530,
+                "copy_bytes_per_s": 616434.2
+              },
+              "work_units": 50000,
+              "throughput_per_s": 12182493.76
+            },
+            "rust": {
+              "n": 50000,
+              "output": "9\n1048543\n1643437967",
+              "median_ms": 5.219,
+              "min_ms": 3.9118,
+              "max_ms": 7.5778,
+              "median_cpu_ms": 3.709,
+              "cpu_percent": 67.8,
+              "runs_ms": [
+                7.5778,
+                6.1157,
+                5.0144,
+                3.9118,
+                5.219
+              ],
+              "peak_rss_bytes": 2457600,
+              "compile_s": 0.193,
+              "compiler_peak_rss_bytes": 109150208,
+              "binary_bytes": 454360,
+              "codegen": {
+                "text_instructions": 56026,
+                "simd_instructions": 2839,
+                "load_store_instructions": 14720
+              },
+              "memory": {
+                "alloc_calls": 65,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 808597,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 2693,
+                "copied_bytes": 2314349,
+                "allocation_events": 65,
+                "allocation_bytes_total": 808597,
+                "allocation_events_per_s": 12454.6,
+                "copy_bytes_total": 2314349,
+                "copy_bytes_per_s": 443450397.6
+              },
+              "work_units": 50000,
+              "throughput_per_s": 9580456.48
+            },
+            "c": {
+              "n": 50000,
+              "output": "9\n1048543\n1643437967",
+              "median_ms": 6.0751,
+              "min_ms": 5.0742,
+              "max_ms": 8.3341,
+              "median_cpu_ms": 4.61,
+              "cpu_percent": 74.8,
+              "runs_ms": [
+                8.3341,
+                6.3726,
+                6.0481,
+                6.0751,
+                5.0742
+              ],
+              "peak_rss_bytes": 2244608,
+              "compile_s": 0.0562,
+              "compiler_peak_rss_bytes": 49152000,
+              "binary_bytes": 33560,
+              "codegen": {
+                "text_instructions": 165,
+                "simd_instructions": 19,
+                "load_store_instructions": 29
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 823178,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 50102,
+                "copied_bytes": 6936779,
+                "allocation_events": 60,
+                "allocation_bytes_total": 823178,
+                "allocation_events_per_s": 9876.4,
+                "copy_bytes_total": 6936779,
+                "copy_bytes_per_s": 1141841025.1
+              },
+              "work_units": 50000,
+              "throughput_per_s": 8230340.23
+            },
+            "cpp": {
+              "n": 50000,
+              "output": "9\n1048543\n1643437967",
+              "median_ms": 4.753,
+              "min_ms": 3.5208,
+              "max_ms": 6.699,
+              "median_cpu_ms": 3.184,
+              "cpu_percent": 62.8,
+              "runs_ms": [
+                6.699,
+                4.753,
+                5.4268,
+                4.2101,
+                3.5208
+              ],
+              "peak_rss_bytes": 2260992,
+              "compile_s": 0.3484,
+              "compiler_peak_rss_bytes": 107085824,
+              "binary_bytes": 36472,
+              "codegen": {
+                "text_instructions": 1402,
+                "simd_instructions": 66,
+                "load_store_instructions": 337
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 823188,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 84,
+                "copied_bytes": 402543,
+                "allocation_events": 60,
+                "allocation_bytes_total": 823188,
+                "allocation_events_per_s": 12623.6,
+                "copy_bytes_total": 402543,
+                "copy_bytes_per_s": 84692404.8
+              },
+              "work_units": 50000,
+              "throughput_per_s": 10519671.79
+            }
+          }
+        },
+        "medium": {
+          "n": 200000,
+          "expected_output": "8\n1048571\n6569195633",
+          "languages": {
+            "flux": {
+              "n": 200000,
+              "output": "8\n1048571\n6569195633",
+              "median_ms": 4.6738,
+              "min_ms": 4.4289,
+              "max_ms": 6.9481,
+              "median_cpu_ms": 3.363,
+              "cpu_percent": 66.7,
+              "runs_ms": [
+                6.9481,
+                5.6508,
+                4.4289,
+                4.6593,
+                4.6738
+              ],
+              "peak_rss_bytes": 4653056,
+              "compile_s": 0.0489,
+              "compiler_peak_rss_bytes": 42516480,
+              "binary_bytes": 52232,
+              "codegen": {
+                "text_instructions": 4139,
+                "simd_instructions": 113,
+                "load_store_instructions": 1047
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 3223198,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 85,
+                "copied_bytes": 2616,
+                "allocation_events": 60,
+                "allocation_bytes_total": 3223198,
+                "allocation_events_per_s": 12837.7,
+                "copy_bytes_total": 2616,
+                "copy_bytes_per_s": 559721.9
+              },
+              "work_units": 200000,
+              "throughput_per_s": 42792190.43
+            },
+            "rust": {
+              "n": 200000,
+              "output": "8\n1048571\n6569195633",
+              "median_ms": 8.0757,
+              "min_ms": 6.6113,
+              "max_ms": 10.8905,
+              "median_cpu_ms": 6.267,
+              "cpu_percent": 78.3,
+              "runs_ms": [
+                10.8905,
+                8.0757,
+                8.1293,
+                6.6405,
+                6.6113
+              ],
+              "peak_rss_bytes": 4866048,
+              "compile_s": 0.1572,
+              "compiler_peak_rss_bytes": 109199360,
+              "binary_bytes": 454360,
+              "codegen": {
+                "text_instructions": 56026,
+                "simd_instructions": 2839,
+                "load_store_instructions": 14720
+              },
+              "memory": {
+                "alloc_calls": 65,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 3208602,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 10471,
+                "copied_bytes": 10919579,
+                "allocation_events": 65,
+                "allocation_bytes_total": 3208602,
+                "allocation_events_per_s": 8048.9,
+                "copy_bytes_total": 10919579,
+                "copy_bytes_per_s": 1352158323.5
+              },
+              "work_units": 200000,
+              "throughput_per_s": 24765759.26
+            },
+            "c": {
+              "n": 200000,
+              "output": "8\n1048571\n6569195633",
+              "median_ms": 11.4083,
+              "min_ms": 10.5703,
+              "max_ms": 12.9234,
+              "median_cpu_ms": 10.026,
+              "cpu_percent": 87.9,
+              "runs_ms": [
+                12.9234,
+                11.797,
+                11.3899,
+                11.4083,
+                10.5703
+              ],
+              "peak_rss_bytes": 4636672,
+              "compile_s": 0.0565,
+              "compiler_peak_rss_bytes": 49233920,
+              "binary_bytes": 33560,
+              "codegen": {
+                "text_instructions": 161,
+                "simd_instructions": 19,
+                "load_store_instructions": 29
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 3223183,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 200102,
+                "copied_bytes": 30937393,
+                "allocation_events": 60,
+                "allocation_bytes_total": 3223183,
+                "allocation_events_per_s": 5259.3,
+                "copy_bytes_total": 30937393,
+                "copy_bytes_per_s": 2711833901.2
+              },
+              "work_units": 200000,
+              "throughput_per_s": 17531108.07
+            },
+            "cpp": {
+              "n": 200000,
+              "output": "8\n1048571\n6569195633",
+              "median_ms": 7.1643,
+              "min_ms": 6.1248,
+              "max_ms": 9.6588,
+              "median_cpu_ms": 5.64,
+              "cpu_percent": 77.0,
+              "runs_ms": [
+                9.6588,
+                8.6575,
+                6.7477,
+                7.1643,
+                6.1248
+              ],
+              "peak_rss_bytes": 4636672,
+              "compile_s": 0.3151,
+              "compiler_peak_rss_bytes": 107495424,
+              "binary_bytes": 36472,
+              "codegen": {
+                "text_instructions": 1406,
+                "simd_instructions": 66,
+                "load_store_instructions": 339
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 3223193,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 98,
+                "copied_bytes": 1602565,
+                "allocation_events": 60,
+                "allocation_bytes_total": 3223193,
+                "allocation_events_per_s": 8374.9,
+                "copy_bytes_total": 1602565,
+                "copy_bytes_per_s": 223687870.9
+              },
+              "work_units": 200000,
+              "throughput_per_s": 27916230.65
+            }
+          }
+        },
+        "large": {
+          "n": 1000000,
+          "expected_output": "3\n1048574\n32780196534",
+          "languages": {
+            "flux": {
+              "n": 1000000,
+              "output": "3\n1048574\n32780196534",
+              "median_ms": 6.7458,
+              "min_ms": 6.1557,
+              "max_ms": 7.9833,
+              "median_cpu_ms": 5.361,
+              "cpu_percent": 78.6,
+              "runs_ms": [
+                7.9833,
+                6.7458,
+                6.1557,
+                7.3728,
+                6.6299
+              ],
+              "peak_rss_bytes": 17448960,
+              "compile_s": 0.0477,
+              "compiler_peak_rss_bytes": 42303488,
+              "binary_bytes": 52232,
+              "codegen": {
+                "text_instructions": 4139,
+                "simd_instructions": 113,
+                "load_store_instructions": 1047
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 16023193,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 74,
+                "copied_bytes": 2523,
+                "allocation_events": 60,
+                "allocation_bytes_total": 16023193,
+                "allocation_events_per_s": 8894.4,
+                "copy_bytes_total": 2523,
+                "copy_bytes_per_s": 374011.0
+              },
+              "work_units": 1000000,
+              "throughput_per_s": 148240584.39
+            },
+            "rust": {
+              "n": 1000000,
+              "output": "3\n1048574\n32780196534",
+              "median_ms": 19.5536,
+              "min_ms": 18.4078,
+              "max_ms": 24.3499,
+              "median_cpu_ms": 17.528,
+              "cpu_percent": 89.6,
+              "runs_ms": [
+                24.3499,
+                20.8725,
+                18.5071,
+                19.5536,
+                18.4078
+              ],
+              "peak_rss_bytes": 17661952,
+              "compile_s": 0.155,
+              "compiler_peak_rss_bytes": 109166592,
+              "binary_bytes": 454360,
+              "codegen": {
+                "text_instructions": 56026,
+                "simd_instructions": 2839,
+                "load_store_instructions": 14720
+              },
+              "memory": {
+                "alloc_calls": 65,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 16008597,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 52326,
+                "copied_bytes": 64159686,
+                "allocation_events": 65,
+                "allocation_bytes_total": 16008597,
+                "allocation_events_per_s": 3324.2,
+                "copy_bytes_total": 64159686,
+                "copy_bytes_per_s": 3281216961.0
+              },
+              "work_units": 1000000,
+              "throughput_per_s": 51141412.4
+            },
+            "c": {
+              "n": 1000000,
+              "output": "3\n1048574\n32780196534",
+              "median_ms": 54.3946,
+              "min_ms": 50.3404,
+              "max_ms": 55.3423,
+              "median_cpu_ms": 52.584,
+              "cpu_percent": 96.6,
+              "runs_ms": [
+                54.7984,
+                54.3946,
+                55.3423,
+                52.4685,
+                50.3404
+              ],
+              "peak_rss_bytes": 17448960,
+              "compile_s": 0.0523,
+              "compiler_peak_rss_bytes": 49217536,
+              "binary_bytes": 33560,
+              "codegen": {
+                "text_instructions": 162,
+                "simd_instructions": 19,
+                "load_store_instructions": 29
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 16023178,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 1000112,
+                "copied_bytes": 170278268,
+                "allocation_events": 60,
+                "allocation_bytes_total": 16023178,
+                "allocation_events_per_s": 1103.1,
+                "copy_bytes_total": 170278268,
+                "copy_bytes_per_s": 3130426882.2
+              },
+              "work_units": 1000000,
+              "throughput_per_s": 18384183.25
+            },
+            "cpp": {
+              "n": 1000000,
+              "output": "3\n1048574\n32780196534",
+              "median_ms": 21.5033,
+              "min_ms": 20.7889,
+              "max_ms": 26.0779,
+              "median_cpu_ms": 19.407,
+              "cpu_percent": 91.9,
+              "runs_ms": [
+                26.0779,
+                22.0781,
+                21.5033,
+                20.7889,
+                21.3101
+              ],
+              "peak_rss_bytes": 17448960,
+              "compile_s": 0.3063,
+              "compiler_peak_rss_bytes": 107003904,
+              "binary_bytes": 36472,
+              "codegen": {
+                "text_instructions": 1406,
+                "simd_instructions": 66,
+                "load_store_instructions": 339
+              },
+              "memory": {
+                "alloc_calls": 60,
+                "realloc_calls": 0,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 16023188,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 148,
+                "copied_bytes": 8002576,
+                "allocation_events": 60,
+                "allocation_bytes_total": 16023188,
+                "allocation_events_per_s": 2790.3,
+                "copy_bytes_total": 8002576,
+                "copy_bytes_per_s": 372156581.0
+              },
+              "work_units": 1000000,
+              "throughput_per_s": 46504598.14
+            }
+          }
+        }
+      }
+    },
+    "deque_i64": {
+      "description": "ring deque push_back/push_front/pop_front/pop_back",
+      "unit": "operations",
+      "sizes": {
+        "small": {
+          "n": 100000,
+          "expected_output": "0\n4912879877",
+          "languages": {
+            "flux": {
+              "n": 100000,
+              "output": "0\n4912879877",
+              "median_ms": 3.5378,
+              "min_ms": 3.1429,
+              "max_ms": 6.1778,
+              "median_cpu_ms": 2.286,
+              "cpu_percent": 61.4,
+              "runs_ms": [
+                6.1778,
+                4.0479,
+                3.4895,
+                3.1429,
+                3.5378
+              ],
+              "peak_rss_bytes": 2293760,
+              "compile_s": 0.0521,
+              "compiler_peak_rss_bytes": 42221568,
+              "binary_bytes": 34600,
+              "codegen": {
+                "text_instructions": 361,
+                "simd_instructions": 0,
+                "load_store_instructions": 67
+              },
+              "memory": {
+                "alloc_calls": 59,
+                "realloc_calls": 11,
+                "free_calls": 15,
+                "memalign_calls": 4,
+                "alloc_bytes": 23714,
+                "realloc_bytes": 2096128,
+                "realloc_moved_bytes": 65024,
+                "memcpy_calls": 0,
+                "memmove_calls": 83,
+                "copied_bytes": 67573,
+                "allocation_events": 70,
+                "allocation_bytes_total": 2119842,
+                "allocation_events_per_s": 19786.4,
+                "copy_bytes_total": 67573,
+                "copy_bytes_per_s": 19100331.5
+              },
+              "work_units": 300000,
+              "throughput_per_s": 84798654.08
+            },
+            "rust": {
+              "n": 100000,
+              "output": "0\n4912879877",
+              "median_ms": 5.0284,
+              "min_ms": 4.2227,
+              "max_ms": 6.408,
+              "median_cpu_ms": 3.363,
+              "cpu_percent": 65.4,
+              "runs_ms": [
+                6.408,
+                5.0284,
+                4.6023,
+                4.2227,
+                5.4801
+              ],
+              "peak_rss_bytes": 2490368,
+              "compile_s": 0.1123,
+              "compiler_peak_rss_bytes": 103301120,
+              "binary_bytes": 436824,
+              "codegen": {
+                "text_instructions": 54922,
+                "simd_instructions": 2796,
+                "load_store_instructions": 14489
+              },
+              "memory": {
+                "alloc_calls": 64,
+                "realloc_calls": 11,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 9118,
+                "realloc_bytes": 2096128,
+                "realloc_moved_bytes": 65024,
+                "memcpy_calls": 0,
+                "memmove_calls": 87,
+                "copied_bytes": 67639,
+                "allocation_events": 75,
+                "allocation_bytes_total": 2105246,
+                "allocation_events_per_s": 14915.2,
+                "copy_bytes_total": 67639,
+                "copy_bytes_per_s": 13451350.6
+              },
+              "work_units": 300000,
+              "throughput_per_s": 59660923.11
+            },
+            "c": {
+              "n": 100000,
+              "output": "0\n4912879877",
+              "median_ms": 4.469,
+              "min_ms": 4.0853,
+              "max_ms": 5.4487,
+              "median_cpu_ms": 2.842,
+              "cpu_percent": 63.4,
+              "runs_ms": [
+                5.4487,
+                4.469,
+                4.2241,
+                4.0853,
+                5.0968
+              ],
+              "peak_rss_bytes": 3260416,
+              "compile_s": 0.0614,
+              "compiler_peak_rss_bytes": 49496064,
+              "binary_bytes": 33672,
+              "codegen": {
+                "text_instructions": 252,
+                "simd_instructions": 0,
+                "load_store_instructions": 45
+              },
+              "memory": {
+                "alloc_calls": 70,
+                "realloc_calls": 0,
+                "free_calls": 26,
+                "memalign_calls": 4,
+                "alloc_bytes": 2119827,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 84,
+                "copied_bytes": 2581,
+                "allocation_events": 70,
+                "allocation_bytes_total": 2119827,
+                "allocation_events_per_s": 15663.3,
+                "copy_bytes_total": 2581,
+                "copy_bytes_per_s": 577528.8
+              },
+              "work_units": 300000,
+              "throughput_per_s": 67128495.8
+            },
+            "cpp": {
+              "n": 100000,
+              "output": "0\n4912879877",
+              "median_ms": 3.3791,
+              "min_ms": 2.668,
+              "max_ms": 3.7535,
+              "median_cpu_ms": 2.085,
+              "cpu_percent": 61.5,
+              "runs_ms": [
+                3.7535,
+                3.1229,
+                3.6626,
+                3.3791,
+                2.668
+              ],
+              "peak_rss_bytes": 2605056,
+              "compile_s": 0.3085,
+              "compiler_peak_rss_bytes": 105938944,
+              "binary_bytes": 34872,
+              "codegen": {
+                "text_instructions": 895,
+                "simd_instructions": 21,
+                "load_store_instructions": 235
+              },
+              "memory": {
+                "alloc_calls": 359,
+                "realloc_calls": 0,
+                "free_calls": 315,
+                "memalign_calls": 4,
+                "alloc_bytes": 1223317,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 80,
+                "copied_bytes": 2561,
+                "allocation_events": 359,
+                "allocation_bytes_total": 1223317,
+                "allocation_events_per_s": 106241.8,
+                "copy_bytes_total": 2561,
+                "copy_bytes_per_s": 757897.7
+              },
+              "work_units": 300000,
+              "throughput_per_s": 88781456.75
+            }
+          }
+        },
+        "medium": {
+          "n": 1000000,
+          "expected_output": "0\n49174293979",
+          "languages": {
+            "flux": {
+              "n": 1000000,
+              "output": "0\n49174293979",
+              "median_ms": 7.6067,
+              "min_ms": 6.2725,
+              "max_ms": 8.482,
+              "median_cpu_ms": 5.846,
+              "cpu_percent": 77.2,
+              "runs_ms": [
+                8.482,
+                7.7795,
+                7.6067,
+                6.2725,
+                6.6055
+              ],
+              "peak_rss_bytes": 11599872,
+              "compile_s": 0.052,
+              "compiler_peak_rss_bytes": 42303488,
+              "binary_bytes": 34600,
+              "codegen": {
+                "text_instructions": 365,
+                "simd_instructions": 0,
+                "load_store_instructions": 67
+              },
+              "memory": {
+                "alloc_calls": 59,
+                "realloc_calls": 14,
+                "free_calls": 15,
+                "memalign_calls": 4,
+                "alloc_bytes": 23719,
+                "realloc_bytes": 16776192,
+                "realloc_moved_bytes": 2162176,
+                "memcpy_calls": 0,
+                "memmove_calls": 82,
+                "copied_bytes": 2164716,
+                "allocation_events": 73,
+                "allocation_bytes_total": 16799911,
+                "allocation_events_per_s": 9596.8,
+                "copy_bytes_total": 2164716,
+                "copy_bytes_per_s": 284579873.4
+              },
+              "work_units": 3000000,
+              "throughput_per_s": 394388742.15
+            },
+            "rust": {
+              "n": 1000000,
+              "output": "0\n49174293979",
+              "median_ms": 9.2485,
+              "min_ms": 7.7051,
+              "max_ms": 12.8658,
+              "median_cpu_ms": 7.39,
+              "cpu_percent": 80.7,
+              "runs_ms": [
+                12.8658,
+                9.8255,
+                9.2485,
+                8.4204,
+                7.7051
+              ],
+              "peak_rss_bytes": 11796480,
+              "compile_s": 0.1005,
+              "compiler_peak_rss_bytes": 103219200,
+              "binary_bytes": 436824,
+              "codegen": {
+                "text_instructions": 54938,
+                "simd_instructions": 2796,
+                "load_store_instructions": 14489
+              },
+              "memory": {
+                "alloc_calls": 64,
+                "realloc_calls": 14,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 9123,
+                "realloc_bytes": 16776192,
+                "realloc_moved_bytes": 2162176,
+                "memcpy_calls": 0,
+                "memmove_calls": 87,
+                "copied_bytes": 2164790,
+                "allocation_events": 78,
+                "allocation_bytes_total": 16785315,
+                "allocation_events_per_s": 8433.8,
+                "copy_bytes_total": 2164790,
+                "copy_bytes_per_s": 234070371.5
+              },
+              "work_units": 3000000,
+              "throughput_per_s": 324378399.08
+            },
+            "c": {
+              "n": 1000000,
+              "output": "0\n49174293979",
+              "median_ms": 9.1281,
+              "min_ms": 6.7307,
+              "max_ms": 11.8721,
+              "median_cpu_ms": 7.053,
+              "cpu_percent": 77.3,
+              "runs_ms": [
+                11.8721,
+                9.5574,
+                9.1281,
+                7.1508,
+                6.7307
+              ],
+              "peak_rss_bytes": 17858560,
+              "compile_s": 0.0643,
+              "compiler_peak_rss_bytes": 49430528,
+              "binary_bytes": 33672,
+              "codegen": {
+                "text_instructions": 255,
+                "simd_instructions": 0,
+                "load_store_instructions": 45
+              },
+              "memory": {
+                "alloc_calls": 73,
+                "realloc_calls": 0,
+                "free_calls": 29,
+                "memalign_calls": 4,
+                "alloc_bytes": 16799896,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 79,
+                "copied_bytes": 2548,
+                "allocation_events": 73,
+                "allocation_bytes_total": 16799896,
+                "allocation_events_per_s": 7997.3,
+                "copy_bytes_total": 2548,
+                "copy_bytes_per_s": 279138.6
+              },
+              "work_units": 3000000,
+              "throughput_per_s": 328656082.55
+            },
+            "cpp": {
+              "n": 1000000,
+              "output": "0\n49174293979",
+              "median_ms": 8.922,
+              "min_ms": 8.2935,
+              "max_ms": 12.2783,
+              "median_cpu_ms": 7.341,
+              "cpu_percent": 81.7,
+              "runs_ms": [
+                12.2783,
+                10.7227,
+                8.914,
+                8.922,
+                8.2935
+              ],
+              "peak_rss_bytes": 13467648,
+              "compile_s": 0.2976,
+              "compiler_peak_rss_bytes": 106168320,
+              "binary_bytes": 34872,
+              "codegen": {
+                "text_instructions": 900,
+                "simd_instructions": 21,
+                "load_store_instructions": 237
+              },
+              "memory": {
+                "alloc_calls": 2999,
+                "realloc_calls": 0,
+                "free_calls": 2955,
+                "memalign_calls": 4,
+                "alloc_bytes": 12053146,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 79,
+                "copied_bytes": 2560,
+                "allocation_events": 2999,
+                "allocation_bytes_total": 12053146,
+                "allocation_events_per_s": 336136.9,
+                "copy_bytes_total": 2560,
+                "copy_bytes_per_s": 286932.5
+              },
+              "work_units": 3000000,
+              "throughput_per_s": 336249023.34
+            }
+          }
+        },
+        "large": {
+          "n": 4000000,
+          "expected_output": "0\n196607312393",
+          "languages": {
+            "flux": {
+              "n": 4000000,
+              "output": "0\n196607312393",
+              "median_ms": 13.725,
+              "min_ms": 13.2924,
+              "max_ms": 15.8445,
+              "median_cpu_ms": 11.937,
+              "cpu_percent": 86.9,
+              "runs_ms": [
+                15.8445,
+                14.2075,
+                13.725,
+                13.3615,
+                13.2924
+              ],
+              "peak_rss_bytes": 35602432,
+              "compile_s": 0.0511,
+              "compiler_peak_rss_bytes": 42090496,
+              "binary_bytes": 34600,
+              "codegen": {
+                "text_instructions": 365,
+                "simd_instructions": 0,
+                "load_store_instructions": 67
+              },
+              "memory": {
+                "alloc_calls": 59,
+                "realloc_calls": 16,
+                "free_calls": 15,
+                "memalign_calls": 4,
+                "alloc_bytes": 23714,
+                "realloc_bytes": 67107840,
+                "realloc_moved_bytes": 2162176,
+                "memcpy_calls": 0,
+                "memmove_calls": 83,
+                "copied_bytes": 2164719,
+                "allocation_events": 75,
+                "allocation_bytes_total": 67131554,
+                "allocation_events_per_s": 5464.5,
+                "copy_bytes_total": 2164719,
+                "copy_bytes_per_s": 157720874.3
+              },
+              "work_units": 12000000,
+              "throughput_per_s": 874316939.89
+            },
+            "rust": {
+              "n": 4000000,
+              "output": "0\n196607312393",
+              "median_ms": 20.1421,
+              "min_ms": 19.6442,
+              "max_ms": 24.3902,
+              "median_cpu_ms": 18.13,
+              "cpu_percent": 90.5,
+              "runs_ms": [
+                24.3902,
+                21.0103,
+                20.1421,
+                19.6442,
+                19.7614
+              ],
+              "peak_rss_bytes": 35815424,
+              "compile_s": 0.0996,
+              "compiler_peak_rss_bytes": 103251968,
+              "binary_bytes": 436824,
+              "codegen": {
+                "text_instructions": 54938,
+                "simd_instructions": 2796,
+                "load_store_instructions": 14489
+              },
+              "memory": {
+                "alloc_calls": 64,
+                "realloc_calls": 16,
+                "free_calls": 16,
+                "memalign_calls": 4,
+                "alloc_bytes": 9118,
+                "realloc_bytes": 67107840,
+                "realloc_moved_bytes": 2162176,
+                "memcpy_calls": 0,
+                "memmove_calls": 90,
+                "copied_bytes": 2164809,
+                "allocation_events": 80,
+                "allocation_bytes_total": 67116958,
+                "allocation_events_per_s": 3971.8,
+                "copy_bytes_total": 2164809,
+                "copy_bytes_per_s": 107476693.7
+              },
+              "work_units": 12000000,
+              "throughput_per_s": 595766335.48
+            },
+            "c": {
+              "n": 4000000,
+              "output": "0\n196607312393",
+              "median_ms": 17.8653,
+              "min_ms": 17.163,
+              "max_ms": 22.4591,
+              "median_cpu_ms": 15.538,
+              "cpu_percent": 87.0,
+              "runs_ms": [
+                22.4591,
+                18.8831,
+                17.8653,
+                17.2019,
+                17.163
+              ],
+              "peak_rss_bytes": 67043328,
+              "compile_s": 0.0621,
+              "compiler_peak_rss_bytes": 49528832,
+              "binary_bytes": 33672,
+              "codegen": {
+                "text_instructions": 255,
+                "simd_instructions": 0,
+                "load_store_instructions": 45
+              },
+              "memory": {
+                "alloc_calls": 75,
+                "realloc_calls": 0,
+                "free_calls": 31,
+                "memalign_calls": 4,
+                "alloc_bytes": 67131539,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 74,
+                "copied_bytes": 2503,
+                "allocation_events": 75,
+                "allocation_bytes_total": 67131539,
+                "allocation_events_per_s": 4198.1,
+                "copy_bytes_total": 2503,
+                "copy_bytes_per_s": 140103.7
+              },
+              "work_units": 12000000,
+              "throughput_per_s": 671691929.84
+            },
+            "cpp": {
+              "n": 4000000,
+              "output": "0\n196607312393",
+              "median_ms": 23.1408,
+              "min_ms": 21.9371,
+              "max_ms": 26.7667,
+              "median_cpu_ms": 21.21,
+              "cpu_percent": 91.5,
+              "runs_ms": [
+                26.7667,
+                23.1408,
+                21.9371,
+                23.6702,
+                22.7468
+              ],
+              "peak_rss_bytes": 33751040,
+              "compile_s": 0.2869,
+              "compiler_peak_rss_bytes": 106217472,
+              "binary_bytes": 34872,
+              "codegen": {
+                "text_instructions": 900,
+                "simd_instructions": 21,
+                "load_store_instructions": 237
+              },
+              "memory": {
+                "alloc_calls": 11790,
+                "realloc_calls": 0,
+                "free_calls": 11746,
+                "memalign_calls": 4,
+                "alloc_bytes": 48151189,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 77,
+                "copied_bytes": 2539,
+                "allocation_events": 11790,
+                "allocation_bytes_total": 48151189,
+                "allocation_events_per_s": 509490.8,
+                "copy_bytes_total": 2539,
+                "copy_bytes_per_s": 109719.9
+              },
+              "work_units": 12000000,
+              "throughput_per_s": 518565733.61
+            }
+          }
+        }
+      }
+    },
+    "bytes_rle": {
+      "description": "Bytes build, RLE encode, RLE decode and CRC32",
+      "unit": "input bytes",
+      "sizes": {
+        "small": {
+          "n": 100000,
+          "expected_output": "100000\n1540\n100000\n2812629868",
+          "languages": {
+            "flux": {
+              "n": 100000,
+              "output": "100000\n1540\n100000\n2812629868",
+              "median_ms": 5.4295,
+              "min_ms": 4.1632,
+              "max_ms": 8.1061,
+              "median_cpu_ms": 3.689,
+              "cpu_percent": 68.4,
+              "runs_ms": [
+                8.1061,
+                6.1298,
+                5.3958,
+                5.4295,
+                4.1632
+              ],
+              "peak_rss_bytes": 1654784,
+              "compile_s": 0.0438,
+              "compiler_peak_rss_bytes": 42172416,
+              "binary_bytes": 34792,
+              "codegen": {
+                "text_instructions": 459,
+                "simd_instructions": 14,
+                "load_store_instructions": 133
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 224742,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 82,
+                "copied_bytes": 2596,
+                "allocation_events": 61,
+                "allocation_bytes_total": 224742,
+                "allocation_events_per_s": 11235.0,
+                "copy_bytes_total": 2596,
+                "copy_bytes_per_s": 478132.4
+              },
+              "work_units": 100000,
+              "throughput_per_s": 18418044.67
+            },
+            "rust": {
+              "n": 100000,
+              "output": "100000\n1540\n100000\n2812629868",
+              "median_ms": 6.0728,
+              "min_ms": 3.9917,
+              "max_ms": 8.0468,
+              "median_cpu_ms": 4.033,
+              "cpu_percent": 70.9,
+              "runs_ms": [
+                8.0468,
+                6.9568,
+                6.0728,
+                4.8131,
+                3.9917
+              ],
+              "peak_rss_bytes": 1867776,
+              "compile_s": 0.1217,
+              "compiler_peak_rss_bytes": 106561536,
+              "binary_bytes": 436472,
+              "codegen": {
+                "text_instructions": 55162,
+                "simd_instructions": 2904,
+                "load_store_instructions": 14504
+              },
+              "memory": {
+                "alloc_calls": 66,
+                "realloc_calls": 0,
+                "free_calls": 18,
+                "memalign_calls": 4,
+                "alloc_bytes": 308606,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 90,
+                "copied_bytes": 2648,
+                "allocation_events": 66,
+                "allocation_bytes_total": 308606,
+                "allocation_events_per_s": 10868.1,
+                "copy_bytes_total": 2648,
+                "copy_bytes_per_s": 436043.3
+              },
+              "work_units": 100000,
+              "throughput_per_s": 16466893.06
+            },
+            "c": {
+              "n": 100000,
+              "output": "100000\n1540\n100000\n2812629868",
+              "median_ms": 5.4046,
+              "min_ms": 3.7112,
+              "max_ms": 6.749,
+              "median_cpu_ms": 3.522,
+              "cpu_percent": 65.7,
+              "runs_ms": [
+                6.749,
+                5.968,
+                5.4046,
+                4.1134,
+                3.7112
+              ],
+              "peak_rss_bytes": 1671168,
+              "compile_s": 0.0613,
+              "compiler_peak_rss_bytes": 49348608,
+              "binary_bytes": 33560,
+              "codegen": {
+                "text_instructions": 190,
+                "simd_instructions": 8,
+                "load_store_instructions": 27
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 423189,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 86,
+                "copied_bytes": 2582,
+                "allocation_events": 61,
+                "allocation_bytes_total": 423189,
+                "allocation_events_per_s": 11286.7,
+                "copy_bytes_total": 2582,
+                "copy_bytes_per_s": 477742.7
+              },
+              "work_units": 100000,
+              "throughput_per_s": 18502815.11
+            },
+            "cpp": {
+              "n": 100000,
+              "output": "100000\n1540\n100000\n2812629868",
+              "median_ms": 5.2154,
+              "min_ms": 3.8823,
+              "max_ms": 7.4047,
+              "median_cpu_ms": 3.547,
+              "cpu_percent": 68.4,
+              "runs_ms": [
+                7.4047,
+                5.2154,
+                6.1852,
+                4.2758,
+                3.8823
+              ],
+              "peak_rss_bytes": 1671168,
+              "compile_s": 0.2825,
+              "compiler_peak_rss_bytes": 99647488,
+              "binary_bytes": 34648,
+              "codegen": {
+                "text_instructions": 557,
+                "simd_instructions": 88,
+                "load_store_instructions": 99
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 323197,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 79,
+                "copied_bytes": 2538,
+                "allocation_events": 61,
+                "allocation_bytes_total": 323197,
+                "allocation_events_per_s": 11696.2,
+                "copy_bytes_total": 2538,
+                "copy_bytes_per_s": 486638.1
+              },
+              "work_units": 100000,
+              "throughput_per_s": 19174076.65
+            }
+          }
+        },
+        "medium": {
+          "n": 500000,
+          "expected_output": "500000\n7664\n500000\n878140285",
+          "languages": {
+            "flux": {
+              "n": 500000,
+              "output": "500000\n7664\n500000\n878140285",
+              "median_ms": 9.2599,
+              "min_ms": 8.4165,
+              "max_ms": 13.2417,
+              "median_cpu_ms": 7.829,
+              "cpu_percent": 83.1,
+              "runs_ms": [
+                13.2417,
+                10.691,
+                9.2599,
+                9.2429,
+                8.4165
+              ],
+              "peak_rss_bytes": 2441216,
+              "compile_s": 0.048,
+              "compiler_peak_rss_bytes": 42156032,
+              "binary_bytes": 34792,
+              "codegen": {
+                "text_instructions": 459,
+                "simd_instructions": 14,
+                "load_store_instructions": 133
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 1030871,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 81,
+                "copied_bytes": 2593,
+                "allocation_events": 61,
+                "allocation_bytes_total": 1030871,
+                "allocation_events_per_s": 6587.5,
+                "copy_bytes_total": 2593,
+                "copy_bytes_per_s": 280024.1
+              },
+              "work_units": 500000,
+              "throughput_per_s": 53996164.33
+            },
+            "rust": {
+              "n": 500000,
+              "output": "500000\n7664\n500000\n878140285",
+              "median_ms": 8.7576,
+              "min_ms": 7.9821,
+              "max_ms": 10.9089,
+              "median_cpu_ms": 7.32,
+              "cpu_percent": 83.6,
+              "runs_ms": [
+                10.9089,
+                9.135,
+                8.7576,
+                7.9821,
+                7.9922
+              ],
+              "peak_rss_bytes": 2670592,
+              "compile_s": 0.1107,
+              "compiler_peak_rss_bytes": 106528768,
+              "binary_bytes": 436472,
+              "codegen": {
+                "text_instructions": 55162,
+                "simd_instructions": 2904,
+                "load_store_instructions": 14504
+              },
+              "memory": {
+                "alloc_calls": 66,
+                "realloc_calls": 0,
+                "free_calls": 18,
+                "memalign_calls": 4,
+                "alloc_bytes": 1508611,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 91,
+                "copied_bytes": 2661,
+                "allocation_events": 66,
+                "allocation_bytes_total": 1508611,
+                "allocation_events_per_s": 7536.3,
+                "copy_bytes_total": 2661,
+                "copy_bytes_per_s": 303851.0
+              },
+              "work_units": 500000,
+              "throughput_per_s": 57093378.39
+            },
+            "c": {
+              "n": 500000,
+              "output": "500000\n7664\n500000\n878140285",
+              "median_ms": 8.7132,
+              "min_ms": 7.3533,
+              "max_ms": 11.4211,
+              "median_cpu_ms": 6.76,
+              "cpu_percent": 80.2,
+              "runs_ms": [
+                11.4211,
+                9.2773,
+                8.7132,
+                7.6091,
+                7.3533
+              ],
+              "peak_rss_bytes": 2441216,
+              "compile_s": 0.062,
+              "compiler_peak_rss_bytes": 49315840,
+              "binary_bytes": 33560,
+              "codegen": {
+                "text_instructions": 190,
+                "simd_instructions": 8,
+                "load_store_instructions": 27
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 2023194,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 86,
+                "copied_bytes": 2587,
+                "allocation_events": 61,
+                "allocation_bytes_total": 2023194,
+                "allocation_events_per_s": 7000.9,
+                "copy_bytes_total": 2587,
+                "copy_bytes_per_s": 296907.0
+              },
+              "work_units": 500000,
+              "throughput_per_s": 57384416.02
+            },
+            "cpp": {
+              "n": 500000,
+              "output": "500000\n7664\n500000\n878140285",
+              "median_ms": 8.7291,
+              "min_ms": 7.5297,
+              "max_ms": 11.2223,
+              "median_cpu_ms": 6.985,
+              "cpu_percent": 81.0,
+              "runs_ms": [
+                11.2223,
+                9.0502,
+                8.7291,
+                7.7802,
+                7.5297
+              ],
+              "peak_rss_bytes": 2457600,
+              "compile_s": 0.2591,
+              "compiler_peak_rss_bytes": 99614720,
+              "binary_bytes": 34648,
+              "codegen": {
+                "text_instructions": 557,
+                "simd_instructions": 88,
+                "load_store_instructions": 99
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 1523202,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 81,
+                "copied_bytes": 2559,
+                "allocation_events": 61,
+                "allocation_bytes_total": 1523202,
+                "allocation_events_per_s": 6988.1,
+                "copy_bytes_total": 2559,
+                "copy_bytes_per_s": 293157.9
+              },
+              "work_units": 500000,
+              "throughput_per_s": 57279785.29
+            }
+          }
+        },
+        "large": {
+          "n": 2000000,
+          "expected_output": "2000000\n30534\n2000000\n16152093",
+          "languages": {
+            "flux": {
+              "n": 2000000,
+              "output": "2000000\n30534\n2000000\n16152093",
+              "median_ms": 23.0641,
+              "min_ms": 22.4715,
+              "max_ms": 26.6596,
+              "median_cpu_ms": 21.314,
+              "cpu_percent": 93.0,
+              "runs_ms": [
+                26.6596,
+                23.4203,
+                22.4715,
+                23.0641,
+                22.5852
+              ],
+              "peak_rss_bytes": 5488640,
+              "compile_s": 0.047,
+              "compiler_peak_rss_bytes": 42385408,
+              "binary_bytes": 34792,
+              "codegen": {
+                "text_instructions": 459,
+                "simd_instructions": 14,
+                "load_store_instructions": 133
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 4053736,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 80,
+                "copied_bytes": 2581,
+                "allocation_events": 61,
+                "allocation_bytes_total": 4053736,
+                "allocation_events_per_s": 2644.8,
+                "copy_bytes_total": 2581,
+                "copy_bytes_per_s": 111905.6
+              },
+              "work_units": 2000000,
+              "throughput_per_s": 86714915.13
+            },
+            "rust": {
+              "n": 2000000,
+              "output": "2000000\n30534\n2000000\n16152093",
+              "median_ms": 19.5887,
+              "min_ms": 19.0964,
+              "max_ms": 25.3335,
+              "median_cpu_ms": 17.897,
+              "cpu_percent": 91.6,
+              "runs_ms": [
+                25.3335,
+                20.96,
+                19.5887,
+                19.0964,
+                19.1225
+              ],
+              "peak_rss_bytes": 5718016,
+              "compile_s": 0.1042,
+              "compiler_peak_rss_bytes": 106561536,
+              "binary_bytes": 436472,
+              "codegen": {
+                "text_instructions": 55162,
+                "simd_instructions": 2904,
+                "load_store_instructions": 14504
+              },
+              "memory": {
+                "alloc_calls": 66,
+                "realloc_calls": 0,
+                "free_calls": 18,
+                "memalign_calls": 4,
+                "alloc_bytes": 6008606,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 99,
+                "copied_bytes": 2721,
+                "allocation_events": 66,
+                "allocation_bytes_total": 6008606,
+                "allocation_events_per_s": 3369.3,
+                "copy_bytes_total": 2721,
+                "copy_bytes_per_s": 138906.8
+              },
+              "work_units": 2000000,
+              "throughput_per_s": 102099851.92
+            },
+            "c": {
+              "n": 2000000,
+              "output": "2000000\n30534\n2000000\n16152093",
+              "median_ms": 17.9119,
+              "min_ms": 17.7048,
+              "max_ms": 23.4286,
+              "median_cpu_ms": 16.532,
+              "cpu_percent": 91.3,
+              "runs_ms": [
+                23.4286,
+                19.2146,
+                17.8875,
+                17.7048,
+                17.9119
+              ],
+              "peak_rss_bytes": 5505024,
+              "compile_s": 0.0547,
+              "compiler_peak_rss_bytes": 49217536,
+              "binary_bytes": 33560,
+              "codegen": {
+                "text_instructions": 190,
+                "simd_instructions": 8,
+                "load_store_instructions": 27
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 8023189,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 89,
+                "copied_bytes": 2607,
+                "allocation_events": 61,
+                "allocation_bytes_total": 8023189,
+                "allocation_events_per_s": 3405.6,
+                "copy_bytes_total": 2607,
+                "copy_bytes_per_s": 145545.6
+              },
+              "work_units": 2000000,
+              "throughput_per_s": 111657507.12
+            },
+            "cpp": {
+              "n": 2000000,
+              "output": "2000000\n30534\n2000000\n16152093",
+              "median_ms": 18.7828,
+              "min_ms": 18.3829,
+              "max_ms": 20.4099,
+              "median_cpu_ms": 17.194,
+              "cpu_percent": 91.4,
+              "runs_ms": [
+                20.4099,
+                18.7259,
+                19.0967,
+                18.7828,
+                18.3829
+              ],
+              "peak_rss_bytes": 5505024,
+              "compile_s": 0.2522,
+              "compiler_peak_rss_bytes": 99614720,
+              "binary_bytes": 34648,
+              "codegen": {
+                "text_instructions": 557,
+                "simd_instructions": 88,
+                "load_store_instructions": 99
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 6023197,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 91,
+                "copied_bytes": 2635,
+                "allocation_events": 61,
+                "allocation_bytes_total": 6023197,
+                "allocation_events_per_s": 3247.6,
+                "copy_bytes_total": 2635,
+                "copy_bytes_per_s": 140287.7
+              },
+              "work_units": 2000000,
+              "throughput_per_s": 106480209.88
+            }
+          }
+        }
+      }
+    },
+    "par_sum_f64": {
+      "description": "parallel f64 sum and dot product (4 worker threads in Rust/C/C++)",
+      "unit": "input bytes read",
+      "sizes": {
+        "small": {
+          "n": 200000,
+          "expected_output": "900000\n5100000",
+          "languages": {
+            "flux": {
+              "n": 200000,
+              "output": "900000\n5100000",
+              "median_ms": 5.2135,
+              "min_ms": 4.2007,
+              "max_ms": 6.116,
+              "median_cpu_ms": 3.954,
+              "cpu_percent": 76.8,
+              "runs_ms": [
+                6.116,
+                5.2135,
+                4.391,
+                4.2007,
+                5.2889
+              ],
+              "peak_rss_bytes": 3309568,
+              "compile_s": 0.0456,
+              "compiler_peak_rss_bytes": 42401792,
+              "binary_bytes": 54760,
+              "codegen": {
+                "text_instructions": 1747,
+                "simd_instructions": 50,
+                "load_store_instructions": 375
+              },
+              "memory": {
+                "alloc_calls": 79,
+                "realloc_calls": 0,
+                "free_calls": 26,
+                "memalign_calls": 4,
+                "alloc_bytes": 1624868,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 75,
+                "copied_bytes": 2563,
+                "allocation_events": 79,
+                "allocation_bytes_total": 1624868,
+                "allocation_events_per_s": 15153.0,
+                "copy_bytes_total": 2563,
+                "copy_bytes_per_s": 491608.3
+              },
+              "work_units": 4800000,
+              "throughput_per_s": 920686678.81,
+              "bandwidth_bytes_per_s": 920686678.81,
+              "bandwidth_gb_per_s": 0.9207
+            },
+            "rust": {
+              "n": 200000,
+              "output": "900000\n5100000",
+              "median_ms": 5.0112,
+              "min_ms": 4.3587,
+              "max_ms": 6.6055,
+              "median_cpu_ms": 3.433,
+              "cpu_percent": 67.1,
+              "runs_ms": [
+                6.6055,
+                5.0112,
+                4.5535,
+                5.1824,
+                4.3587
+              ],
+              "peak_rss_bytes": 3276800,
+              "compile_s": 0.2023,
+              "compiler_peak_rss_bytes": 113524736,
+              "binary_bytes": 483896,
+              "codegen": {
+                "text_instructions": 59146,
+                "simd_instructions": 2888,
+                "load_store_instructions": 15657
+              },
+              "memory": {
+                "alloc_calls": 104,
+                "realloc_calls": 0,
+                "free_calls": 54,
+                "memalign_calls": 6,
+                "alloc_bytes": 1611552,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 104,
+                "copied_bytes": 3763,
+                "allocation_events": 104,
+                "allocation_bytes_total": 1611552,
+                "allocation_events_per_s": 20753.5,
+                "copy_bytes_total": 3763,
+                "copy_bytes_per_s": 750916.7
+              },
+              "work_units": 4800000,
+              "throughput_per_s": 957852876.99,
+              "bandwidth_bytes_per_s": 957852876.99,
+              "bandwidth_gb_per_s": 0.9579
+            },
+            "c": {
+              "n": 200000,
+              "output": "900000\n5100000",
+              "median_ms": 4.1187,
+              "min_ms": 3.0117,
+              "max_ms": 5.294,
+              "median_cpu_ms": 2.868,
+              "cpu_percent": 64.4,
+              "runs_ms": [
+                5.294,
+                4.1187,
+                4.5544,
+                3.4979,
+                3.0117
+              ],
+              "peak_rss_bytes": 3080192,
+              "compile_s": 0.0586,
+              "compiler_peak_rss_bytes": 49856512,
+              "binary_bytes": 33784,
+              "codegen": {
+                "text_instructions": 198,
+                "simd_instructions": 35,
+                "load_store_instructions": 49
+              },
+              "memory": {
+                "alloc_calls": 59,
+                "realloc_calls": 0,
+                "free_calls": 15,
+                "memalign_calls": 4,
+                "alloc_bytes": 1623205,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 78,
+                "copied_bytes": 2555,
+                "allocation_events": 59,
+                "allocation_bytes_total": 1623205,
+                "allocation_events_per_s": 14324.9,
+                "copy_bytes_total": 2555,
+                "copy_bytes_per_s": 620340.2
+              },
+              "work_units": 4800000,
+              "throughput_per_s": 1165414008.47,
+              "bandwidth_bytes_per_s": 1165414008.47,
+              "bandwidth_gb_per_s": 1.1654
+            },
+            "cpp": {
+              "n": 200000,
+              "output": "900000\n5100000",
+              "median_ms": 3.0222,
+              "min_ms": 2.7132,
+              "max_ms": 4.8277,
+              "median_cpu_ms": 1.992,
+              "cpu_percent": 64.6,
+              "runs_ms": [
+                2.8493,
+                2.7132,
+                3.0222,
+                4.8277,
+                3.0851
+              ],
+              "peak_rss_bytes": 3096576,
+              "compile_s": 0.3544,
+              "compiler_peak_rss_bytes": 111247360,
+              "binary_bytes": 36568,
+              "codegen": {
+                "text_instructions": 696,
+                "simd_instructions": 27,
+                "load_store_instructions": 255
+              },
+              "memory": {
+                "alloc_calls": 76,
+                "realloc_calls": 0,
+                "free_calls": 32,
+                "memalign_calls": 4,
+                "alloc_bytes": 1623783,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 78,
+                "copied_bytes": 2567,
+                "allocation_events": 76,
+                "allocation_bytes_total": 1623783,
+                "allocation_events_per_s": 25147.5,
+                "copy_bytes_total": 2567,
+                "copy_bytes_per_s": 849390.8
+              },
+              "work_units": 4800000,
+              "throughput_per_s": 1588264840.52,
+              "bandwidth_bytes_per_s": 1588264840.52,
+              "bandwidth_gb_per_s": 1.5883
+            }
+          }
+        },
+        "medium": {
+          "n": 1000000,
+          "expected_output": "4500000\n25500000",
+          "languages": {
+            "flux": {
+              "n": 1000000,
+              "output": "4500000\n25500000",
+              "median_ms": 4.0164,
+              "min_ms": 3.5437,
+              "max_ms": 4.485,
+              "median_cpu_ms": 4.583,
+              "cpu_percent": 118.8,
+              "runs_ms": [
+                4.0164,
+                3.7513,
+                4.485,
+                4.1716,
+                3.5437
+              ],
+              "peak_rss_bytes": 9699328,
+              "compile_s": 0.0507,
+              "compiler_peak_rss_bytes": 42156032,
+              "binary_bytes": 54760,
+              "codegen": {
+                "text_instructions": 1747,
+                "simd_instructions": 50,
+                "load_store_instructions": 375
+              },
+              "memory": {
+                "alloc_calls": 79,
+                "realloc_calls": 0,
+                "free_calls": 26,
+                "memalign_calls": 4,
+                "alloc_bytes": 8025657,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 72,
+                "copied_bytes": 2547,
+                "allocation_events": 79,
+                "allocation_bytes_total": 8025657,
+                "allocation_events_per_s": 19669.3,
+                "copy_bytes_total": 2547,
+                "copy_bytes_per_s": 634147.5
+              },
+              "work_units": 24000000,
+              "throughput_per_s": 5975476643.85,
+              "bandwidth_bytes_per_s": 5975476643.85,
+              "bandwidth_gb_per_s": 5.9755
+            },
+            "rust": {
+              "n": 1000000,
+              "output": "4500000\n25500000",
+              "median_ms": 3.7649,
+              "min_ms": 3.5037,
+              "max_ms": 4.6614,
+              "median_cpu_ms": 3.283,
+              "cpu_percent": 87.1,
+              "runs_ms": [
+                4.6614,
+                4.3231,
+                3.7649,
+                3.7368,
+                3.5037
+              ],
+              "peak_rss_bytes": 9682944,
+              "compile_s": 0.2055,
+              "compiler_peak_rss_bytes": 113573888,
+              "binary_bytes": 483896,
+              "codegen": {
+                "text_instructions": 59146,
+                "simd_instructions": 2888,
+                "load_store_instructions": 15657
+              },
+              "memory": {
+                "alloc_calls": 104,
+                "realloc_calls": 0,
+                "free_calls": 54,
+                "memalign_calls": 6,
+                "alloc_bytes": 8011557,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 109,
+                "copied_bytes": 3763,
+                "allocation_events": 104,
+                "allocation_bytes_total": 8011557,
+                "allocation_events_per_s": 27623.5,
+                "copy_bytes_total": 3763,
+                "copy_bytes_per_s": 999491.1
+              },
+              "work_units": 24000000,
+              "throughput_per_s": 6374644215.17,
+              "bandwidth_bytes_per_s": 6374644215.17,
+              "bandwidth_gb_per_s": 6.3746
+            },
+            "c": {
+              "n": 1000000,
+              "output": "4500000\n25500000",
+              "median_ms": 3.9688,
+              "min_ms": 3.2188,
+              "max_ms": 4.5923,
+              "median_cpu_ms": 3.441,
+              "cpu_percent": 86.7,
+              "runs_ms": [
+                3.9688,
+                4.0411,
+                4.5923,
+                3.2188,
+                3.4449
+              ],
+              "peak_rss_bytes": 9486336,
+              "compile_s": 0.0628,
+              "compiler_peak_rss_bytes": 49889280,
+              "binary_bytes": 33784,
+              "codegen": {
+                "text_instructions": 198,
+                "simd_instructions": 35,
+                "load_store_instructions": 49
+              },
+              "memory": {
+                "alloc_calls": 59,
+                "realloc_calls": 0,
+                "free_calls": 15,
+                "memalign_calls": 4,
+                "alloc_bytes": 8023210,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 76,
+                "copied_bytes": 2547,
+                "allocation_events": 59,
+                "allocation_bytes_total": 8023210,
+                "allocation_events_per_s": 14866.1,
+                "copy_bytes_total": 2547,
+                "copy_bytes_per_s": 641763.8
+              },
+              "work_units": 24000000,
+              "throughput_per_s": 6047244094.49,
+              "bandwidth_bytes_per_s": 6047244094.49,
+              "bandwidth_gb_per_s": 6.0472
+            },
+            "cpp": {
+              "n": 1000000,
+              "output": "4500000\n25500000",
+              "median_ms": 4.0655,
+              "min_ms": 3.8241,
+              "max_ms": 4.8906,
+              "median_cpu_ms": 3.816,
+              "cpu_percent": 88.6,
+              "runs_ms": [
+                4.8906,
+                4.5097,
+                3.8798,
+                3.8241,
+                4.0655
+              ],
+              "peak_rss_bytes": 9519104,
+              "compile_s": 0.3386,
+              "compiler_peak_rss_bytes": 111296512,
+              "binary_bytes": 36568,
+              "codegen": {
+                "text_instructions": 696,
+                "simd_instructions": 27,
+                "load_store_instructions": 255
+              },
+              "memory": {
+                "alloc_calls": 76,
+                "realloc_calls": 0,
+                "free_calls": 32,
+                "memalign_calls": 4,
+                "alloc_bytes": 8023788,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 79,
+                "copied_bytes": 2583,
+                "allocation_events": 76,
+                "allocation_bytes_total": 8023788,
+                "allocation_events_per_s": 18693.7,
+                "copy_bytes_total": 2583,
+                "copy_bytes_per_s": 635339.8
+              },
+              "work_units": 24000000,
+              "throughput_per_s": 5903273389.69,
+              "bandwidth_bytes_per_s": 5903273389.69,
+              "bandwidth_gb_per_s": 5.9033
+            }
+          }
+        },
+        "large": {
+          "n": 4000000,
+          "expected_output": "18000000\n102000000",
+          "languages": {
+            "flux": {
+              "n": 4000000,
+              "output": "18000000\n102000000",
+              "median_ms": 8.7441,
+              "min_ms": 8.449,
+              "max_ms": 9.0208,
+              "median_cpu_ms": 13.462,
+              "cpu_percent": 151.5,
+              "runs_ms": [
+                8.6684,
+                9.0208,
+                8.449,
+                8.7441,
+                8.9115
+              ],
+              "peak_rss_bytes": 33718272,
+              "compile_s": 0.0445,
+              "compiler_peak_rss_bytes": 42385408,
+              "binary_bytes": 54760,
+              "codegen": {
+                "text_instructions": 1747,
+                "simd_instructions": 50,
+                "load_store_instructions": 375
+              },
+              "memory": {
+                "alloc_calls": 79,
+                "realloc_calls": 0,
+                "free_calls": 26,
+                "memalign_calls": 4,
+                "alloc_bytes": 32028580,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 75,
+                "copied_bytes": 2567,
+                "allocation_events": 79,
+                "allocation_bytes_total": 32028580,
+                "allocation_events_per_s": 9034.7,
+                "copy_bytes_total": 2567,
+                "copy_bytes_per_s": 293569.9
+              },
+              "work_units": 96000000,
+              "throughput_per_s": 10978851529.79,
+              "bandwidth_bytes_per_s": 10978851529.79,
+              "bandwidth_gb_per_s": 10.9789
+            },
+            "rust": {
+              "n": 4000000,
+              "output": "18000000\n102000000",
+              "median_ms": 9.4983,
+              "min_ms": 7.6323,
+              "max_ms": 10.5128,
+              "median_cpu_ms": 10.002,
+              "cpu_percent": 104.2,
+              "runs_ms": [
+                10.5128,
+                7.6323,
+                10.2171,
+                8.6976,
+                9.4983
+              ],
+              "peak_rss_bytes": 33685504,
+              "compile_s": 0.2029,
+              "compiler_peak_rss_bytes": 113557504,
+              "binary_bytes": 483896,
+              "codegen": {
+                "text_instructions": 59146,
+                "simd_instructions": 2888,
+                "load_store_instructions": 15657
+              },
+              "memory": {
+                "alloc_calls": 104,
+                "realloc_calls": 0,
+                "free_calls": 54,
+                "memalign_calls": 6,
+                "alloc_bytes": 32011552,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 110,
+                "copied_bytes": 3671,
+                "allocation_events": 104,
+                "allocation_bytes_total": 32011552,
+                "allocation_events_per_s": 10949.4,
+                "copy_bytes_total": 3671,
+                "copy_bytes_per_s": 386492.2
+              },
+              "work_units": 96000000,
+              "throughput_per_s": 10107124996.71,
+              "bandwidth_bytes_per_s": 10107124996.71,
+              "bandwidth_gb_per_s": 10.1071
+            },
+            "c": {
+              "n": 4000000,
+              "output": "18000000\n102000000",
+              "median_ms": 6.2996,
+              "min_ms": 5.6656,
+              "max_ms": 8.1562,
+              "median_cpu_ms": 7.354,
+              "cpu_percent": 115.4,
+              "runs_ms": [
+                8.1562,
+                6.2856,
+                5.6656,
+                6.9451,
+                6.2996
+              ],
+              "peak_rss_bytes": 33472512,
+              "compile_s": 0.0619,
+              "compiler_peak_rss_bytes": 49905664,
+              "binary_bytes": 33784,
+              "codegen": {
+                "text_instructions": 198,
+                "simd_instructions": 35,
+                "load_store_instructions": 49
+              },
+              "memory": {
+                "alloc_calls": 59,
+                "realloc_calls": 0,
+                "free_calls": 15,
+                "memalign_calls": 4,
+                "alloc_bytes": 32023205,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 76,
+                "copied_bytes": 2543,
+                "allocation_events": 59,
+                "allocation_bytes_total": 32023205,
+                "allocation_events_per_s": 9365.6,
+                "copy_bytes_total": 2543,
+                "copy_bytes_per_s": 403674.8
+              },
+              "work_units": 96000000,
+              "throughput_per_s": 15239002321.57,
+              "bandwidth_bytes_per_s": 15239002321.57,
+              "bandwidth_gb_per_s": 15.239
+            },
+            "cpp": {
+              "n": 4000000,
+              "output": "18000000\n102000000",
+              "median_ms": 10.3347,
+              "min_ms": 9.5527,
+              "max_ms": 11.3105,
+              "median_cpu_ms": 11.746,
+              "cpu_percent": 112.8,
+              "runs_ms": [
+                9.5527,
+                11.3105,
+                10.9448,
+                9.7644,
+                10.3347
+              ],
+              "peak_rss_bytes": 33505280,
+              "compile_s": 0.3412,
+              "compiler_peak_rss_bytes": 111165440,
+              "binary_bytes": 36568,
+              "codegen": {
+                "text_instructions": 697,
+                "simd_instructions": 27,
+                "load_store_instructions": 255
+              },
+              "memory": {
+                "alloc_calls": 76,
+                "realloc_calls": 0,
+                "free_calls": 32,
+                "memalign_calls": 4,
+                "alloc_bytes": 32023783,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 75,
+                "copied_bytes": 2547,
+                "allocation_events": 76,
+                "allocation_bytes_total": 32023783,
+                "allocation_events_per_s": 7353.9,
+                "copy_bytes_total": 2547,
+                "copy_bytes_per_s": 246452.1
+              },
+              "work_units": 96000000,
+              "throughput_per_s": 9289123684.39,
+              "bandwidth_bytes_per_s": 9289123684.39,
+              "bandwidth_gb_per_s": 9.2891
+            }
+          }
+        }
+      }
+    },
+    "matmul_f32": {
+      "description": "f32 n*n matrix multiplication",
+      "unit": "floating-point operations",
+      "sizes": {
+        "small": {
+          "n": 64,
+          "expected_output": "1717\n1677",
+          "languages": {
+            "flux": {
+              "n": 64,
+              "output": "1717\n1677",
+              "median_ms": 2.3645,
+              "min_ms": 2.3493,
+              "max_ms": 2.9967,
+              "median_cpu_ms": 1.569,
+              "cpu_percent": 63.3,
+              "runs_ms": [
+                2.9967,
+                2.3493,
+                2.4371,
+                2.3645,
+                2.3542
+              ],
+              "peak_rss_bytes": 1736704,
+              "compile_s": 0.0526,
+              "compiler_peak_rss_bytes": 42369024,
+              "binary_bytes": 54792,
+              "codegen": {
+                "text_instructions": 1728,
+                "simd_instructions": 16,
+                "load_store_instructions": 433
+              },
+              "memory": {
+                "alloc_calls": 79,
+                "realloc_calls": 0,
+                "free_calls": 26,
+                "memalign_calls": 4,
+                "alloc_bytes": 73803,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 76,
+                "copied_bytes": 2556,
+                "allocation_events": 79,
+                "allocation_bytes_total": 73803,
+                "allocation_events_per_s": 33410.3,
+                "copy_bytes_total": 2556,
+                "copy_bytes_per_s": 1080970.4
+              },
+              "work_units": 524288,
+              "throughput_per_s": 221729197.45,
+              "gflops": 0.2217
+            },
+            "rust": {
+              "n": 64,
+              "output": "1717\n1677",
+              "median_ms": 2.5972,
+              "min_ms": 2.2831,
+              "max_ms": 3.9423,
+              "median_cpu_ms": 1.444,
+              "cpu_percent": 55.6,
+              "runs_ms": [
+                2.5972,
+                2.49,
+                3.9423,
+                2.8317,
+                2.2831
+              ],
+              "peak_rss_bytes": 1638400,
+              "compile_s": 0.1205,
+              "compiler_peak_rss_bytes": 105447424,
+              "binary_bytes": 437016,
+              "codegen": {
+                "text_instructions": 55114,
+                "simd_instructions": 2813,
+                "load_store_instructions": 14512
+              },
+              "memory": {
+                "alloc_calls": 66,
+                "realloc_calls": 0,
+                "free_calls": 18,
+                "memalign_calls": 4,
+                "alloc_bytes": 57767,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 87,
+                "copied_bytes": 2678,
+                "allocation_events": 66,
+                "allocation_bytes_total": 57767,
+                "allocation_events_per_s": 25411.9,
+                "copy_bytes_total": 2678,
+                "copy_bytes_per_s": 1031106.9
+              },
+              "work_units": 524288,
+              "throughput_per_s": 201865926.08,
+              "gflops": 0.2019
+            },
+            "c": {
+              "n": 64,
+              "output": "1717\n1677",
+              "median_ms": 2.4147,
+              "min_ms": 2.0698,
+              "max_ms": 3.3881,
+              "median_cpu_ms": 1.23,
+              "cpu_percent": 51.6,
+              "runs_ms": [
+                2.4147,
+                3.3881,
+                2.4413,
+                2.0698,
+                2.1803
+              ],
+              "peak_rss_bytes": 1441792,
+              "compile_s": 0.0554,
+              "compiler_peak_rss_bytes": 49217536,
+              "binary_bytes": 33560,
+              "codegen": {
+                "text_instructions": 153,
+                "simd_instructions": 78,
+                "load_store_instructions": 47
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 72348,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 76,
+                "copied_bytes": 2524,
+                "allocation_events": 61,
+                "allocation_bytes_total": 72348,
+                "allocation_events_per_s": 25262.3,
+                "copy_bytes_total": 2524,
+                "copy_bytes_per_s": 1045278.7
+              },
+              "work_units": 524288,
+              "throughput_per_s": 217126419.5,
+              "gflops": 0.2171
+            },
+            "cpp": {
+              "n": 64,
+              "output": "1717\n1677",
+              "median_ms": 2.1423,
+              "min_ms": 1.9775,
+              "max_ms": 2.7633,
+              "median_cpu_ms": 1.128,
+              "cpu_percent": 51.4,
+              "runs_ms": [
+                2.7633,
+                2.193,
+                2.122,
+                2.1423,
+                1.9775
+              ],
+              "peak_rss_bytes": 1425408,
+              "compile_s": 0.2518,
+              "compiler_peak_rss_bytes": 96829440,
+              "binary_bytes": 33720,
+              "codegen": {
+                "text_instructions": 162,
+                "simd_instructions": 78,
+                "load_store_instructions": 47
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 72358,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 86,
+                "copied_bytes": 2616,
+                "allocation_events": 61,
+                "allocation_bytes_total": 72358,
+                "allocation_events_per_s": 28474.7,
+                "copy_bytes_total": 2616,
+                "copy_bytes_per_s": 1221146.0
+              },
+              "work_units": 524288,
+              "throughput_per_s": 244737075.5,
+              "gflops": 0.2447
+            }
+          }
+        },
+        "medium": {
+          "n": 192,
+          "expected_output": "4816\n4591",
+          "languages": {
+            "flux": {
+              "n": 192,
+              "output": "4816\n4591",
+              "median_ms": 2.5388,
+              "min_ms": 2.2833,
+              "max_ms": 2.9029,
+              "median_cpu_ms": 2.336,
+              "cpu_percent": 89.9,
+              "runs_ms": [
+                2.9029,
+                2.8683,
+                2.5388,
+                2.5091,
+                2.2833
+              ],
+              "peak_rss_bytes": 2146304,
+              "compile_s": 0.0501,
+              "compiler_peak_rss_bytes": 42516480,
+              "binary_bytes": 54792,
+              "codegen": {
+                "text_instructions": 1730,
+                "simd_instructions": 16,
+                "load_store_instructions": 433
+              },
+              "memory": {
+                "alloc_calls": 79,
+                "realloc_calls": 0,
+                "free_calls": 26,
+                "memalign_calls": 4,
+                "alloc_bytes": 467024,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 75,
+                "copied_bytes": 2554,
+                "allocation_events": 79,
+                "allocation_bytes_total": 467024,
+                "allocation_events_per_s": 31116.7,
+                "copy_bytes_total": 2554,
+                "copy_bytes_per_s": 1005974.0
+              },
+              "work_units": 14155776,
+              "throughput_per_s": 5575701907.14,
+              "gflops": 5.5757
+            },
+            "rust": {
+              "n": 192,
+              "output": "4816\n4591",
+              "median_ms": 6.5368,
+              "min_ms": 4.0708,
+              "max_ms": 6.8179,
+              "median_cpu_ms": 4.276,
+              "cpu_percent": 65.7,
+              "runs_ms": [
+                6.798,
+                6.5368,
+                6.8179,
+                4.9437,
+                4.0708
+              ],
+              "peak_rss_bytes": 2048000,
+              "compile_s": 0.1096,
+              "compiler_peak_rss_bytes": 105332736,
+              "binary_bytes": 437032,
+              "codegen": {
+                "text_instructions": 55130,
+                "simd_instructions": 2813,
+                "load_store_instructions": 14511
+              },
+              "memory": {
+                "alloc_calls": 66,
+                "realloc_calls": 0,
+                "free_calls": 18,
+                "memalign_calls": 4,
+                "alloc_bytes": 450988,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 85,
+                "copied_bytes": 2668,
+                "allocation_events": 66,
+                "allocation_bytes_total": 450988,
+                "allocation_events_per_s": 10096.7,
+                "copy_bytes_total": 2668,
+                "copy_bytes_per_s": 408151.3
+              },
+              "work_units": 14155776,
+              "throughput_per_s": 2165553990.4,
+              "gflops": 2.1656
+            },
+            "c": {
+              "n": 192,
+              "output": "4816\n4591",
+              "median_ms": 14.7787,
+              "min_ms": 6.7518,
+              "max_ms": 17.0795,
+              "median_cpu_ms": 3.323,
+              "cpu_percent": 28.1,
+              "runs_ms": [
+                14.7787,
+                17.0795,
+                6.7518,
+                11.5358,
+                16.804
+              ],
+              "peak_rss_bytes": 1867776,
+              "compile_s": 0.0814,
+              "compiler_peak_rss_bytes": 48824320,
+              "binary_bytes": 33608,
+              "codegen": {
+                "text_instructions": 133,
+                "simd_instructions": 38,
+                "load_store_instructions": 26
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 465569,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 79,
+                "copied_bytes": 2554,
+                "allocation_events": 61,
+                "allocation_bytes_total": 465569,
+                "allocation_events_per_s": 4127.6,
+                "copy_bytes_total": 2554,
+                "copy_bytes_per_s": 172816.2
+              },
+              "work_units": 14155776,
+              "throughput_per_s": 957849295.23,
+              "gflops": 0.9578
+            },
+            "cpp": {
+              "n": 192,
+              "output": "4816\n4591",
+              "median_ms": 9.5466,
+              "min_ms": 8.2473,
+              "max_ms": 12.976,
+              "median_cpu_ms": 4.281,
+              "cpu_percent": 48.0,
+              "runs_ms": [
+                9.5466,
+                8.2473,
+                12.976,
+                10.554,
+                8.9167
+              ],
+              "peak_rss_bytes": 1851392,
+              "compile_s": 0.4981,
+              "compiler_peak_rss_bytes": 96731136,
+              "binary_bytes": 33720,
+              "codegen": {
+                "text_instructions": 147,
+                "simd_instructions": 38,
+                "load_store_instructions": 26
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 465579,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 78,
+                "copied_bytes": 2558,
+                "allocation_events": 61,
+                "allocation_bytes_total": 465579,
+                "allocation_events_per_s": 6389.7,
+                "copy_bytes_total": 2558,
+                "copy_bytes_per_s": 267948.1
+              },
+              "work_units": 14155776,
+              "throughput_per_s": 1482804237.1,
+              "gflops": 1.4828
+            }
+          }
+        },
+        "large": {
+          "n": 384,
+          "expected_output": "9509\n9034",
+          "languages": {
+            "flux": {
+              "n": 384,
+              "output": "9509\n9034",
+              "median_ms": 8.2395,
+              "min_ms": 7.4922,
+              "max_ms": 17.6267,
+              "median_cpu_ms": 11.077,
+              "cpu_percent": 135.9,
+              "runs_ms": [
+                17.6267,
+                8.2395,
+                7.4922,
+                8.148,
+                10.5168
+              ],
+              "peak_rss_bytes": 3473408,
+              "compile_s": 0.1047,
+              "compiler_peak_rss_bytes": 42467328,
+              "binary_bytes": 54792,
+              "codegen": {
+                "text_instructions": 1738,
+                "simd_instructions": 16,
+                "load_store_instructions": 433
+              },
+              "memory": {
+                "alloc_calls": 79,
+                "realloc_calls": 0,
+                "free_calls": 26,
+                "memalign_calls": 4,
+                "alloc_bytes": 1794123,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 75,
+                "copied_bytes": 2548,
+                "allocation_events": 79,
+                "allocation_bytes_total": 1794123,
+                "allocation_events_per_s": 9588.0,
+                "copy_bytes_total": 2548,
+                "copy_bytes_per_s": 309243.6
+              },
+              "work_units": 113246208,
+              "throughput_per_s": 13744375904.34,
+              "gflops": 13.7444
+            },
+            "rust": {
+              "n": 384,
+              "output": "9509\n9034",
+              "median_ms": 14.2876,
+              "min_ms": 10.2448,
+              "max_ms": 27.4581,
+              "median_cpu_ms": 12.484,
+              "cpu_percent": 70.6,
+              "runs_ms": [
+                27.4581,
+                13.608,
+                10.2448,
+                14.2876,
+                17.6775
+              ],
+              "peak_rss_bytes": 3375104,
+              "compile_s": 0.1715,
+              "compiler_peak_rss_bytes": 105283584,
+              "binary_bytes": 437032,
+              "codegen": {
+                "text_instructions": 55114,
+                "simd_instructions": 2813,
+                "load_store_instructions": 14511
+              },
+              "memory": {
+                "alloc_calls": 66,
+                "realloc_calls": 0,
+                "free_calls": 18,
+                "memalign_calls": 4,
+                "alloc_bytes": 1778087,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 88,
+                "copied_bytes": 2686,
+                "allocation_events": 66,
+                "allocation_bytes_total": 1778087,
+                "allocation_events_per_s": 4619.4,
+                "copy_bytes_total": 2686,
+                "copy_bytes_per_s": 187994.9
+              },
+              "work_units": 113246208,
+              "throughput_per_s": 7926174434.17,
+              "gflops": 7.9262
+            },
+            "c": {
+              "n": 384,
+              "output": "9509\n9034",
+              "median_ms": 11.6003,
+              "min_ms": 9.5432,
+              "max_ms": 18.7018,
+              "median_cpu_ms": 9.779,
+              "cpu_percent": 81.7,
+              "runs_ms": [
+                18.7018,
+                9.5432,
+                11.6003,
+                10.0002,
+                12.8991
+              ],
+              "peak_rss_bytes": 3194880,
+              "compile_s": 0.0909,
+              "compiler_peak_rss_bytes": 48971776,
+              "binary_bytes": 33608,
+              "codegen": {
+                "text_instructions": 130,
+                "simd_instructions": 38,
+                "load_store_instructions": 26
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 1792668,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 82,
+                "copied_bytes": 2572,
+                "allocation_events": 61,
+                "allocation_bytes_total": 1792668,
+                "allocation_events_per_s": 5258.5,
+                "copy_bytes_total": 2572,
+                "copy_bytes_per_s": 221717.8
+              },
+              "work_units": 113246208,
+              "throughput_per_s": 9762323050.35,
+              "gflops": 9.7623
+            },
+            "cpp": {
+              "n": 384,
+              "output": "9509\n9034",
+              "median_ms": 7.104,
+              "min_ms": 6.6128,
+              "max_ms": 7.261,
+              "median_cpu_ms": 5.672,
+              "cpu_percent": 79.8,
+              "runs_ms": [
+                7.104,
+                7.1931,
+                6.8873,
+                7.261,
+                6.6128
+              ],
+              "peak_rss_bytes": 3194880,
+              "compile_s": 0.3575,
+              "compiler_peak_rss_bytes": 96698368,
+              "binary_bytes": 33720,
+              "codegen": {
+                "text_instructions": 139,
+                "simd_instructions": 38,
+                "load_store_instructions": 26
+              },
+              "memory": {
+                "alloc_calls": 61,
+                "realloc_calls": 0,
+                "free_calls": 17,
+                "memalign_calls": 4,
+                "alloc_bytes": 1792678,
+                "realloc_bytes": 0,
+                "realloc_moved_bytes": 0,
+                "memcpy_calls": 0,
+                "memmove_calls": 77,
+                "copied_bytes": 2544,
+                "allocation_events": 61,
+                "allocation_bytes_total": 1792678,
+                "allocation_events_per_s": 8586.7,
+                "copy_bytes_total": 2544,
+                "copy_bytes_per_s": 358106.0
+              },
+              "work_units": 113246208,
+              "throughput_per_s": 15941094942.85,
+              "gflops": 15.9411
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -673,7 +673,35 @@ impl<'a> FnLower<'a> {
                 let handle = self.load(Operand::Val(ptr), IrTy::Ptr);
                 self.extern_call("__flux_hashmap_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
             }
-            Ty::Deque(_) | Ty::Queue(_) => {
+            Ty::Deque(elem) => {
+                let data = self.load(Operand::Val(ptr), IrTy::Ptr);
+                if needs_drop(elem, &self.checked.structs, &self.checked.enums) {
+                    let head = self.load_i64(ptr, 8);
+                    let len = self.load_i64(ptr, 16);
+                    let cap = self.load_i64(ptr, 24);
+                    let esz = self.load_i64(ptr, 32);
+                    let p40 = self.addr(ptr, 40);
+                    let drop = self.load(Operand::Val(p40), IrTy::Ptr);
+                    self.extern_call(
+                        "__flux_deque_drop_elements",
+                        vec![IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::Ptr],
+                        IrTy::Unit,
+                        vec![Operand::Val(data), Operand::Val(head), Operand::Val(len), Operand::Val(cap), Operand::Val(esz), Operand::Val(drop)],
+                        IrTy::Unit,
+                    );
+                }
+                self.extern_call("__flux_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(data)], IrTy::Unit);
+                self.store(Operand::Val(ptr), Operand::Const(Const::Null), IrTy::Ptr);
+                self.store_i64(ptr, 8, Operand::int(0));
+                self.store_i64(ptr, 16, Operand::int(0));
+                self.store_i64(ptr, 24, Operand::int(0));
+                self.store_i64(ptr, 32, Operand::int(0));
+                let p40 = self.addr(ptr, 40);
+                self.store(Operand::Val(p40), Operand::Const(Const::Null), IrTy::Ptr);
+                let p48 = self.addr(ptr, 48);
+                self.store(Operand::Val(p48), Operand::Const(Const::Null), IrTy::Ptr);
+            }
+            Ty::Queue(_) => {
                 let handle = self.load(Operand::Val(ptr), IrTy::Ptr);
                 self.extern_call("__flux_deque_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
             }
@@ -2523,6 +2551,112 @@ impl<'a> FnLower<'a> {
         self.load(Operand::Val(rp), IrTy::Ptr)
     }
 
+    // Inline the hot i64 deque ring operations. The ring lives in the caller's
+    // stack slot; growth and drop use field-by-value runtime helpers so the
+    // ring pointer never escapes and LLVM can keep its fields in registers.
+    // Fields match FluxRing in runtime/flux_std.c.
+    fn deque_i64_push(&mut self, h: Val, v: Operand, front: bool) {
+        let len = self.load_i64(h, 16);
+        let cap = self.load_i64(h, 24);
+        let full = self.cmp(CmpOp::Eq, Operand::Val(len), Operand::Val(cap), IrTy::I64);
+        let slow_bb = self.new_block();
+        let fast_bb = self.new_block();
+        let merge_bb = self.new_block();
+        self.terminate(Term::CondBr { cond: full, t: slow_bb, f: fast_bb });
+        self.switch(slow_bb);
+        let state = self.new_alloca(24, 8, None);
+        let head0 = self.load_i64(h, 8);
+        let data0 = self.load(Operand::Val(h), IrTy::Ptr);
+        self.extern_call(
+            "__flux_deque_grow_i64",
+            vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64],
+            IrTy::Unit,
+            vec![Operand::Val(state), Operand::Val(data0), Operand::Val(head0), Operand::Val(len), Operand::Val(cap)],
+            IrTy::Unit,
+        );
+        let newdata = self.load(Operand::Val(state), IrTy::Ptr);
+        let newcap = self.load_i64(state, 8);
+        let newhead = self.load_i64(state, 16);
+        self.store(Operand::Val(h), Operand::Val(newdata), IrTy::Ptr);
+        self.store_i64(h, 8, Operand::Val(newhead));
+        self.store_i64(h, 24, Operand::Val(newcap));
+        let mask = self.bin(IrBinOp::Sub, Operand::Val(newcap), Operand::int(1), IrTy::I64);
+        let idx = if front {
+            let sum = self.bin(IrBinOp::Add, Operand::Val(newhead), mask.clone(), IrTy::I64);
+            self.bin(IrBinOp::And, sum, mask, IrTy::I64)
+        } else {
+            let sum = self.bin(IrBinOp::Add, Operand::Val(newhead), Operand::Val(len), IrTy::I64);
+            self.bin(IrBinOp::And, sum, mask, IrTy::I64)
+        };
+        let ep = self.addr_index(Operand::Val(newdata), idx.clone(), 8);
+        self.store(Operand::Val(ep), v.clone(), IrTy::I64);
+        if front {
+            self.store_i64(h, 8, idx);
+        }
+        let newlen = self.bin(IrBinOp::Add, Operand::Val(len), Operand::int(1), IrTy::I64);
+        self.store_i64(h, 16, newlen);
+        self.terminate(Term::Br(merge_bb));
+        self.switch(fast_bb);
+        let mask = self.bin(IrBinOp::Sub, Operand::Val(cap), Operand::int(1), IrTy::I64);
+        let head = self.load_i64(h, 8);
+        let data = self.load(Operand::Val(h), IrTy::Ptr);
+        let idx = if front {
+            let sum = self.bin(IrBinOp::Add, Operand::Val(head), mask.clone(), IrTy::I64);
+            self.bin(IrBinOp::And, sum, mask, IrTy::I64)
+        } else {
+            let sum = self.bin(IrBinOp::Add, Operand::Val(head), Operand::Val(len), IrTy::I64);
+            self.bin(IrBinOp::And, sum, mask, IrTy::I64)
+        };
+        let ep = self.addr_index(Operand::Val(data), idx.clone(), 8);
+        self.store(Operand::Val(ep), v, IrTy::I64);
+        if front {
+            self.store_i64(h, 8, idx);
+        }
+        let newlen = self.bin(IrBinOp::Add, Operand::Val(len), Operand::int(1), IrTy::I64);
+        self.store_i64(h, 16, newlen);
+        self.terminate(Term::Br(merge_bb));
+        self.switch(merge_bb);
+    }
+
+    fn deque_i64_pop(&mut self, h: Val, def: Operand, front: bool) -> Value {
+        let slot = self.new_alloca(8, 8, Some(IrTy::I64));
+        let len = self.load_i64(h, 16);
+        let empty = self.cmp(CmpOp::Eq, Operand::Val(len), Operand::int(0), IrTy::I64);
+        let empty_bb = self.new_block();
+        let fast_bb = self.new_block();
+        let merge_bb = self.new_block();
+        self.terminate(Term::CondBr { cond: empty, t: empty_bb, f: fast_bb });
+        self.switch(empty_bb);
+        self.store(Operand::Val(slot), def, IrTy::I64);
+        self.terminate(Term::Br(merge_bb));
+        self.switch(fast_bb);
+        let cap = self.load_i64(h, 24);
+        let mask = self.bin(IrBinOp::Sub, Operand::Val(cap), Operand::int(1), IrTy::I64);
+        let data = self.load(Operand::Val(h), IrTy::Ptr);
+        let head = self.load_i64(h, 8);
+        let idx = if front {
+            Operand::Val(head)
+        } else {
+            let sum = self.bin(IrBinOp::Add, Operand::Val(head), Operand::Val(len), IrTy::I64);
+            let last = self.bin(IrBinOp::Sub, sum, Operand::int(1), IrTy::I64);
+            self.bin(IrBinOp::And, last, mask.clone(), IrTy::I64)
+        };
+        let ep = self.addr_index(Operand::Val(data), idx, 8);
+        let v = self.load(Operand::Val(ep), IrTy::I64);
+        self.store(Operand::Val(slot), Operand::Val(v), IrTy::I64);
+        if front {
+            let next = self.bin(IrBinOp::Add, Operand::Val(head), Operand::int(1), IrTy::I64);
+            let newhead = self.bin(IrBinOp::And, next, mask, IrTy::I64);
+            self.store_i64(h, 8, newhead);
+        }
+        let newlen = self.bin(IrBinOp::Sub, Operand::Val(len), Operand::int(1), IrTy::I64);
+        self.store_i64(h, 16, newlen);
+        self.terminate(Term::Br(merge_bb));
+        self.switch(merge_bb);
+        let out = self.load(Operand::Val(slot), IrTy::I64);
+        Value::Scalar(Operand::Val(out), IrTy::I64)
+    }
+
     fn i32_to_bool(&mut self, v: Val) -> Value {
         let cond = self.cmp(CmpOp::Ne, Operand::Val(v), Operand::int(0), IrTy::I32);
         Value::Scalar(cond, IrTy::Bool)
@@ -2537,7 +2671,11 @@ impl<'a> FnLower<'a> {
                 let v = self.extern_call("__flux_hashmap_len", vec![IrTy::Ptr], IrTy::I64, vec![Operand::Val(h)], IrTy::I64).unwrap();
                 Ok(Operand::Val(v))
             }
-            Ty::Deque(_) | Ty::Queue(_) => {
+            Ty::Deque(_) => {
+                let v = self.load_i64(rp, 16);
+                Ok(Operand::Val(v))
+            }
+            Ty::Queue(_) => {
                 let h = self.collection_handle(rp);
                 let v = self.extern_call("__flux_deque_len", vec![IrTy::Ptr], IrTy::I64, vec![Operand::Val(h)], IrTy::I64).unwrap();
                 Ok(Operand::Val(v))
@@ -2930,19 +3068,38 @@ impl<'a> FnLower<'a> {
                 let eal = align_of(&elem, &self.checked.structs, &self.checked.enums);
                 let with_cap = matches!(b, Builtin::DequeWithCapacity | Builtin::QueueWithCapacity);
                 let cap = if with_cap { self.lower_usize_arg(&args[0])? } else { Operand::int(0) };
+                if matches!(ret_ty, Ty::Deque(_)) {
+                    let drop = self.type_drop_callback(&elem);
+                    let clone = self.type_clone_callback(&elem);
+                    let p = self.make_temp(&ret_ty);
+                    let cap_val = self.extern_call(
+                        "__flux_deque_cap_for",
+                        vec![IrTy::I64],
+                        IrTy::I64,
+                        vec![cap],
+                        IrTy::I64,
+                    ).unwrap();
+                    let data = self.extern_call(
+                        "__flux_deque_alloc_data",
+                        vec![IrTy::I64, IrTy::I64, IrTy::I64],
+                        IrTy::Ptr,
+                        vec![Operand::Val(cap_val), Operand::int(esz as i128), Operand::int(eal as i128)],
+                        IrTy::Ptr,
+                    ).unwrap();
+                    self.store(Operand::Val(p.ptr), Operand::Val(data), IrTy::Ptr);
+                    self.store_i64(p.ptr, 8, Operand::int(0));
+                    self.store_i64(p.ptr, 16, Operand::int(0));
+                    self.store_i64(p.ptr, 24, Operand::Val(cap_val));
+                    self.store_i64(p.ptr, 32, Operand::int(esz as i128));
+                    let drop_slot = self.addr(p.ptr, 40);
+                    self.store(Operand::Val(drop_slot), drop, IrTy::Ptr);
+                    let clone_slot = self.addr(p.ptr, 48);
+                    self.store(Operand::Val(clone_slot), clone, IrTy::Ptr);
+                    return Ok(Value::Place(p));
+                }
                 let p = self.make_temp(&ret_ty);
                 let h = match &ret_ty {
-                    Ty::Deque(_) => {
-                        let drop = self.type_drop_callback(&elem);
-                        let clone = self.type_clone_callback(&elem);
-                        self.extern_call(
-                            "__flux_deque_new_ex",
-                            vec![IrTy::I64, IrTy::I64, IrTy::Ptr, IrTy::Ptr, IrTy::I64],
-                            IrTy::Ptr,
-                            vec![Operand::int(esz as i128), Operand::int(eal as i128), drop, clone, cap],
-                            IrTy::Ptr,
-                        ).unwrap()
-                    }
+                    Ty::Deque(_) => unreachable!(),
                     Ty::Queue(_) => self.extern_call(
                         "__flux_queue_new",
                         vec![IrTy::I64, IrTy::I64, IrTy::I64],
@@ -3580,7 +3737,10 @@ impl<'a> FnLower<'a> {
                         let h = self.collection_handle(rp);
                         self.extern_call("__flux_hashmap_clear", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h)], IrTy::Unit);
                     }
-                    Ty::Deque(_) | Ty::Queue(_) => {
+                    Ty::Deque(_) => {
+                        self.extern_call("__flux_deque_clear", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(rp)], IrTy::Unit);
+                    }
+                    Ty::Queue(_) => {
                         let h = self.collection_handle(rp);
                         self.extern_call("__flux_deque_clear", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h)], IrTy::Unit);
                     }
@@ -3832,6 +3992,18 @@ impl<'a> FnLower<'a> {
                 let Ty::HashMap(k, v) = &peeled else { return Err(CompileError::new("internal error: map insert on non-HashMap", e.span)); };
                 let rp = recv_ptr(self)?;
                 let h = self.collection_handle(rp);
+                if matches!((&**k, &**v), (Ty::I64, Ty::I64)) {
+                    let (ko, _) = self.lower_scalar(&args[0])?;
+                    let (vo, _) = self.lower_scalar(&args[1])?;
+                    let r = self.extern_call(
+                        "__flux_hashmap_insert_i64",
+                        vec![IrTy::Ptr, IrTy::I64, IrTy::I64],
+                        IrTy::I32,
+                        vec![Operand::Val(h), ko, vo],
+                        IrTy::I32,
+                    ).unwrap();
+                    return Ok(self.i32_to_bool(r));
+                }
                 let kp = self.spill_arg(&args[0], k)?;
                 let vp = self.spill_arg(&args[1], v)?;
                 let r = self.extern_call(
@@ -3847,6 +4019,18 @@ impl<'a> FnLower<'a> {
                 let Ty::HashMap(k, v) = &peeled else { return Err(CompileError::new("internal error: map remove_or on non-HashMap", e.span)); };
                 let rp = recv_ptr(self)?;
                 let h = self.collection_handle(rp);
+                if matches!((&**k, &**v), (Ty::I64, Ty::I64)) {
+                    let (ko, _) = self.lower_scalar(&args[0])?;
+                    let (def, _) = self.lower_scalar(&args[1])?;
+                    let r = self.extern_call(
+                        "__flux_hashmap_remove_or_i64",
+                        vec![IrTy::Ptr, IrTy::I64, IrTy::I64],
+                        IrTy::I64,
+                        vec![Operand::Val(h), ko, def],
+                        IrTy::I64,
+                    ).unwrap();
+                    return Ok(Value::Scalar(Operand::Val(r), IrTy::I64));
+                }
                 let kp = self.spill_arg(&args[0], k)?;
                 let def = self.spill_arg(&args[1], v)?;
                 let (out_ptr, out_slot) = self.make_out(v)?;
@@ -3863,6 +4047,18 @@ impl<'a> FnLower<'a> {
                 let Ty::HashMap(k, v) = &peeled else { return Err(CompileError::new("internal error: get_or on non-HashMap", e.span)); };
                 let rp = recv_ptr(self)?;
                 let h = self.collection_handle(rp);
+                if matches!((&**k, &**v), (Ty::I64, Ty::I64)) {
+                    let (ko, _) = self.lower_scalar(&args[0])?;
+                    let (def, _) = self.lower_scalar(&args[1])?;
+                    let r = self.extern_call(
+                        "__flux_hashmap_get_or_i64",
+                        vec![IrTy::Ptr, IrTy::I64, IrTy::I64],
+                        IrTy::I64,
+                        vec![Operand::Val(h), ko, def],
+                        IrTy::I64,
+                    ).unwrap();
+                    return Ok(Value::Scalar(Operand::Val(r), IrTy::I64));
+                }
                 let kp = self.spill_arg(&args[0], k)?;
                 let def = self.spill_arg(&args[1], v)?;
                 let (out_ptr, out_slot) = self.make_out(v)?;
@@ -3906,7 +4102,7 @@ impl<'a> FnLower<'a> {
             }
             BuiltinMethod::ToVec => {
                 let rp = recv_ptr(self)?;
-                let h = self.collection_handle(rp);
+                let h = if matches!(peeled, Ty::Deque(_)) { rp } else { self.collection_handle(rp) };
                 let p = self.make_temp(&ret_ty);
                 let name = match &peeled {
                     Ty::HashSet(_) => "__flux_hashset_to_vec",
@@ -3922,10 +4118,9 @@ impl<'a> FnLower<'a> {
             BuiltinMethod::Get => match &peeled {
                 Ty::Deque(elem) => {
                     let rp = recv_ptr(self)?;
-                    let h = self.collection_handle(rp);
                     let idx = self.lower_usize_arg(&args[0])?;
                     let (out_ptr, out_slot) = self.make_out(elem)?;
-                    self.extern_call("__flux_deque_get", vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h), idx, Operand::Val(out_ptr)], IrTy::Unit);
+                    self.extern_call("__flux_deque_get", vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(rp), idx, Operand::Val(out_ptr)], IrTy::Unit);
                     Ok(self.finish_out(out_slot))
                 }
                 Ty::Bytes => {
@@ -3948,9 +4143,15 @@ impl<'a> FnLower<'a> {
                     Ty::Queue(t) if m == BuiltinMethod::PushBack => (**t).clone(),
                     _ => return Err(CompileError::new("internal error: push_back/push_front on unsupported receiver", e.span)),
                 };
+                if matches!(peeled, Ty::Deque(_)) && matches!(&elem, Ty::I64) {
+                    let rp = recv_ptr(self)?;
+                    let (v, _) = self.lower_scalar(&args[0])?;
+                    self.deque_i64_push(rp, v, m == BuiltinMethod::PushFront);
+                    return Ok(Value::Unit);
+                }
                 let rp = recv_ptr(self)?;
                 let val = self.spill_arg(&args[0], &elem)?;
-                let h = self.collection_handle(rp);
+                let h = if matches!(peeled, Ty::Deque(_)) { rp } else { self.collection_handle(rp) };
                 let name = match (&peeled, m) {
                     (Ty::Deque(_), BuiltinMethod::PushFront) => "__flux_deque_push_front",
                     (Ty::Deque(_), _) => "__flux_deque_push_back",
@@ -3962,6 +4163,14 @@ impl<'a> FnLower<'a> {
                 Ok(Value::Unit)
             }
             BuiltinMethod::PopFrontOr | BuiltinMethod::PopBackOr => {
+                if let Ty::Deque(t) = &peeled {
+                    if matches!(&**t, Ty::I64) {
+                        let rp = recv_ptr(self)?;
+                        let (def, _) = self.lower_scalar(&args[0])?;
+                        let v = self.deque_i64_pop(rp, def, m == BuiltinMethod::PopFrontOr);
+                        return Ok(v);
+                    }
+                }
                 let (elem, name) = match (&peeled, m) {
                     (Ty::Deque(t), BuiltinMethod::PopFrontOr) => ((**t).clone(), "__flux_deque_pop_front_or"),
                     (Ty::Deque(t), _) => ((**t).clone(), "__flux_deque_pop_back_or"),
@@ -3971,7 +4180,7 @@ impl<'a> FnLower<'a> {
                     _ => return Err(CompileError::new("internal error: pop_front_or/pop_back_or on unsupported receiver", e.span)),
                 };
                 let rp = recv_ptr(self)?;
-                let h = self.collection_handle(rp);
+                let h = if matches!(peeled, Ty::Deque(_)) { rp } else { self.collection_handle(rp) };
                 let def = self.spill_arg(&args[0], &elem)?;
                 let (out_ptr, out_slot) = self.make_out(&elem)?;
                 self.extern_call(name, vec![IrTy::Ptr, IrTy::Ptr, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h), Operand::Val(def), Operand::Val(out_ptr)], IrTy::Unit);
@@ -3988,7 +4197,7 @@ impl<'a> FnLower<'a> {
                     _ => return Err(CompileError::new("internal error: front_or/back_or/peek_or on unsupported receiver", e.span)),
                 };
                 let rp = recv_ptr(self)?;
-                let h = self.collection_handle(rp);
+                let h = if matches!(peeled, Ty::Deque(_)) { rp } else { self.collection_handle(rp) };
                 let def = self.spill_arg(&args[0], &elem)?;
                 let (out_ptr, out_slot) = self.make_out(&elem)?;
                 self.extern_call(name, vec![IrTy::Ptr, IrTy::Ptr, IrTy::Ptr], IrTy::Unit, vec![Operand::Val(h), Operand::Val(def), Operand::Val(out_ptr)], IrTy::Unit);
@@ -4472,13 +4681,171 @@ impl<'a> FnLower<'a> {
         Ok(self.encode_slot_i64(op, irty, elem, true))
     }
 
-    fn lower_par_loop(&mut self, info: &ParLoopInfo, start: &Expr, end: &Expr) -> Result<(), CompileError> {
+    fn lower_par_range(&mut self, start: &Expr, end: &Expr) -> Result<(Operand, Operand, i128), CompileError> {
         let sty = self.checked.expr_ty[&start.id].clone();
         let (so, sirty) = self.lower_scalar(start)?;
         let start64 = self.to_index_i64(so, sirty, &sty);
         let (eo, eirty) = self.lower_scalar(end)?;
         let end64 = self.to_index_i64(eo, eirty, &sty);
         let flags = if sty.is_signed_int() { 1i128 } else { 0i128 };
+        Ok((start64, end64, flags))
+    }
+
+    fn par_accumulate(&mut self, acc: BindingId, sum: Operand) -> Result<(), CompileError> {
+        let loc = self.binding_locs.get(&acc).cloned().ok_or_else(|| CompileError::new("internal error: missing accumulator binding", Span::default()))?;
+        let irty = ir_scalar_ty(&loc.ty).ok_or_else(|| CompileError::new("internal error: accumulator is not scalar", Span::default()))?;
+        let sum_op = if irty == IrTy::I32 {
+            self.cast(CastOp::Trunc, sum, IrTy::I64, IrTy::I32)
+        } else {
+            sum
+        };
+        let old = self.load(Operand::Val(loc.ptr), irty);
+        let new = self.bin(IrBinOp::Add, Operand::Val(old), sum_op, irty);
+        self.store(Operand::Val(loc.ptr), new, irty);
+        Ok(())
+    }
+
+    fn lower_par_map_repeat(&mut self, ops: &[ParLoopKind], inner_start: &Expr, inner_end: &Expr,
+                            outer_start: Operand, outer_end: Operand, outer_flags: i128) -> Result<(), CompileError> {
+        let (istart, iend, iflags) = self.lower_par_range(inner_start, inner_end)?;
+        let mut args: Vec<Operand> = Vec::new();
+        let mut arg_types: Vec<IrTy> = Vec::new();
+        let op_types = [IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64];
+        let mut shared_esz: Option<u64> = None;
+        let mut shared_fl: u64 = 0;
+        let mut dummy_id: Option<u32> = None;
+        for i in 0..2 {
+            if let Some(op) = ops.get(i) {
+                match op {
+                    ParLoopKind::MapScalar { dst, src, elem_ty, op, scalar } => {
+                        let (dptr, dlen, delem) = self.binding_array_data(*dst)?;
+                        if delem != *elem_ty {
+                            return Err(CompileError::new("internal error: repeated parallel map element type mismatch", Span::default()));
+                        }
+                        let (sptr, slen) = if dst == src {
+                            (dptr.clone(), dlen.clone())
+                        } else {
+                            let (sp, sl, se) = self.binding_array_data(*src)?;
+                            if se != delem {
+                                return Err(CompileError::new("internal error: repeated parallel map source type mismatch", Span::default()));
+                            }
+                            (sp, sl)
+                        };
+                        let (esz, fl) = self.par_elem_layout(&delem);
+                        if let Some(e0) = shared_esz {
+                            if e0 != esz || shared_fl != fl {
+                                return Err(CompileError::new("internal error: repeated parallel map element layout mismatch", Span::default()));
+                            }
+                        } else {
+                            shared_esz = Some(esz);
+                            shared_fl = fl;
+                        }
+                        if dummy_id.is_none() { dummy_id = Some(dptr); }
+                        let scalar_bits = self.par_scalar_bits(scalar, &delem)?;
+                        args.push(Operand::int(0));
+                        args.push(Operand::Val(dptr));
+                        args.push(dlen);
+                        args.push(Operand::Val(sptr.clone()));
+                        args.push(slen.clone());
+                        args.push(Operand::Val(sptr));
+                        args.push(slen);
+                        args.push(Operand::int(*op as i128));
+                        args.push(scalar_bits);
+                        arg_types.extend_from_slice(&op_types);
+                    }
+                    ParLoopKind::Map2 { dst, a, b, elem_ty, op } => {
+                        let (dptr, dlen, delem) = self.binding_array_data(*dst)?;
+                        let (aptr, alen, aelem) = self.binding_array_data(*a)?;
+                        let (bptr, blen, belem) = self.binding_array_data(*b)?;
+                        if delem != *elem_ty || aelem != *elem_ty || belem != *elem_ty {
+                            return Err(CompileError::new("internal error: repeated parallel map element type mismatch", Span::default()));
+                        }
+                        let (esz, fl) = self.par_elem_layout(&delem);
+                        if let Some(e0) = shared_esz {
+                            if e0 != esz || shared_fl != fl {
+                                return Err(CompileError::new("internal error: repeated parallel map element layout mismatch", Span::default()));
+                            }
+                        } else {
+                            shared_esz = Some(esz);
+                            shared_fl = fl;
+                        }
+                        if dummy_id.is_none() { dummy_id = Some(dptr); }
+                        args.push(Operand::int(1));
+                        args.push(Operand::Val(dptr));
+                        args.push(dlen);
+                        args.push(Operand::Val(aptr));
+                        args.push(alen);
+                        args.push(Operand::Val(bptr));
+                        args.push(blen);
+                        args.push(Operand::int(*op as i128));
+                        args.push(Operand::int(0));
+                        arg_types.extend_from_slice(&op_types);
+                    }
+                    _ => {
+                        return Err(CompileError::new("internal error: unsupported repeated parallel map operation", Span::default()));
+                    }
+                }
+            } else {
+                let p = Operand::Val(dummy_id.ok_or_else(|| CompileError::new("internal error: empty repeated parallel map", Span::default()))?);
+                args.push(Operand::int(2));
+                args.push(p.clone());
+                args.push(Operand::int(0));
+                args.push(p.clone());
+                args.push(Operand::int(0));
+                args.push(p);
+                args.push(Operand::int(0));
+                args.push(Operand::int(0));
+                args.push(Operand::int(0));
+                arg_types.extend_from_slice(&op_types);
+            }
+        }
+        let esz = shared_esz.ok_or_else(|| CompileError::new("internal error: empty repeated parallel map", Span::default()))?;
+        args.push(Operand::int(esz as i128));
+        args.push(Operand::int(shared_fl as i128));
+        args.push(istart);
+        args.push(iend);
+        args.push(Operand::int(iflags));
+        args.push(outer_start);
+        args.push(outer_end);
+        args.push(Operand::int(outer_flags));
+        arg_types.extend_from_slice(&[IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64]);
+        self.extern_call("__flux_par_map_repeat", arg_types, IrTy::Unit, args, IrTy::Unit);
+        Ok(())
+    }
+
+    fn lower_par_sum_repeat(&mut self, acc_total: BindingId, array: BindingId, elem_ty: &Ty,
+                            inner_start: &Expr, inner_end: &Expr,
+                            outer_start: Operand, outer_end: Operand, outer_flags: i128) -> Result<(), CompileError> {
+        let (data, len, elem) = self.binding_array_data(array)?;
+        if elem != *elem_ty {
+            return Err(CompileError::new("internal error: repeated parallel sum element type mismatch", Span::default()));
+        }
+        let (esz, _) = self.par_elem_layout(&elem);
+        let (istart, iend, iflags) = self.lower_par_range(inner_start, inner_end)?;
+        let sum = self
+            .extern_call(
+                "__flux_par_sum_range_repeat",
+                vec![IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64, IrTy::I64],
+                IrTy::I64,
+                vec![
+                    Operand::Val(data),
+                    istart,
+                    iend,
+                    len,
+                    Operand::int(esz as i128),
+                    Operand::int(iflags),
+                    outer_start,
+                    outer_end,
+                    Operand::int(outer_flags),
+                ],
+                IrTy::I64,
+            )
+            .unwrap();
+        self.par_accumulate(acc_total, Operand::Val(sum))
+    }
+
+    fn lower_par_loop(&mut self, info: &ParLoopInfo, start: &Expr, end: &Expr) -> Result<(), CompileError> {
+        let (start64, end64, flags) = self.lower_par_range(start, end)?;
         match &info.kind {
             ParLoopKind::Sum { acc, array, elem_ty } => {
                 let (data, len, elem) = self.binding_array_data(*array)?;
@@ -4577,6 +4944,12 @@ impl<'a> FnLower<'a> {
                     ],
                     IrTy::Unit,
                 );
+            }
+            ParLoopKind::MapRepeat { ops, inner_start, inner_end } => {
+                self.lower_par_map_repeat(ops, inner_start, inner_end, start64, end64, flags)?;
+            }
+            ParLoopKind::SumRepeat { acc_total, array, elem_ty, inner_start, inner_end } => {
+                self.lower_par_sum_repeat(*acc_total, *array, elem_ty, inner_start, inner_end, start64, end64, flags)?;
             }
         }
         Ok(())

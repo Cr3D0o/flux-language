@@ -1,0 +1,117 @@
+{
+  "suite": "Part 8 standard-library optimization A/B",
+  "date": "2026-12-30",
+  "system": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "processor": "arm",
+    "cpu_count": 8,
+    "python": "3.9.6",
+    "fluxc": "/Users/kanishk/Documents/Flux_Language/target/release/fluxc",
+    "time_binary": "/usr/bin/time",
+    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "clang++": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)",
+    "fluxc_version": "fluxc 0.3.0"
+  },
+  "notes": {
+    "baseline": "Pre-optimization workspace compiler (HEAD d4d58f7) large benchmark binaries.",
+    "optimized": "Optimized workspace compiler after standard-library optimization pass (uncommitted source changes), same benchmark sources.",
+    "verification": "All three benchmark binaries printed identical stdout to the baseline binaries; official stdlib runner also verified identical output across languages for all 72 variants.",
+    "method": "Interleaved process wall-clock runs of pre-optimization and optimized benchmark binaries built from identical benchmark sources (large sizes); 2 warmups, 9 timed runs per variant; median ms."
+  },
+  "sizes": {
+    "sort_i64": 1000000,
+    "hashmap_i64": 1000000,
+    "deque_i64": 4000000
+  },
+  "benchmarks": {
+    "sort_i64": {
+      "baseline_ms": 44.1355,
+      "baseline_runs_ms": [
+        43.684,
+        44.036,
+        44.1355,
+        43.027,
+        44.9413,
+        46.7172,
+        44.5601,
+        43.349,
+        44.6392
+      ],
+      "baseline_binary_sha256": "a426acedc49e6a8a5b4f79e31a3356f7f64cff1f375ce72ae5d2e9aab822e454",
+      "optimized_ms": 6.5641,
+      "optimized_runs_ms": [
+        6.2922,
+        7.3292,
+        5.9241,
+        6.5641,
+        14.6247,
+        8.3999,
+        6.3327,
+        6.8096,
+        6.5339
+      ],
+      "optimized_binary_sha256": "e5c554026ce6afeba74e22c7d1a8c5834d29979753cde42a7b3f2c516eda9b67",
+      "speedup": 6.7238
+    },
+    "hashmap_i64": {
+      "baseline_ms": 65.2889,
+      "baseline_runs_ms": [
+        68.971,
+        66.2081,
+        68.3399,
+        65.3031,
+        62.9778,
+        63.3524,
+        65.2889,
+        63.2251,
+        63.1557
+      ],
+      "baseline_binary_sha256": "b9e3c2015c00de228e0cbdd0f6baa2399c65ffcc1e6462aa7fcd939a596e578e",
+      "optimized_ms": 44.2734,
+      "optimized_runs_ms": [
+        46.343,
+        44.7539,
+        44.0644,
+        43.214,
+        43.8138,
+        44.2734,
+        44.3191,
+        45.3897,
+        42.9401
+      ],
+      "optimized_binary_sha256": "4021998018c3d436e95529b52f41d5995ab9c1addbcc329304243945b6d32818",
+      "speedup": 1.4747
+    },
+    "deque_i64": {
+      "baseline_ms": 28.6795,
+      "baseline_runs_ms": [
+        28.1597,
+        29.3705,
+        28.8285,
+        29.311,
+        31.974,
+        28.6795,
+        27.9392,
+        27.7914,
+        28.1028
+      ],
+      "baseline_binary_sha256": "c8c91f4c59680db6e162a14b1794e6940783260234ecfaee9a8fd1724779a370",
+      "optimized_ms": 11.9607,
+      "optimized_runs_ms": [
+        11.7096,
+        11.5442,
+        12.0,
+        11.9607,
+        11.8287,
+        11.7263,
+        12.3795,
+        12.2218,
+        13.8691
+      ],
+      "optimized_binary_sha256": "7273f05baa14a1eb272d8bea620da5986430d981021f4738c8692c3984ce6085",
+      "speedup": 2.3978
+    }
+  }
+}

@@ -31,9 +31,10 @@ pub fn layout(ty: &Ty, structs: &[StructInstance], enums: &[EnumInstance]) -> La
         Ty::Bool => plain(1, 1, vec![]),
         Ty::I32 | Ty::F32 => plain(4, 4, vec![]),
         Ty::I64 | Ty::U64 | Ty::Usize | Ty::F64 | Ty::Ref(_, _) | Ty::Ptr(_, _) | Ty::GpuBuf(_) | Ty::GpuShared(_) | Ty::Task(_)
-        | Ty::HashMap(_, _) | Ty::HashSet(_) | Ty::Deque(_) | Ty::Queue(_) | Ty::PriorityQueue(_) | Ty::LinkedList(_) => {
+        | Ty::HashMap(_, _) | Ty::HashSet(_) | Ty::Queue(_) | Ty::PriorityQueue(_) | Ty::LinkedList(_) => {
             plain(8, 8, vec![])
         }
+        Ty::Deque(_) => plain(56, 8, vec![]),
         Ty::Str => plain(16, 8, vec![0, 8]),
         Ty::String | Ty::Vec(_) | Ty::Bytes => plain(24, 8, vec![0, 8, 16]),
         Ty::Array(elem, n) => {

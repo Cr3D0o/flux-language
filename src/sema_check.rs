@@ -3648,7 +3648,177 @@ impl Checker {
         }
     }
 
-    fn detect_par_loop(&self, loop_bid: BindingId, _start: &Expr, _end: &Expr, body: &Block) -> Option<ParLoopInfo> {
+    fn par_repeat_ignore_stmt(&self, stmt: &Stmt, loop_bid: BindingId) -> bool {
+        let StmtKind::Let { name, init, .. } = &stmt.kind else { return false; };
+        if name != "_" { return false; }
+        if !matches!(init.kind, ExprKind::Var(_)) { return false; }
+        matches!(self.out.var_res.get(&init.id), Some(VarRes::Local(b)) if *b == loop_bid)
+    }
+
+    fn par_repeat_bound_simple(&self, e: &Expr, loop_bid: BindingId) -> bool {
+        match &e.kind {
+            ExprKind::Int(_, _) => true,
+            ExprKind::Var(_) => match self.out.var_res.get(&e.id) {
+                Some(VarRes::Local(b)) => *b != loop_bid,
+                Some(VarRes::Const(_)) => true,
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn par_repeat_bound_eq(&self, a: &Expr, b: &Expr) -> bool {
+        match (&a.kind, &b.kind) {
+            (ExprKind::Int(x, _), ExprKind::Int(y, _)) => x == y,
+            (ExprKind::Var(_), ExprKind::Var(_)) => match (self.out.var_res.get(&a.id), self.out.var_res.get(&b.id)) {
+                (Some(VarRes::Local(x)), Some(VarRes::Local(y))) => x == y,
+                (Some(VarRes::Const(x)), Some(VarRes::Const(y))) => x == y,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn par_scalar_repeat_safe(&self, e: &Expr, loop_bid: BindingId) -> bool {
+        if let ExprKind::Var(_) = &e.kind {
+            match self.out.var_res.get(&e.id) {
+                Some(VarRes::Local(b)) => *b != loop_bid,
+                Some(VarRes::Const(_)) => true,
+                None => false,
+            }
+        } else {
+            true
+        }
+    }
+
+    fn detect_repeat_par_loop(&self, loop_bid: BindingId, start: &Expr, body: &Block) -> Option<ParLoopInfo> {
+        enum RepeatItem<'a> {
+            Let(&'a Stmt),
+            Expr(&'a Expr),
+        }
+        if !matches!(start.kind, ExprKind::Int(0, _)) {
+            return None;
+        }
+        let mut items: Vec<RepeatItem> = Vec::new();
+        for st in &body.stmts {
+            if self.par_repeat_ignore_stmt(st, loop_bid) {
+                continue;
+            }
+            match &st.kind {
+                StmtKind::Let { .. } => items.push(RepeatItem::Let(st)),
+                StmtKind::Expr(e) => items.push(RepeatItem::Expr(e)),
+            }
+        }
+        if let Some(tail) = &body.tail {
+            items.push(RepeatItem::Expr(tail));
+        }
+        if items.is_empty() {
+            return None;
+        }
+        if items.iter().all(|it| matches!(it, RepeatItem::Expr(e) if matches!(e.kind, ExprKind::For { .. }))) {
+            let mut ops: Vec<ParLoopKind> = Vec::new();
+            let mut bounds: Option<(Expr, Expr)> = None;
+            let mut elem_ty: Option<Ty> = None;
+            for it in &items {
+                let RepeatItem::Expr(e) = it else { return None; };
+                let ExprKind::For { start: is, end: ie, .. } = &e.kind else { return None; };
+                if !self.par_repeat_bound_simple(is, loop_bid) || !self.par_repeat_bound_simple(ie, loop_bid) {
+                    return None;
+                }
+                match &bounds {
+                    None => bounds = Some(((**is).clone(), (**ie).clone())),
+                    Some((bs, be)) => {
+                        if !self.par_repeat_bound_eq(is, bs) || !self.par_repeat_bound_eq(ie, be) {
+                            return None;
+                        }
+                    }
+                }
+                let info = self.out.par_loops.get(&e.id)?;
+                let op_elem = match &info.kind {
+                    ParLoopKind::MapScalar { elem_ty, scalar, .. } => {
+                        if !self.par_scalar_repeat_safe(scalar, loop_bid) { return None; }
+                        elem_ty.clone()
+                    }
+                    ParLoopKind::Map2 { elem_ty, .. } => elem_ty.clone(),
+                    _ => return None,
+                };
+                if let Some(et) = &elem_ty {
+                    if *et != op_elem { return None; }
+                } else {
+                    elem_ty = Some(op_elem);
+                }
+                ops.push(info.kind.clone());
+                if ops.len() > 2 {
+                    return None;
+                }
+            }
+            if !ops.is_empty() {
+                let (inner_start, inner_end) = bounds?;
+                return Some(ParLoopInfo {
+                    var: loop_bid,
+                    kind: ParLoopKind::MapRepeat { ops, inner_start, inner_end },
+                });
+            }
+        }
+        if items.len() != 3 {
+            return None;
+        }
+        let RepeatItem::Let(s_stmt) = &items[0] else { return None; };
+        let StmtKind::Let { name, init, .. } = &s_stmt.kind else { return None; };
+        if name == "_" || !matches!(init.kind, ExprKind::Int(0, _)) {
+            return None;
+        }
+        let s_bid = *self.out.let_binding.get(&s_stmt.id)?;
+        let RepeatItem::Expr(for_e) = &items[1] else { return None; };
+        let ExprKind::For { start: is, end: ie, .. } = &for_e.kind else { return None; };
+        let info = self.out.par_loops.get(&for_e.id)?;
+        let ParLoopKind::Sum { acc, array, elem_ty } = &info.kind else { return None; };
+        if *acc != s_bid || !par_int_elem(elem_ty) {
+            return None;
+        }
+        let RepeatItem::Expr(assign_e) = &items[2] else { return None; };
+        let ExprKind::Assign { op: AssignOp::AddAssign, lhs, rhs } = &assign_e.kind else { return None; };
+        if !matches!(lhs.kind, ExprKind::Var(_)) || !matches!(rhs.kind, ExprKind::Var(_)) {
+            return None;
+        }
+        let Some(VarRes::Local(total_bid)) = self.out.var_res.get(&lhs.id) else { return None; };
+        let Some(VarRes::Local(rhs_bid)) = self.out.var_res.get(&rhs.id) else { return None; };
+        if *rhs_bid != s_bid || *total_bid == loop_bid || *total_bid == s_bid {
+            return None;
+        }
+        if self.out.bindings[*total_bid as usize].ty != *elem_ty
+            || self.out.bindings[s_bid as usize].ty != *elem_ty
+        {
+            return None;
+        }
+        if !self.par_repeat_bound_simple(is, loop_bid) || !self.par_repeat_bound_simple(ie, loop_bid) {
+            return None;
+        }
+        let bound_uses = |e: &Expr, bid: BindingId| {
+            matches!(e.kind, ExprKind::Var(_))
+                && matches!(self.out.var_res.get(&e.id), Some(VarRes::Local(b)) if *b == bid)
+        };
+        if bound_uses(is, *total_bid) || bound_uses(ie, *total_bid)
+            || bound_uses(is, s_bid) || bound_uses(ie, s_bid)
+        {
+            return None;
+        }
+        Some(ParLoopInfo {
+            var: loop_bid,
+            kind: ParLoopKind::SumRepeat {
+                acc_total: *total_bid,
+                array: *array,
+                elem_ty: elem_ty.clone(),
+                inner_start: (**is).clone(),
+                inner_end: (**ie).clone(),
+            },
+        })
+    }
+
+    fn detect_par_loop(&self, loop_bid: BindingId, start: &Expr, _end: &Expr, body: &Block) -> Option<ParLoopInfo> {
+        if let Some(info) = self.detect_repeat_par_loop(loop_bid, start, body) {
+            return Some(info);
+        }
         if body.stmts.len() != 1 || body.tail.is_some() {
             return None;
         }

@@ -19,6 +19,17 @@ extern void __flux_task_drop(void *handle);
 extern uint64_t __flux_threads(void);
 extern void __flux_pool_shutdown(void);
 extern uint64_t __flux_par_sum_range(const void *data, uint64_t start, uint64_t end, uint64_t len, uint64_t esz, uint64_t flags);
+extern uint64_t __flux_par_sum_range_repeat(const void *data, uint64_t start, uint64_t end, uint64_t len,
+                                            uint64_t esz, uint64_t flags,
+                                            uint64_t outer_start, uint64_t outer_end, uint64_t outer_flags);
+extern void __flux_par_map_repeat(
+    uint64_t op0_kind, void *op0_dst, uint64_t op0_dst_len, const void *op0_a, uint64_t op0_a_len,
+    const void *op0_b, uint64_t op0_b_len, uint64_t op0_code, uint64_t op0_scalar,
+    uint64_t op1_kind, void *op1_dst, uint64_t op1_dst_len, const void *op1_a, uint64_t op1_a_len,
+    const void *op1_b, uint64_t op1_b_len, uint64_t op1_code, uint64_t op1_scalar,
+    uint64_t esz, uint64_t float_elems,
+    uint64_t start, uint64_t end, uint64_t flags,
+    uint64_t outer_start, uint64_t outer_end, uint64_t outer_flags);
 extern void __flux_par_map_scalar(void *dst, uint64_t dst_len, const void *src, uint64_t src_len,
                                    uint64_t start, uint64_t end, uint64_t esz,
                                    uint64_t float_elems, uint64_t op, uint64_t scalar, uint64_t flags);
@@ -541,6 +552,24 @@ static int mode_par_ops(void) {
     uint64_t want_sum = 0;
     for (int i = 50; i < N - 50; i++) want_sum += (uint64_t)(i % 101);
     if (s != want_sum) failures++;
+    uint64_t srep = __flux_par_sum_range_repeat(iv, 50, N - 50, N, 8, 0, 0, 3, 0);
+    if (srep != want_sum * 3u) failures++;
+    if (__flux_par_sum_range_repeat(iv, 50, N - 50, N, 8, 0, 0, 0, 0) != 0) failures++;
+    for (int i = 0; i < N; i++) io[i] = 0;
+    __flux_par_map_repeat(
+        0, io, N, io, N, io, N, 0, 1,
+        2, io, 0, io, 0, io, 0, 0, 0,
+        8, 0,
+        0, N, 0,
+        0, 4, 0);
+    for (int i = 0; i < N; i++) if (io[i] != 4) failures++;
+    __flux_par_map_repeat(
+        1, io, N, iv, N, iv, N, 0, 0,
+        0, io, N, io, N, io, N, 2, 3,
+        8, 0,
+        0, N, 0,
+        0, 2, 0);
+    for (int i = 0; i < N; i++) if (io[i] != iv[i] * 6) failures++;
     free(a); free(b); free(c); free(iv); free(io);
     __flux_pool_shutdown();
     return failures;
@@ -615,6 +644,76 @@ static int mode_worker_fail(void) {
     return 0;
 }
 
+enum { PAR_FB_N = 50000 };
+
+static atomic_int g_par_fb_ready = 0;
+static atomic_int g_par_fb_go = 0;
+
+typedef struct {
+    const uint64_t *data;
+    uint64_t expected;
+    int failures;
+} ParFallbackArgs;
+
+static void *par_fallback_thread(void *arg) {
+    ParFallbackArgs *p = (ParFallbackArgs *)arg;
+    atomic_fetch_add_explicit(&g_par_fb_ready, 1, memory_order_relaxed);
+    while (!atomic_load_explicit(&g_par_fb_go, memory_order_acquire)) usleep(50);
+    for (int r = 0; r < 30; r++) {
+        uint64_t got = __flux_par_sum_range(p->data, 0, PAR_FB_N, PAR_FB_N, sizeof(uint64_t), 0);
+        if (got != p->expected) p->failures++;
+    }
+    return NULL;
+}
+
+static int mode_par_fallback(void) {
+    int failures = 0;
+    setenv("FLUX_THREADS", "8", 1);
+    uint64_t *a = (uint64_t *)malloc(sizeof(uint64_t) * PAR_FB_N);
+    uint64_t *b = (uint64_t *)malloc(sizeof(uint64_t) * PAR_FB_N);
+    uint64_t *c = (uint64_t *)malloc(sizeof(uint64_t) * PAR_FB_N);
+    if (!a || !b || !c) abort();
+    uint64_t ea = 0, eb = 0;
+    for (int i = 0; i < PAR_FB_N; i++) {
+        a[i] = (uint64_t)(i % 13) + 1u;
+        b[i] = (uint64_t)(i % 7) + 2u;
+        c[i] = 0;
+        ea += a[i];
+        eb += b[i];
+    }
+    // Zero-worker pools use the sequential range path for plain and repeat ops.
+    __flux_test_fail_create_after(0);
+    if (__flux_threads() != 0) failures++;
+    if (__flux_par_sum_range(a, 0, PAR_FB_N, PAR_FB_N, 8, 0) != ea) failures++;
+    if (__flux_par_sum_range_repeat(a, 0, PAR_FB_N, PAR_FB_N, 8, 0, 0, 2, 0) != ea * 2u) failures++;
+    __flux_par_map_repeat(
+        0, c, PAR_FB_N, c, PAR_FB_N, c, PAR_FB_N, 0, 1,
+        2, c, 0, c, 0, c, 0, 0, 0,
+        8, 0,
+        0, PAR_FB_N, 0,
+        0, 3, 0);
+    for (int i = 0; i < PAR_FB_N; i++) if (c[i] != 3) failures++;
+    __flux_pool_shutdown();
+    __flux_test_fail_create_after(-1);
+    // Two host threads enter parallel regions together; one gets the fast slot
+    // and the other must complete through the job fallback without deadlock.
+    atomic_store(&g_par_fb_ready, 0);
+    atomic_store(&g_par_fb_go, 0);
+    ParFallbackArgs p1 = { a, ea, 0 };
+    ParFallbackArgs p2 = { b, eb, 0 };
+    pthread_t t1, t2;
+    if (pthread_create(&t1, NULL, par_fallback_thread, &p1) != 0) abort();
+    if (pthread_create(&t2, NULL, par_fallback_thread, &p2) != 0) abort();
+    while (atomic_load_explicit(&g_par_fb_ready, memory_order_acquire) < 2) usleep(50);
+    atomic_store_explicit(&g_par_fb_go, 1, memory_order_release);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    failures += p1.failures + p2.failures;
+    __flux_pool_shutdown();
+    free(a); free(b); free(c);
+    return failures;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "basic";
     int failures = 0;
@@ -628,6 +727,7 @@ int main(int argc, char **argv) {
     else if (strcmp(mode, "worker_fail") == 0) failures = mode_worker_fail();
     else if (strcmp(mode, "channel") == 0) failures = mode_channel();
     else if (strcmp(mode, "par_ops") == 0) failures = mode_par_ops();
+    else if (strcmp(mode, "par_fallback") == 0) failures = mode_par_fallback();
     else if (strcmp(mode, "matmul") == 0) failures = mode_matmul();
     else {
         fprintf(stderr, "unknown mode: %s\n", mode);

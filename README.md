@@ -138,13 +138,37 @@ Fresh rerun of the current tree (`fluxc 0.3.0`, commit `cdfc231`) on Apple M3, m
 | Suite | FLUX versus Rust (median wall time) |
 |---|---|
 | Core CPU (10 workloads) | FLUX faster on 5 (`vec_grow` 0.46×, `matmul` 0.78×, `array_sum` 0.83×, `mem_stream` 0.83×, `poly` 0.92×), parity on 3 (`fib`, `sieve`, `par_sum`), slower on 2 (`str_build` 1.05×, `alloc_churn` 1.12×) |
-| Standard library, large (6 workloads) | FLUX faster on `matmul_f32` (0.68×, worker pool); slower on `hashmap_i64` 1.35×, `sort_i64` 2.65×, `deque_i64` 1.39×, `bytes_rle` 1.18×, `par_sum_f64` 1.08× |
+| Standard library, large (6 workloads) | Baseline snapshot before the optimization follow-up below; see that follow-up for current `sort_i64`, `hashmap_i64` and `deque_i64` results. In the optimized rerun FLUX is faster on five of six workloads; only `bytes_rle` remains slower (1.18×) |
 | Part 11 language features (6 workloads) | Wall time mixed and noisy (near parity within 5% on `enums`, `methods_traits` and `modules`; `closures` and `async` varied in range and ordering across runs, so their ratios are not a stable ranking); `nll` is compile-time only; FLUX compiles all 6 faster (0.29–0.64× compile time) |
-| Concurrency, large, 8 threads (7 workloads) | Parity on `matrix` (1.00×) and `producer_consumer` (1.00×); FLUX much faster on `nested` (0.04×) and `steal` (0.29×); slower on `array` 1.34×, `reduce` 1.10×, `memory` 1.34× |
+| Concurrency, large, 8 threads (7 workloads) | Parity on `matrix` (1.00×) and `producer_consumer` (1.00×); FLUX much faster on `nested` (0.04×) and `steal` (0.29×); slower on `array` 1.34×, `reduce` 1.10×, `memory` 1.34× (baseline snapshot; the concurrency follow-up below updates `array`, `reduce` and `memory`) |
 | Game CPU (2 workloads) | Parity: `particles` 0.99×, `sprites` 1.03×; FLUX Metal sprite render 19.6 ms GPU / 20.2 ms wall vs native Metal 47.0 / 47.4 ms |
 | GPU Metal (8 workloads) | FLUX Metal wall time below Rust CPU on 7 of 8 (Rust rows are CPU baselines); within 0.84–1.09× of native Metal wall time, faster on `matmul` and `multi` in this run |
 
-FLUX compiles faster (core CPU cold compile 49–76 ms versus 94–274 ms for Rust apart from one 650 ms outlier; Part 11 compile time 0.29–0.64× Rust) and produces 33.7–54.0 KB binaries versus 436.6–483.6 KB for Rust on these suites (decimal KB), but **FLUX does not beat Rust overall**: Rust remains faster on standard-library sort, hash map, deque, RLE and parallel reductions, on `alloc_churn` and `str_build`, and on array/reduce/memory concurrency loops. Timings come from a shared, unpinned machine, so small differences are noise.
+FLUX compiles faster (core CPU cold compile 49–76 ms versus 94–274 ms for Rust apart from one 650 ms outlier; Part 11 compile time 0.29–0.64× Rust) and produces 33.7–54.0 KB binaries versus 436.6–483.6 KB for Rust on these suites (decimal KB), but **FLUX does not beat Rust overall**: in the original full comparison, Rust was faster on standard-library sort, hash map, deque, RLE and parallel reductions, on `alloc_churn` and `str_build`, and on array/reduce/memory concurrency loops. The standard-library optimization follow-up below changes the `sort_i64`, `hashmap_i64` and `deque_i64` results; `bytes_rle` remains slower. The concurrency optimization follow-up below changes the `array`, `reduce` and `memory` results. Timings come from a shared, unpinned machine, so small differences are noise.
+
+### Standard-library optimization follow-up (December 30, 2026)
+
+Follow-up rerun after optimizing the three largest standard-library gaps. Large sizes, same Apple M3 host and methodology; the runner checked that all 72 variants produced identical output across languages. Full tables, code changes and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#standard-library-optimization-pass-december-30-2026). Raw snapshots: [optimized stdlib](benchmarks/results/stdlib_2026-12-30_opt.json), [baseline stdlib](benchmarks/results/stdlib_2026-12-30.json), [interleaved A/B](benchmarks/results/stdlib_2026-12-30_ab.json).
+
+| Workload (large) | FLUX optimized | FLUX baseline | Rust | Optimized FLUX / Rust | Interleaved A/B speedup |
+|---|---:|---:|---:|---:|---:|
+| `sort_i64` (1,000,000) | 6.75 ms | 54.55 ms | 19.55 ms | 0.35× | 6.72× |
+| `hashmap_i64` (1,000,000) | 54.59 ms | 88.08 ms | 67.05 ms | 0.81× | 1.47× |
+| `deque_i64` (4,000,000) | 13.72 ms | 37.97 ms | 20.14 ms | 0.68× | 2.40× |
+
+On the official rerun, FLUX is faster than Rust on all three optimized workloads, plus `par_sum_f64` and `matmul_f32`; `bytes_rle` remains 1.18× slower. Baseline and optimized medians come from separate runs on a shared machine (10–30% run-to-run variation), so the interleaved pre/post binary runs (2 warm-ups, 9 alternating runs, median wall time) isolate the speedup better. `sort_i64` now uses stable radix sort for integer types, `HashMap<i64, i64>` uses direct scalar runtime operations, and `Deque<i64>` keeps its ring inline with inlined hot operations. These optimizations specialize integer sort and `HashMap<i64, i64>`/`Deque<i64>` operations; floating-point stable sort keeps merge sort, non-`i64` maps keep the generic callback ABI, and non-`i64` deques keep generic element operations on the new inline ring (all `Deque<T>` values use the inline 56-byte ring). No overall FLUX-versus-Rust claim is changed.
+
+### Concurrency optimization follow-up (December 30, 2026)
+
+Follow-up rerun after reducing parallel-loop dispatch overhead and fusing repeated canonical map and sum loops. Full tables, changes and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#concurrency-optimization-pass-december-30-2026). Raw snapshots: [optimized concurrency](benchmarks/results/concurrency_2026-12-30_opt.json), [baseline concurrency](benchmarks/results/concurrency_2026-12-30.json), [interleaved A/B](benchmarks/results/concurrency_2026-12-30_ab.json).
+
+| Workload (large, 8 threads) | FLUX optimized | FLUX baseline | Rust | Optimized FLUX / Rust | Interleaved A/B speedup |
+|---|---:|---:|---:|---:|---:|
+| `array` | 8.46 ms | 15.38 ms | 9.36 ms | 0.90× | 1.44× |
+| `reduce` | 9.31 ms | 21.35 ms | 17.23 ms | 0.54× | 2.19× |
+| `memory` | 7.44 ms | 13.05 ms | 8.50 ms | 0.88× | 1.50× |
+
+On the official rerun FLUX is faster than Rust on all three optimized workloads at 8 threads and ahead of the C and C++ rows in that run; at 1 thread `array` and `memory` remain slower than Rust, while `reduce` is faster because the repeated integer sum does one pass and scales the result. Baseline and optimized medians come from separate runs on a shared machine, so the interleaved pre/post binary runs (2 warm-ups, 20 alternating-order runs at 8 threads, median wall time) isolate the speedup better. The runtime fast path uses a stack context and generation handshake instead of one job per task for a single active parallel region; compiler fusion handles repeated same-bounds map loops and invariant-bound integer repeated sums only, and other loop shapes keep existing lowering and fallback semantics. The rest of the concurrency suite (`matrix`, `nested`, `steal`, `producer_consumer`) was rerun too; `producer_consumer` remains at parity and the other rows remain ahead of Rust, though their shifts are not attributed to this pass; no overall FLUX-versus-Rust claim is changed.
 
 ### Earlier CPU/memory pass (Part 1–2, December 21, 2026)
 

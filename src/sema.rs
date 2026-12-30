@@ -563,6 +563,8 @@ pub enum ParLoopKind {
     Sum { acc: BindingId, array: BindingId, elem_ty: Ty },
     MapScalar { dst: BindingId, src: BindingId, elem_ty: Ty, op: u64, scalar: Expr },
     Map2 { dst: BindingId, a: BindingId, b: BindingId, elem_ty: Ty, op: u64 },
+    MapRepeat { ops: Vec<ParLoopKind>, inner_start: Expr, inner_end: Expr },
+    SumRepeat { acc_total: BindingId, array: BindingId, elem_ty: Ty, inner_start: Expr, inner_end: Expr },
 }
 
 #[derive(Clone, Debug)]

@@ -104,7 +104,10 @@ self/total/max accumulation, bounded depth 256 and overflow tracking. Thread CPU
 comes from `getrusage(RUSAGE_SELF)`; worker utilisation combines top-level
 function time with measured task execution time. Task runtime hooks record
 spawn, execute, join wall/wait/sleep, idle and steal events, which expose
-scheduling overhead and contention. Function timing is wall-based per thread;
+scheduling overhead and contention. Single-active-region fast-path parallel
+loops bypass job creation and these task hooks, so their chunk work is not
+included in `tasks` spawn/execute/join counters; fallback job-path regions are
+counted normally. Function timing is wall-based per thread;
 the profile separately reports system/user CPU time and CPU utilisation.
 
 ### GPU (Metal and portable backends)

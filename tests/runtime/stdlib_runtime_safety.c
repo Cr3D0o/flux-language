@@ -692,7 +692,7 @@ static void test_sorts_search(void) {
     double nanv = NAN;
     int64_t ni = __flux_binary_search(uf, 6000, FK_F64, &nanv);
     CHECK(ni >= 0 && isnan(uf[ni]), "binary search NaN");
-    /* Large stable sort exercises merge sort growth. */
+    /* Large stable integer sort exercises the radix path. */
     int64_t big[40000];
     for (int i = 0; i < 40000; i++) big[i] = (int64_t)(rng_next() % 100000);
     __flux_sort_data(big, 40000, FK_I64);
