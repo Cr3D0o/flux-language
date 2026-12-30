@@ -49,18 +49,24 @@ int main(void) {
     __flux_prof_alloc_hook(a, 64, 0);
     void *b = malloc(100);
     __flux_prof_alloc_hook(b, 100, 0);
+    // Keep the following chunk occupied so realloc must move the block,
+    // matching the expected lifecycle on every allocator.
+    void *guard_b = malloc(64);
     void *c = realloc(b, 200);
     __flux_prof_realloc_hook(b, c, 100, 200, 0);
     free(c);
     __flux_prof_free_hook(c);
     free(a);
     __flux_prof_free_hook(a);
+    free(guard_b);
     void *d = malloc(128);
     __flux_prof_alloc_hook(d, 128, 0);
+    void *guard_d = malloc(64);
     void *e = realloc(d, 300);
     __flux_prof_realloc_hook(d, e, 128, 300, 0);
     free(e);
     __flux_prof_free_hook(e);
+    free(guard_d);
     // Deliberate leak: 77 bytes remains live at flush.
     void *leak = malloc(77);
     size_t touch = 77;

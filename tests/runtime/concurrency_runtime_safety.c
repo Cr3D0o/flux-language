@@ -1,5 +1,7 @@
 // Runtime-level concurrency safety and race-stress harness. Build with
 // -DFLUX_RUNTIME_TEST so worker-creation failure can be injected.
+// Strict -std=c11 hides POSIX helpers on glibc unless asked for explicitly.
+#define _DEFAULT_SOURCE
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>

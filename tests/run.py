@@ -247,6 +247,9 @@ def main():
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", getattr(rr, 'stdout', None), "stderr:", r.stderr[:500])
+            if dis is not None:
+                print("  disasm rc:", dis.returncode, "stderr:", dis.stderr[:300])
+                print("  disasm head:", " | ".join(dis.stdout.splitlines()[:25])[:1000])
     # Incremental build cache: identical builds reuse the cached binary, and a
     # source change must miss the cache and produce the new result.
     with tempfile.TemporaryDirectory() as td:
