@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_FLUXC = ROOT / "target" / "release" / "fluxc"
 FLUXC = Path(os.environ.get("FLUXC", str(DEFAULT_FLUXC if DEFAULT_FLUXC.exists() else ROOT / "target" / "debug" / "fluxc")))
 ASYNC_EXPECTED = "42\n40\n91\n720\ntrue\n5\n10\n99\n3\n7\n42\n45\n10100\n21\n16\n101\n5"
+ASYNC_OWNED_EXPECTED = "owned\nkeep\nitem\n5\n9\n5\n110\nmsg\n18\n16\n7\n51\nnested\nspawned\n11\nspawngen\n123\nsecond"
 IO_EXPECTED = """Point { x: 3, y: -4 }!
 Point { x: 3, y: -4 }
 Point { x: 1, y: 2 }
@@ -384,6 +385,22 @@ def main():
     if not async_ok:
         failures += 1
         print("  ", async_details)
+    # Owned task payloads/results, async methods, generic async functions and
+    # Task destructors must also be identical across worker counts.
+    async_owned_file = ROOT / "tests" / "runtime" / "language_async_owned.flux"
+    async_owned_ok = True
+    async_owned_details = []
+    for workers in ("1", "2", "4", "8"):
+        env = dict(os.environ)
+        env["FLUX_THREADS"] = workers
+        r = run([str(FLUXC), "run", str(async_owned_file)], env=env)
+        if r.returncode != 0 or r.stdout.strip() != ASYNC_OWNED_EXPECTED:
+            async_owned_ok = False
+            async_owned_details.append((workers, r.returncode, r.stdout[:300], r.stderr[:300]))
+    print(f"{'PASS' if async_owned_ok else 'FAIL'} runtime async owned payloads/methods/generics deterministic across worker counts")
+    if not async_owned_ok:
+        failures += 1
+        print("  ", async_owned_details)
     # Auto-parallel loops must also work through collection reference parameters.
     ref_file = ROOT / "tests" / "runtime" / "concurrency_ref_params.flux"
     r = run([str(FLUXC), "run", str(ref_file), "--stats"])
@@ -407,7 +424,7 @@ def main():
             str(ROOT / "tests" / "runtime" / "concurrency_runtime_safety.c"),
             "-o", str(harness),
         ])
-        modes = ("basic", "nested", "cancel", "cancel_running", "stress",
+        modes = ("basic", "nested", "cancel", "cancel_running", "task_drop", "stress",
                  "event", "worker_fail", "channel", "par_ops", "matmul")
         if rb.returncode == 0:
             for mode in modes:
@@ -554,6 +571,18 @@ def main():
                     print("  rc:", rl.returncode, text[-800:])
             else:
                 print("SKIP closure runtime ownership leak check (build failed)")
+            async_owned_exe = td / "language_async_owned"
+            bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "language_async_owned.flux"), "-o", str(async_owned_exe)])
+            if bb.returncode == 0 and async_owned_exe.exists():
+                rl = run(["leaks", "--atExit", "--", str(async_owned_exe)])
+                text = rl.stdout + rl.stderr
+                ok = "0 leaks for 0 total leaked bytes" in text
+                print(f"{'PASS' if ok else 'FAIL'} async ownership leak check (leaks)")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rl.returncode, text[-800:])
+            else:
+                print("SKIP async ownership leak check (build failed)")
     for name, msg in (
         ("par_bounds_fail.flux", "bounds check failed"),
         ("par_matmul_len_fail.flux", "parallel matrix length mismatch"),
@@ -688,6 +717,7 @@ def main():
                 ("examples/vec_nested_grow.flux", "20\n1980"),
                 ("tests/runtime/repeated_spawn.flux", "40000"),
                 ("tests/runtime/language_async.flux", ASYNC_EXPECTED),
+                ("tests/runtime/language_async_owned.flux", ASYNC_OWNED_EXPECTED),
             ):
                 name = Path(rel).name
                 exe = td / (Path(name).stem + "_scribble")
@@ -1706,11 +1736,16 @@ def main():
     async_messages = {
         "bad_async_double_await.flux": "use of moved value 't'",
         "bad_async_await_non_task.flux": "join and .await expect a Task<T>, found i64",
-        "bad_async_param_non_scalar.flux": "async function 'f' parameter 's' must be a Copy scalar value in this milestone (got String)",
-        "bad_async_return_non_scalar.flux": "async function 'f' must return a Copy scalar value or unit in this milestone (got String)",
-        "bad_async_method.flux": "async methods are not supported yet; use async free functions",
+        "bad_async_param_borrowed.flux": "async function 'f' parameter 's' must be an owned value (got &String)",
+        "bad_async_return_str.flux": "async function 'f' must return an owned value or unit (got str)",
+        "bad_async_method_borrowed_self.flux": "parameter 'self' must be an owned value",
+        "bad_async_receiver_mutated_by_arg.flux": "cannot mutate 'h' while it is borrowed",
+        "bad_method_receiver_mutated_by_arg.flux": "cannot mutate 'h' while it is borrowed",
         "bad_async_trait_method.flux": "async trait methods are not supported yet; use async free functions",
-        "bad_async_generic.flux": "generic async functions are not supported yet",
+        "bad_async_trait_impl_method.flux": "async trait methods are not supported yet; use async free functions",
+        "bad_async_generic_borrowed.flux": "async function 'first' parameter 'x' must be an owned value (got &String)",
+        "bad_task_payload_borrowed.flux": "Task payload must be an owned value or unit (got &String)",
+        "bad_spawn_borrowed.flux": "spawn target 'f' parameter 'x' must be an owned value (got &i64)",
         "bad_async_main.flux": "'main' must be a normal, non-generic function",
         "bad_async_spawn.flux": "spawn cannot target an async function; call it directly and await the returned Task",
         "bad_async_block.flux": "async blocks are not supported yet; define an async fn instead",

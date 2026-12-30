@@ -160,12 +160,12 @@ Language and compiler:
   non-escaping borrowed captures; there is still no lifetime-parameter syntax. Raw pointers require `unsafe`; shared mutable concurrency through raw
   pointers remains the programmer's responsibility (no atomics or mutex
   builtins).
-- `spawn`/`join` accept non-generic functions with `Copy` scalar arguments and
-  returns; channels carry only `i64` with a fixed 64-slot live table; unjoined
-  `Task<T>` handles leak because `Task` has no destructor. Part 11 adds an
-  eager-task `async fn`/`.await` foundation with `Copy` scalar or unit payloads;
-  lazy `Future`/`poll` scheduling and async methods/traits/generics/blocks are
-  still absent.
+- `spawn`/`join` and `async fn` tasks support owned payloads/results and a
+  `Task<T>` destructor; channels carry only `i64` with a fixed 64-slot live
+  table. The unreleased async completion adds unawaited-task cleanup, owned
+  payloads/results, async inherent/associated methods and generic async
+  functions; lazy `Future`/`poll` scheduling, async blocks/trait methods,
+  borrowed/scoped payloads and task error propagation remain absent.
 - GPU element types are `f32` and `i32`; no atomics, textures, multiple
   queues/streams, device-side dynamic parallelism, `float4` vector loads or
   automatic kernel fusion. `sched.*` adaptive scheduling is Metal-only.

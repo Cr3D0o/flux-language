@@ -1069,8 +1069,8 @@ impl Checker {
             });
             let mut declared_methods = HashSet::new();
             for m in &imp.methods {
-                if m.is_async {
-                    return Err(CompileError::new("async methods are not supported yet; use async free functions", m.span));
+                if m.is_async && imp.trait_name.is_some() {
+                    return Err(CompileError::new("async trait methods are not supported yet; use async free functions", m.span));
                 }
                 if !declared_methods.insert(m.name.clone()) {
                     return Err(CompileError::new(format!("duplicate method '{}' in impl block", m.name), m.span));
@@ -1158,9 +1158,6 @@ impl Checker {
         mut m: FnDecl,
         trait_vis: Option<(bool, Vec<String>, Option<String>)>,
     ) -> Result<MethodEntry, CompileError> {
-        if m.is_async {
-            return Err(CompileError::new("async methods are not supported yet; use async free functions", m.span));
-        }
         if m.type_params.len() != m.type_bounds.len() {
             return Err(CompileError::new("internal error: mismatched method type bounds", m.span));
         }
@@ -1222,9 +1219,6 @@ impl Checker {
 
     fn collect_fn(&mut self, f: FnDecl, is_extern: bool) -> Result<(), CompileError> {
         let _ = is_extern;
-        if f.is_async && !f.type_params.is_empty() {
-            return Err(CompileError::new("generic async functions are not supported yet", f.span));
-        }
         if RESERVED_FNS.contains(&f.name.as_str()) {
             return Err(CompileError::new(format!("'{}' is a reserved builtin name", f.name), f.span));
         }
@@ -1510,8 +1504,8 @@ impl Checker {
                         return Err(CompileError::new("Task expects exactly one type argument", span));
                     }
                     let inner = self.resolve_type(&args[0], env, false)?;
-                    if !is_task_scalar(&inner) {
-                        return Err(CompileError::new("Task payload must be a Copy scalar type", span));
+                    if !is_task_value_ty(&inner, &self.out.structs, &self.out.enums) {
+                        return Err(CompileError::new(format!("Task payload must be an owned value or unit (got {})", display_ty_with(&inner, &self.out.structs, &self.out.enums)), span));
                     }
                     return Ok(Ty::Task(Box::new(inner)));
                 }
@@ -1842,8 +1836,24 @@ fn is_primitive_type_name(name: &str) -> bool {
     matches!(name, "bool" | "i32" | "i64" | "u64" | "usize" | "f32" | "f64" | "str" | "String" | "Bytes")
 }
 
-fn is_task_scalar(ty: &Ty) -> bool {
-    matches!(ty, Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64)
+/// Returns true when `ty` is an owned, self-contained value that can cross a
+/// task boundary without borrowing caller storage. Raw pointers, references,
+/// `str` slices, GPU shared handles, and callables are rejected.
+pub fn is_task_value_ty(ty: &Ty, structs: &[StructInstance], enums: &[EnumInstance]) -> bool {
+    match ty {
+        Ty::Unit | Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64
+        | Ty::String | Ty::Bytes | Ty::GpuBuf(_) => true,
+        Ty::Never | Ty::Str | Ty::Ref(_, _) | Ty::Ptr(_, _) | Ty::Slice(_, _) | Ty::Fn(_, _)
+        | Ty::Closure(_) | Ty::GpuShared(_) => false,
+        Ty::Vec(t) | Ty::Array(t, _) | Ty::HashSet(t) | Ty::Deque(t) | Ty::Queue(t)
+        | Ty::PriorityQueue(t) | Ty::LinkedList(t) | Ty::Task(t) => is_task_value_ty(t, structs, enums),
+        Ty::HashMap(k, v) => is_task_value_ty(k, structs, enums) && is_task_value_ty(v, structs, enums),
+        Ty::Struct(id) => structs[*id as usize].fields.iter().all(|(_, t)| is_task_value_ty(t, structs, enums)),
+        Ty::Enum(id) => enums[*id as usize]
+            .variants
+            .iter()
+            .all(|v| v.fields.iter().all(|(_, t)| is_task_value_ty(t, structs, enums))),
+    }
 }
 
 fn type_contains_ref(ty: &Ty) -> bool {

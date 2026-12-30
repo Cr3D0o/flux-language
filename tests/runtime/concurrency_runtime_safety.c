@@ -9,8 +9,11 @@
 #include <unistd.h>
 
 extern void *__flux_task_spawn(void *entry, const void *args, uint64_t args_size, uint64_t result_size);
+extern void *__flux_task_spawn_ex(void *entry, const void *args, uint64_t args_size, uint64_t result_size,
+                                  void *args_drop, void *result_drop);
 extern void __flux_task_join(void *handle, void *result_out);
 extern void __flux_task_cancel(void *handle);
+extern void __flux_task_drop(void *handle);
 extern uint64_t __flux_threads(void);
 extern void __flux_pool_shutdown(void);
 extern uint64_t __flux_par_sum_range(const void *data, uint64_t start, uint64_t end, uint64_t len, uint64_t esz, uint64_t flags);
@@ -197,6 +200,131 @@ static int mode_cancel_running(void) {
     }
     __flux_pool_shutdown();
     return 0;
+}
+
+static atomic_int g_drop_args_calls = 0;
+static atomic_int g_drop_result_calls = 0;
+static atomic_int g_drop_entries = 0;
+
+static void drop_args_callback(void *value) {
+    atomic_fetch_add_explicit(&g_drop_args_calls, 1, memory_order_relaxed);
+    if (value) ((int64_t *)value)[0] = -77;
+}
+
+static void drop_result_callback(void *value) {
+    atomic_fetch_add_explicit(&g_drop_result_calls, 1, memory_order_relaxed);
+    if (value) ((int64_t *)value)[0] = -88;
+}
+
+static void entry_drop_record(const void *args, void *result) {
+    atomic_fetch_add_explicit(&g_drop_entries, 1, memory_order_relaxed);
+    *(int64_t *)result = ((const int64_t *)args)[0] + 5;
+}
+
+typedef struct {
+    void *started;
+    void *release;
+} BlockArgs;
+
+static void entry_drop_block(const void *args, void *result) {
+    const BlockArgs *in = (const BlockArgs *)args;
+    __flux_completion_signal(in->started);
+    __flux_completion_wait(in->release);
+    *(int64_t *)result = 1;
+}
+
+typedef struct {
+    int64_t value;
+    void *done;
+} DropSignalArgs;
+
+static void entry_drop_signal(const void *args, void *result) {
+    const DropSignalArgs *in = (const DropSignalArgs *)args;
+    atomic_fetch_add_explicit(&g_drop_entries, 1, memory_order_relaxed);
+    *(int64_t *)result = in->value + 5;
+    __flux_completion_signal(in->done);
+}
+
+static int mode_task_drop(void) {
+    int failures = 0;
+    setenv("FLUX_THREADS", "1", 1);
+    if (__flux_threads() != 1) {
+        fprintf(stderr, "task_drop: expected 1 worker, got %llu\n", (unsigned long long)__flux_threads());
+        return 1;
+    }
+    void *started = __flux_completion_new();
+    void *release = __flux_completion_new();
+    BlockArgs ba = { started, release };
+    void *blocker = __flux_task_spawn((void *)entry_drop_block, &ba, sizeof(ba), sizeof(int64_t));
+    __flux_completion_wait(started);
+
+    /* Worker is blocked: the dropped pending job is skipped, drops its args,
+       and never calls the entry or the result destructor. */
+    atomic_store(&g_drop_args_calls, 0);
+    atomic_store(&g_drop_result_calls, 0);
+    atomic_store(&g_drop_entries, 0);
+    int64_t pending_arg = 5;
+    void *pending = __flux_task_spawn_ex((void *)entry_drop_record, &pending_arg,
+                                         sizeof(pending_arg), sizeof(int64_t),
+                                         (void *)drop_args_callback, (void *)drop_result_callback);
+    __flux_task_drop(pending);
+    if (atomic_load(&g_drop_args_calls) != 1 || atomic_load(&g_drop_result_calls) != 0
+        || atomic_load(&g_drop_entries) != 0) {
+        fprintf(stderr, "task_drop: pending drop counts args=%d result=%d entries=%d\n",
+                atomic_load(&g_drop_args_calls), atomic_load(&g_drop_result_calls), atomic_load(&g_drop_entries));
+        failures++;
+    }
+
+    __flux_completion_signal(release);
+    int64_t blocked = 0;
+    __flux_task_join(blocker, &blocked);
+    if (blocked != 1) {
+        fprintf(stderr, "task_drop: blocked task result %lld\n", (long long)blocked);
+        failures++;
+    }
+
+    /* Dropping a completed task destroys its unclaimed result only; the entry
+       already consumed and dropped its own arguments. */
+    atomic_store(&g_drop_args_calls, 0);
+    atomic_store(&g_drop_result_calls, 0);
+    atomic_store(&g_drop_entries, 0);
+    void *done = __flux_completion_new();
+    DropSignalArgs da = { 7, done };
+    void *completed = __flux_task_spawn_ex((void *)entry_drop_signal, &da,
+                                           sizeof(da), sizeof(int64_t),
+                                           (void *)drop_args_callback, (void *)drop_result_callback);
+    __flux_completion_wait(done);
+    __flux_task_drop(completed);
+    if (atomic_load(&g_drop_args_calls) != 0 || atomic_load(&g_drop_result_calls) != 1
+        || atomic_load(&g_drop_entries) != 1) {
+        fprintf(stderr, "task_drop: completed drop counts args=%d result=%d entries=%d\n",
+                atomic_load(&g_drop_args_calls), atomic_load(&g_drop_result_calls), atomic_load(&g_drop_entries));
+        failures++;
+    }
+    __flux_completion_free(done);
+
+    /* Joining transfers the result to the caller and suppresses both hooks. */
+    atomic_store(&g_drop_args_calls, 0);
+    atomic_store(&g_drop_result_calls, 0);
+    atomic_store(&g_drop_entries, 0);
+    int64_t join_arg = 9;
+    void *joined = __flux_task_spawn_ex((void *)entry_drop_record, &join_arg,
+                                        sizeof(join_arg), sizeof(int64_t),
+                                        (void *)drop_args_callback, (void *)drop_result_callback);
+    int64_t joined_value = 0;
+    __flux_task_join(joined, &joined_value);
+    if (joined_value != 14 || atomic_load(&g_drop_args_calls) != 0
+        || atomic_load(&g_drop_result_calls) != 0 || atomic_load(&g_drop_entries) != 1) {
+        fprintf(stderr, "task_drop: join result=%lld counts args=%d result=%d entries=%d\n",
+                (long long)joined_value, atomic_load(&g_drop_args_calls),
+                atomic_load(&g_drop_result_calls), atomic_load(&g_drop_entries));
+        failures++;
+    }
+
+    __flux_pool_shutdown();
+    __flux_completion_free(started);
+    __flux_completion_free(release);
+    return failures;
 }
 
 typedef struct {
@@ -492,6 +620,7 @@ int main(int argc, char **argv) {
     else if (strcmp(mode, "nested") == 0) failures = mode_nested();
     else if (strcmp(mode, "cancel") == 0) failures = mode_cancel();
     else if (strcmp(mode, "cancel_running") == 0) failures = mode_cancel_running();
+    else if (strcmp(mode, "task_drop") == 0) failures = mode_task_drop();
     else if (strcmp(mode, "stress") == 0) failures = mode_stress();
     else if (strcmp(mode, "event") == 0) failures = mode_event();
     else if (strcmp(mode, "worker_fail") == 0) failures = mode_worker_fail();

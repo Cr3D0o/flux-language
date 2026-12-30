@@ -230,16 +230,16 @@ impl Checker {
             }
             let display_name = module_qualified_name(&decl.name, &decl.module_path);
             for ((pname, pty), p) in params.iter().zip(decl.params.iter()) {
-                if !is_task_scalar(pty) {
+                if !is_task_value_ty(pty, &self.out.structs, &self.out.enums) {
                     return Err(CompileError::new(
-                        format!("async function '{}' parameter '{}' must be a Copy scalar value in this milestone (got {})", display_name, pname, display_ty(pty)),
+                        format!("async function '{}' parameter '{}' must be an owned value (got {})", display_name, pname, display_ty_with(pty, &self.out.structs, &self.out.enums)),
                         p.span,
                     ));
                 }
             }
-            if !is_task_scalar(&ret) && ret != Ty::Unit {
+            if ret != Ty::Unit && !is_task_value_ty(&ret, &self.out.structs, &self.out.enums) {
                 return Err(CompileError::new(
-                    format!("async function '{}' must return a Copy scalar value or unit in this milestone (got {})", display_name, display_ty(&ret)),
+                    format!("async function '{}' must return an owned value or unit (got {})", display_name, display_ty_with(&ret, &self.out.structs, &self.out.enums)),
                     decl.span,
                 ));
             }
@@ -2049,6 +2049,9 @@ impl Checker {
                 return Err(CompileError::new(format!("argument {} to '{name}' has type {}, expected {}", i + 1, display_ty(&at), display_ty(pt)), a.span));
             }
         }
+        if inst.is_async {
+            return self.check_async_call(e, &inst);
+        }
         let kind = if inst.is_extern { CallKind::Extern(inst.name.clone()) } else { CallKind::Fn(inst.name.clone()) };
         let ret = inst.ret.clone();
         self.out.call_info.insert(e.id, CallInfo { kind, ret: ret.clone() });
@@ -2559,6 +2562,9 @@ impl Checker {
                 return Err(CompileError::new(format!("argument {} to method '{name}' has type {}, expected {}", i + 1, display_ty(&at), display_ty(pt)), a.span));
             }
         }
+        if inst.is_async {
+            return Ok(Some(self.check_async_call(e, &inst)?));
+        }
         let ret = inst.ret.clone();
         self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Fn(inst.name.clone()), ret: ret.clone() });
         Ok(Some(ret))
@@ -2636,6 +2642,9 @@ impl Checker {
                                                 return Err(CompileError::new(format!("argument {} to '{}::{}' has type {}, expected {}", i + 1, type_name, assoc_name, self.describe_ty(&arg_tys[i]), self.describe_ty(pt)), a.span));
                                             }
                                         }
+                                        if inst.is_async {
+                                            return Ok(Some(self.check_async_call(e, &inst)?));
+                                        }
                                         let ret = inst.ret.clone();
                                         self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Fn(inst.name.clone()), ret: ret.clone() });
                                         return Ok(Some(ret));
@@ -2703,6 +2712,9 @@ impl Checker {
             if !self.types_match(&at, pt) {
                 return Err(CompileError::new(format!("argument {} to '{}::{}' has type {}, expected {}", i + 1, type_name, assoc_name, self.describe_ty(&at), self.describe_ty(pt)), a.span));
             }
+        }
+        if inst.is_async {
+            return Ok(Some(self.check_async_call(e, &inst)?));
         }
         let ret = inst.ret.clone();
         self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Fn(inst.name.clone()), ret: ret.clone() });
@@ -3976,16 +3988,27 @@ impl Checker {
         if self.out.fn_by_name.get(&target).map(|&i| self.out.functions[i].is_async).unwrap_or(false) {
             return Err(CompileError::new("spawn cannot target an async function; call it directly and await the returned Task", inner.span));
         }
-        let mut arg_tys = Vec::new();
-        for a in args {
-            let t = self.out.expr_ty.get(&a.id).cloned().ok_or_else(|| CompileError::new("internal error: missing argument type for spawn", a.span))?;
-            if !is_task_scalar(&t) {
-                return Err(CompileError::new(format!("spawn arguments must be Copy scalar values in this milestone (got {})", display_ty(&t)), a.span));
-            }
-            arg_tys.push(t);
+        let fn_idx = *self.out.fn_by_name.get(&target).ok_or_else(|| CompileError::new("internal error: missing spawn target function", inner.span))?;
+        let target_inst = self.out.functions[fn_idx].clone();
+        if args.len() != target_inst.params.len() {
+            return Err(CompileError::new("internal error: spawn argument count mismatch", inner.span));
         }
-        if !is_task_scalar(&ret) {
-            return Err(CompileError::new(format!("spawn target must return a Copy scalar value in this milestone (got {})", display_ty(&ret)), inner.span));
+        let mut arg_tys = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let (pname, pty) = &target_inst.params[i];
+            if !is_task_value_ty(pty, &self.out.structs, &self.out.enums) {
+                return Err(CompileError::new(
+                    format!("spawn target '{}' parameter '{}' must be an owned value (got {})", target_inst.orig_name, pname, display_ty_with(pty, &self.out.structs, &self.out.enums)),
+                    a.span,
+                ));
+            }
+            arg_tys.push(pty.clone());
+        }
+        if ret != Ty::Unit && !is_task_value_ty(&ret, &self.out.structs, &self.out.enums) {
+            return Err(CompileError::new(
+                format!("spawn target '{}' must return an owned value or unit (got {})", target_inst.orig_name, display_ty_with(&ret, &self.out.structs, &self.out.enums)),
+                inner.span,
+            ));
         }
         let outline_name = format!("flux_spawn_outline_{}", e.id);
         self.out.spawn_info.insert(

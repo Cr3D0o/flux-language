@@ -71,6 +71,16 @@ tests cover double await, await of a non-task, non-scalar payloads, async
 methods/trait methods/generics/main/blocks, `spawn` of an async function, and
 await inside GPU functions.
 
+> **Post-release update (unreleased):** the async limits above describe the
+> `0.3.0` release snapshot. The current tree completes the async memory story:
+> `Task<T>` has a destructor for unawaited handles, task payloads and results
+> may be owned values (`String`, `Vec`, collections, structs, enums, arrays,
+> nested `Task<T>`, plus scalars/unit), and async inherent/associated methods
+> and generic async functions/methods are supported. Borrowed/scoped payloads,
+> async trait methods, async blocks and lazy `Future`/`poll` scheduling remain
+> out of scope; see [LANGUAGE.md](LANGUAGE.md) and the `Unreleased` section of
+> [CHANGELOG.md](../CHANGELOG.md).
+
 ## Benchmarks
 
 Sources and runner are in `benchmarks/part11/`; raw data are in

@@ -112,7 +112,7 @@ pub fn field_offset(ty: &Ty, field: usize, structs: &[StructInstance], enums: &[
 
 pub fn needs_drop(ty: &Ty, structs: &[StructInstance], enums: &[EnumInstance]) -> bool {
     match ty {
-        Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::Bytes | Ty::Fn(_, _) | Ty::Closure(_)
+        Ty::String | Ty::Vec(_) | Ty::GpuBuf(_) | Ty::Bytes | Ty::Task(_) | Ty::Fn(_, _) | Ty::Closure(_)
         | Ty::HashMap(_, _) | Ty::HashSet(_) | Ty::Deque(_) | Ty::Queue(_) | Ty::PriorityQueue(_)
         | Ty::LinkedList(_) => true,
         Ty::Array(elem, _) => needs_drop(elem, structs, enums),

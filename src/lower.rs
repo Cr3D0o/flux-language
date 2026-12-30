@@ -109,6 +109,16 @@ pub fn lower_program(checked: &CheckedProgram, gpu: GpuProgram) -> Result<IrModu
         cursor += 1;
         let f = lower_outline(checked, &spec, &mut module, &mut outlines)?;
         module.functions.push(f);
+        if spec.arg_tys.iter().any(|t| needs_drop(t, &checked.structs, &checked.enums)) {
+            let name = format!("{}__drop_args", spec.name);
+            let d = lower_outline_drop_args(checked, &spec, &mut module, &name)?;
+            module.functions.push(d);
+        }
+        if needs_drop(&spec.ret_ty, &checked.structs, &checked.enums) {
+            let name = format!("{}__drop_result", spec.name);
+            let d = lower_outline_drop_result(checked, &spec, &mut module, &name)?;
+            module.functions.push(d);
+        }
     }
     Ok(module)
 }
@@ -433,6 +443,11 @@ impl<'a> FnLower<'a> {
                 let handle = self.load(Operand::Val(ptr), IrTy::I64);
                 self.extern_call("__flux_gpu_free", vec![IrTy::I64], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
             }
+            Ty::Task(_) => {
+                let handle = self.load(Operand::Val(ptr), IrTy::Ptr);
+                self.extern_call("__flux_task_drop", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
+                self.store(Operand::Val(ptr), Operand::Const(Const::Null), IrTy::Ptr);
+            }
             Ty::Bytes => {
                 self.extern_call("__flux_bytes_free", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(ptr)], IrTy::Unit);
             }
@@ -741,8 +756,8 @@ impl<'a> FnLower<'a> {
                 return Ok(BlockOutcome { value: Some(Value::Place(newp)), terminated: false });
             }
             if is_aggregate(&p.ty) && !is_copy_ty(&p.ty, &self.checked.structs, &self.checked.enums) && !needs_drop(&p.ty, &self.checked.structs, &self.checked.enums) {
-                // Task handles have no destructor; their stack slot stays valid
-                // for the whole function, so ownership can pass through.
+                // Values whose types have no destructor keep their stack slot
+                // valid for the whole function, so ownership can pass through.
                 let pty = p.ty.clone();
                 let ptr = p.ptr;
                 self.finish_scope();
@@ -2496,8 +2511,32 @@ impl<'a> FnLower<'a> {
             Builtin::Join => {
                 let tp = Self::as_place(self.lower_value(&args[0])?)?;
                 let handle = self.load(Operand::Val(tp.ptr), IrTy::Ptr);
-                let out_slot = self.new_alloca(8, 8, Some(IrTy::I64));
-                self.store(Operand::Val(out_slot), Operand::int(0), IrTy::I64);
+                self.kill_place(&tp);
+                self.store(Operand::Val(tp.ptr), Operand::Const(Const::Null), IrTy::Ptr);
+                if ret_ty == Ty::Unit {
+                    self.extern_call(
+                        "__flux_task_join",
+                        vec![IrTy::Ptr, IrTy::Ptr],
+                        IrTy::Unit,
+                        vec![Operand::Val(handle), Operand::Const(Const::Null)],
+                        IrTy::Unit,
+                    );
+                    return Ok(Value::Unit);
+                }
+                if is_aggregate(&ret_ty) {
+                    let p = self.make_temp(&ret_ty);
+                    self.extern_call(
+                        "__flux_task_join",
+                        vec![IrTy::Ptr, IrTy::Ptr],
+                        IrTy::Unit,
+                        vec![Operand::Val(handle), Operand::Val(p.ptr)],
+                        IrTy::Unit,
+                    );
+                    return Ok(Value::Place(p));
+                }
+                let irty = ir_scalar_ty(&ret_ty).ok_or_else(|| CompileError::new("internal error: join return type", e.span))?;
+                let (sz, al) = scalar_size_align(&ret_ty);
+                let out_slot = self.new_alloca(sz.max(1), al.max(1), Some(irty));
                 self.extern_call(
                     "__flux_task_join",
                     vec![IrTy::Ptr, IrTy::Ptr],
@@ -2505,13 +2544,8 @@ impl<'a> FnLower<'a> {
                     vec![Operand::Val(handle), Operand::Val(out_slot)],
                     IrTy::Unit,
                 );
-                if ret_ty == Ty::Unit {
-                    return Ok(Value::Unit);
-                }
-                let irty = ir_scalar_ty(&ret_ty).ok_or_else(|| CompileError::new("internal error: join return type", e.span))?;
-                let slot_val = self.load(Operand::Val(out_slot), IrTy::I64);
-                let res = self.decode_slot_i64(Operand::Val(slot_val), &ret_ty, irty);
-                Ok(Value::Scalar(res, irty))
+                let v = self.load(Operand::Val(out_slot), irty);
+                Ok(Value::Scalar(Operand::Val(v), irty))
             }
             Builtin::TimeNs => {
                 let v = self.extern_call("__flux_time_ns", vec![], IrTy::I64, vec![], IrTy::I64).unwrap();
@@ -2524,6 +2558,8 @@ impl<'a> FnLower<'a> {
             Builtin::Cancel => {
                 let tp = Self::as_place(self.lower_value(&args[0])?)?;
                 let handle = self.load(Operand::Val(tp.ptr), IrTy::Ptr);
+                self.kill_place(&tp);
+                self.store(Operand::Val(tp.ptr), Operand::Const(Const::Null), IrTy::Ptr);
                 self.extern_call("__flux_task_cancel", vec![IrTy::Ptr], IrTy::Unit, vec![Operand::Val(handle)], IrTy::Unit);
                 Ok(Value::Unit)
             }
@@ -3230,6 +3266,12 @@ impl<'a> FnLower<'a> {
     }
 
     fn lower_method(&mut self, e: &Expr, receiver: &Expr, args: &[Expr]) -> Result<Value, CompileError> {
+        if let Some(info) = self.checked.spawn_info.get(&e.id).cloned() {
+            let mut all_args = Vec::with_capacity(args.len() + 1);
+            all_args.push(receiver.clone());
+            all_args.extend_from_slice(args);
+            return self.lower_task_spawn(&all_args, &info);
+        }
         let info = self.checked.call_info.get(&e.id).cloned().ok_or_else(|| CompileError::new("internal error: missing method info", e.span))?;
         if let CallKind::Fn(target) = info.kind.clone() {
             return self.lower_user_method(e, receiver, args, &target, &info.ret);
@@ -3714,23 +3756,6 @@ impl<'a> FnLower<'a> {
             _ => {
                 let _ = irty;
                 op
-            }
-        }
-    }
-
-    fn decode_slot_i64(&mut self, slot_i64: Operand, ty: &Ty, irty: IrTy) -> Operand {
-        match ty {
-            Ty::Bool => self.cmp(CmpOp::Ne, slot_i64, Operand::int(0), IrTy::I64),
-            Ty::I32 => self.cast(CastOp::Trunc, slot_i64, IrTy::I64, IrTy::I32),
-            Ty::I64 | Ty::U64 | Ty::Usize => slot_i64,
-            Ty::F32 => {
-                let low = self.cast(CastOp::Trunc, slot_i64, IrTy::I64, IrTy::I32);
-                self.bitcast(low, IrTy::I32, IrTy::F32)
-            }
-            Ty::F64 => self.bitcast(slot_i64, IrTy::I64, IrTy::F64),
-            _ => {
-                let _ = irty;
-                slot_i64
             }
         }
     }
@@ -4309,16 +4334,33 @@ impl<'a> FnLower<'a> {
     }
 
     fn lower_task_spawn(&mut self, args: &[Expr], info: &SpawnInfo) -> Result<Value, CompileError> {
-        let mut vals = Vec::new();
-        for a in args {
-            let (op, irty) = self.lower_scalar(a)?;
-            vals.push((op, irty, self.checked.expr_ty[&a.id].clone()));
+        if args.len() != info.arg_tys.len() {
+            return Err(CompileError::new("internal lowering error: task argument count mismatch", Span::default()));
         }
-        let slots = self.new_alloca(((vals.len() as u64) * 8).max(8), 8, None);
-        for (i, (op, irty, ty)) in vals.into_iter().enumerate() {
-            let enc = self.encode_slot_i64(op, irty, &ty, true);
-            let sp = self.addr(slots, i as u64 * 8);
-            self.store(Operand::Val(sp), enc, IrTy::I64);
+        // Evaluate every argument before transferring ownership into the task
+        // buffer so a diverging later argument still lets normal cleanup drop
+        // values that were already evaluated.
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.lower_value(a)?);
+        }
+        if self.cur.is_none() {
+            return Ok(Value::Unit);
+        }
+        let (offsets, args_size) = task_arg_layout(&info.arg_tys, &self.checked.structs, &self.checked.enums);
+        let slots = self.new_alloca(args_size.max(1), 8, None);
+        for (i, v) in vals.into_iter().enumerate() {
+            let ty = &info.arg_tys[i];
+            let dst = self.addr(slots, offsets[i]);
+            if is_aggregate(ty) {
+                let p = Self::as_place(v)?;
+                let sz = size_of(ty, &self.checked.structs, &self.checked.enums);
+                self.memcpy(dst, p.ptr, sz);
+                self.kill_place(&p);
+            } else {
+                let (op, irty) = Self::as_scalar(v)?;
+                self.store(Operand::Val(dst), op, irty);
+            }
         }
         self.outlines.push(PendingOutline {
             name: info.outline_name.clone(),
@@ -4326,16 +4368,29 @@ impl<'a> FnLower<'a> {
             arg_tys: info.arg_tys.clone(),
             ret_ty: info.ret_ty.clone(),
         });
-        self.decl_runtime("__flux_task_spawn", vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64, IrTy::I64], IrTy::Ptr);
+        let arg_drop = if info.arg_tys.iter().any(|t| needs_drop(t, &self.checked.structs, &self.checked.enums)) {
+            Operand::Const(Const::FuncPtr(format!("{}__drop_args", info.outline_name)))
+        } else {
+            Operand::Const(Const::Null)
+        };
+        let result_drop = if needs_drop(&info.ret_ty, &self.checked.structs, &self.checked.enums) {
+            Operand::Const(Const::FuncPtr(format!("{}__drop_result", info.outline_name)))
+        } else {
+            Operand::Const(Const::Null)
+        };
+        let result_size = if info.ret_ty == Ty::Unit { 0 } else { size_of(&info.ret_ty, &self.checked.structs, &self.checked.enums) };
+        self.decl_runtime("__flux_task_spawn_ex", vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64, IrTy::I64, IrTy::Ptr, IrTy::Ptr], IrTy::Ptr);
         let dst = self.fresh();
         self.emit(Inst::Call {
             dst: Some(dst),
-            callee: "__flux_task_spawn".into(),
+            callee: "__flux_task_spawn_ex".into(),
             args: vec![
                 Operand::Const(Const::FuncPtr(info.outline_name.clone())),
                 Operand::Val(slots),
-                Operand::int(vals_len_bytes(&info.arg_tys) as i128),
-                Operand::int(8),
+                Operand::int(args_size as i128),
+                Operand::int(result_size as i128),
+                arg_drop,
+                result_drop,
             ],
             ret: IrTy::Ptr,
         });
@@ -4346,8 +4401,16 @@ impl<'a> FnLower<'a> {
     }
 }
 
-fn vals_len_bytes(tys: &[Ty]) -> u64 {
-    (tys.len() as u64) * 8
+fn task_arg_layout(arg_tys: &[Ty], structs: &[StructInstance], enums: &[EnumInstance]) -> (Vec<u64>, u64) {
+    let mut offsets = Vec::with_capacity(arg_tys.len());
+    let mut off = 0u64;
+    for ty in arg_tys {
+        let al = align_of(ty, structs, enums).max(1);
+        off = (off + al - 1) / al * al;
+        offsets.push(off);
+        off += size_of(ty, structs, enums);
+    }
+    (offsets, off)
 }
 
 fn lower_function(checked: &CheckedProgram, fn_idx: usize, module: &mut IrModule, outlines: &mut Vec<PendingOutline>) -> Result<IrFunction, CompileError> {
@@ -4562,6 +4625,7 @@ fn lower_closure_drop(checked: &CheckedProgram, cid: usize, module: &mut IrModul
 }
 
 fn lower_outline(checked: &CheckedProgram, spec: &PendingOutline, module: &mut IrModule, outlines: &mut Vec<PendingOutline>) -> Result<IrFunction, CompileError> {
+    let (arg_offsets, _) = task_arg_layout(&spec.arg_tys, &checked.structs, &checked.enums);
     let mut fl = FnLower::new(checked, module, outlines, spec.name.clone(), Ty::Unit, false);
     let argp = fl.fresh();
     let resp = fl.fresh();
@@ -4570,26 +4634,72 @@ fn lower_outline(checked: &CheckedProgram, spec: &PendingOutline, module: &mut I
         IrParam { name: "result".into(), ty: IrTy::Ptr, val: resp },
     ];
     let mut call_args = Vec::new();
+    let aggregate_ret = is_aggregate(&spec.ret_ty);
+    if aggregate_ret {
+        call_args.push(Operand::Val(resp));
+    }
     for (i, ty) in spec.arg_tys.iter().enumerate() {
-        let p = fl.addr(argp, i as u64 * 8);
-        let slot = fl.load(Operand::Val(p), IrTy::I64);
-        let irty = ir_scalar_ty(ty).unwrap_or(IrTy::I64);
-        let v = fl.decode_slot_i64(Operand::Val(slot), ty, irty);
-        call_args.push(v);
+        let p = fl.addr(argp, arg_offsets[i]);
+        if is_aggregate(ty) {
+            // The target owns aggregate parameters and drops them at return, so
+            // pass its storage directly from the job argument buffer.
+            call_args.push(Operand::Val(p));
+        } else {
+            let irty = ir_scalar_ty(ty).ok_or_else(|| CompileError::new("internal lowering error: outline scalar argument", Span::default()))?;
+            let v = fl.load(Operand::Val(p), irty);
+            call_args.push(Operand::Val(v));
+        }
     }
     let unit_ret = spec.ret_ty == Ty::Unit;
-    let ret_ir = if unit_ret { IrTy::Unit } else { ir_scalar_ty(&spec.ret_ty).unwrap_or(IrTy::I64) };
-    let dst = if unit_ret { None } else { Some(fl.fresh()) };
+    let scalar_ret = !unit_ret && !aggregate_ret;
+    let ret_ir = if scalar_ret { ir_scalar_ty(&spec.ret_ty).unwrap_or(IrTy::I64) } else { IrTy::Unit };
+    let dst = if scalar_ret { Some(fl.fresh()) } else { None };
     fl.emit(Inst::Call { dst, callee: spec.target_fn.clone(), args: call_args, ret: ret_ir });
-    let enc = if unit_ret {
-        Operand::int(0)
-    } else {
-        fl.encode_slot_i64(Operand::Val(dst.unwrap()), ret_ir, &spec.ret_ty, false)
-    };
-    fl.store(Operand::Val(resp), enc, IrTy::I64);
+    if scalar_ret {
+        fl.store(Operand::Val(resp), Operand::Val(dst.unwrap()), ret_ir);
+    }
     fl.terminate(Term::Return(None));
     let mut f = fl.finish();
     f.params = params;
+    f.ret = IrTy::Unit;
+    Ok(f)
+}
+
+fn lower_outline_drop_args(checked: &CheckedProgram, spec: &PendingOutline, module: &mut IrModule, name: &str) -> Result<IrFunction, CompileError> {
+    let (arg_offsets, _) = task_arg_layout(&spec.arg_tys, &checked.structs, &checked.enums);
+    let mut dummy_outlines = Vec::new();
+    let mut fl = FnLower::new(checked, module, &mut dummy_outlines, name.to_string(), Ty::Unit, false);
+    let argp = fl.fresh();
+    fl.cleanup_scopes.push(Vec::new());
+    for (i, ty) in spec.arg_tys.iter().enumerate() {
+        if needs_drop(ty, &checked.structs, &checked.enums) {
+            let p = fl.addr(argp, arg_offsets[i]);
+            fl.emit_drop_value(p, ty);
+            if fl.cur.is_none() {
+                break;
+            }
+        }
+    }
+    if fl.cur.is_some() {
+        fl.terminate(Term::Return(None));
+    }
+    let mut f = fl.finish();
+    f.params = vec![IrParam { name: "args".into(), ty: IrTy::Ptr, val: argp }];
+    f.ret = IrTy::Unit;
+    Ok(f)
+}
+
+fn lower_outline_drop_result(checked: &CheckedProgram, spec: &PendingOutline, module: &mut IrModule, name: &str) -> Result<IrFunction, CompileError> {
+    let mut dummy_outlines = Vec::new();
+    let mut fl = FnLower::new(checked, module, &mut dummy_outlines, name.to_string(), Ty::Unit, false);
+    let resp = fl.fresh();
+    fl.cleanup_scopes.push(Vec::new());
+    fl.emit_drop_value(resp, &spec.ret_ty);
+    if fl.cur.is_some() {
+        fl.terminate(Term::Return(None));
+    }
+    let mut f = fl.finish();
+    f.params = vec![IrParam { name: "result".into(), ty: IrTy::Ptr, val: resp }];
     f.ret = IrTy::Unit;
     Ok(f)
 }

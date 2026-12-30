@@ -92,7 +92,7 @@ Remaining work (CPU after Part 8; GPU follow-ups are in Stage 4):
 
 ## Stage 2 — Language completeness
 
-- **Done in Part 11 (foundation):** `async fn` free functions and postfix `.await` on `Task<T>` using eager tasks on the work-stealing pool, with `Copy` scalar or unit payloads, nested awaits, module support, closure support and compile-fail diagnostics. Remaining: lazy `Future`/`poll` scheduling, async blocks, async methods/traits/generics, owned task payloads and `Task` destructor.
+- **Done in Part 11 (foundation):** `async fn` free functions and postfix `.await` on `Task<T>` using eager tasks on the work-stealing pool, with `Copy` scalar or unit payloads, nested awaits, module support, closure support and compile-fail diagnostics. **Done in the unreleased async memory completion:** `Task<T>` destructor (unawaited handles cancel pending/join running work and drop payloads/results), owned task payloads/results (scalars, `String`, `Vec`, collections, structs, enums, arrays, nested `Task<T>`), async inherent/associated methods and generic async functions/methods, generated argument/result drop hooks, and leak/determinism coverage. Remaining: lazy `Future`/`poll` scheduling, async blocks, async trait methods, borrowed/scoped task payloads, task error propagation.
 - Enums with payloads, `match`, destructuring, exhaustive checking.
 - Traits/interfaces, generic bounds, operator naming; user-defined methods/`impl` blocks.
 - **Done in Part 11:** closures with borrowed/mutable/move captures, type inference, function arguments and return values, generic `<F>` monomorphization, 16-byte environments with drop helpers, once closures, and non-escaping borrowed captures. Remaining: nested closures, closures inside GPU kernels, function-pointer literals for named functions and FFI callbacks.
@@ -108,7 +108,7 @@ Remaining work (CPU after Part 8; GPU follow-ups are in Stage 4):
 - References in struct fields/arrays/`Vec` where sound, plus slicing `&[T]` on CPU.
 - Drop elaboration for all partially moved paths; `Task` handle Drop (join or cancel); `gpu.sync`/error propagation.
 - Checked arithmetic operators or explicit wrapping/saturating variants, with LLVM overflow intrinsics; decide default semantics.
-- Safe shared-memory concurrency primitives (atomics, mutex/rwlock, barriers) and typed/owned channels on top of the Part 4 thread pool (`cancel`, `shutdown_threads`, bounded `i64` channels and canonical parallel loops/builtins are done); lazy futures, scoped tasks with borrowed payloads, task error propagation and `Task` Drop (Part 11 added the `async fn`/`.await` eager-task foundation).
+- Safe shared-memory concurrency primitives (atomics, mutex/rwlock, barriers) and typed/owned channels on top of the Part 4 thread pool (`cancel`, `shutdown_threads`, bounded `i64` channels and canonical parallel loops/builtins are done); lazy futures, scoped tasks with borrowed payloads and task error propagation remain (Part 11 added the `async fn`/`.await` eager-task foundation; the unreleased completion adds owned payloads/results and `Task<T>` destruction).
 
 ## Stage 4 — GPU expansion
 

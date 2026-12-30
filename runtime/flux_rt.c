@@ -644,6 +644,7 @@ int64_t __flux_time_ns(void) {
 // ---------------------------------------------------------------------------
 
 typedef void (*FluxTaskEntry)(const void *args, void *result);
+typedef void (*FluxTaskDropFn)(void *value);
 
 #define FLUX_DEQUE_CAP 4096u
 #define FLUX_MAX_WORKERS 32
@@ -660,6 +661,9 @@ typedef struct FluxJob {
     void *result;
     size_t args_size;
     size_t result_size;
+    FluxTaskDropFn args_drop_fn;
+    FluxTaskDropFn result_drop_fn;
+    int ran;                // entry ran and initialized the result (producer-owned until completion)
     _Atomic int state;      // 0 = pending, 1 = running, 2 = done
     _Atomic int cancelled;
     _Atomic int waiter;
@@ -771,6 +775,14 @@ static FluxJob *job_pool_alloc_small(void) {
 }
 
 static void job_release(FluxJob *job) {
+    // Detached arguments (cancelled before entry ran) and an unclaimed result
+    // (cancel/drop or Task destructor) are destroyed before the block is reused
+    // or freed. A joined result is cleared in join_job because the caller owns it.
+    if (job->args_drop_fn && job->args) job->args_drop_fn(job->args);
+    if (job->ran && job->result_drop_fn && job->result) job->result_drop_fn(job->result);
+    job->args_drop_fn = NULL;
+    job->result_drop_fn = NULL;
+    job->ran = 0;
     if (job->heap_alloc) {
         free(job);
         return;
@@ -787,7 +799,8 @@ static void job_release(FluxJob *job) {
     free(job);
 }
 
-static FluxJob *job_create(FluxTaskEntry entry, const void *args, size_t args_size, size_t result_size) {
+static FluxJob *job_create_ex(FluxTaskEntry entry, const void *args, size_t args_size, size_t result_size,
+                             FluxTaskDropFn args_drop_fn, FluxTaskDropFn result_drop_fn) {
     if (args_size > UINT64_MAX - 7) __flux_panic("out of memory for task");
     size_t aligned_args = (args_size + 7u) & ~(size_t)7u;
     size_t result_bytes = result_size ? result_size : 1u;
@@ -813,6 +826,9 @@ static FluxJob *job_create(FluxTaskEntry entry, const void *args, size_t args_si
     job->entry = entry;
     job->args_size = args_size;
     job->result_size = result_size;
+    job->args_drop_fn = args_drop_fn;
+    job->result_drop_fn = result_drop_fn;
+    job->ran = 0;
     job->args = args_size ? payload : NULL;
     job->result = payload + aligned_args;
     job->next = NULL;
@@ -822,6 +838,10 @@ static FluxJob *job_create(FluxTaskEntry entry, const void *args, size_t args_si
     atomic_init(&job->waiter, 0);
     if (args_size) memcpy(job->args, args, args_size);
     return job;
+}
+
+static FluxJob *job_create(FluxTaskEntry entry, const void *args, size_t args_size, size_t result_size) {
+    return job_create_ex(entry, args, args_size, result_size, NULL, NULL);
 }
 
 // Separate lock stripes keep idle-worker wakeups, global queue access and
@@ -1030,9 +1050,14 @@ static void execute_job(FluxJob *job) {
         job_complete(job);
         return;
     }
+    // The outline target consumes and drops aggregate arguments; ownership
+    // transfers to the entry call, so a release after completion must not run
+    // the argument destructors again.
+    job->args_drop_fn = NULL;
     int64_t prof_t0 = 0;
     if (__flux_prof_task_exec) prof_t0 = __flux_time_ns();
     job->entry(job->args, job->result);
+    job->ran = 1;
     if (prof_t0) {
         int64_t dt = __flux_time_ns() - prof_t0;
         __flux_prof_task_exec(dt > 0 ? (uint64_t)dt : 0);
@@ -1081,6 +1106,7 @@ static void join_job(FluxJob *job, void *result_out) {
         pthread_mutex_unlock(&stripe->mu);
     }
     if (result_out && job->result_size) memcpy(result_out, job->result, job->result_size);
+    if (result_out) job->result_drop_fn = NULL;
     if (prof_t0) {
         int64_t total = __flux_time_ns() - prof_t0;
         uint64_t wall = total > 0 ? (uint64_t)total : 0;
@@ -1216,10 +1242,13 @@ static void pool_init(void) {
     pthread_mutex_unlock(&g_pool_init_mu);
 }
 
-void *__flux_task_spawn(void *entry_ptr, const void *args, uint64_t args_size, uint64_t result_size) {
+void *__flux_task_spawn_ex(void *entry_ptr, const void *args, uint64_t args_size, uint64_t result_size,
+                           void *args_drop, void *result_drop) {
     if (__flux_prof_task_spawn) __flux_prof_task_spawn(1);
     pool_init();
-    FluxJob *job = job_create((FluxTaskEntry)entry_ptr, args, (size_t)args_size, (size_t)result_size);
+    FluxJob *job = job_create_ex(
+        (FluxTaskEntry)entry_ptr, args, (size_t)args_size, (size_t)result_size,
+        (FluxTaskDropFn)args_drop, (FluxTaskDropFn)result_drop);
     if (atomic_load_explicit(&g_pool.worker_count, memory_order_acquire) == 0) {
         execute_job(job);
         return job;
@@ -1247,15 +1276,26 @@ void *__flux_task_spawn(void *entry_ptr, const void *args, uint64_t args_size, u
     return job;
 }
 
+void *__flux_task_spawn(void *entry_ptr, const void *args, uint64_t args_size, uint64_t result_size) {
+    return __flux_task_spawn_ex(entry_ptr, args, args_size, result_size, NULL, NULL);
+}
+
 void __flux_task_join(void *handle, void *result_out) {
     join_job((FluxJob *)handle, result_out);
 }
 
-void __flux_task_cancel(void *handle) {
+void __flux_task_drop(void *handle) {
     FluxJob *job = (FluxJob *)handle;
     if (!job) return;
+    // A dropped handle cancels a pending job (the worker skips it and runs its
+    // argument destructors) and waits for a running job. Any unclaimed result
+    // is destroyed by job_release.
     atomic_store_explicit(&job->cancelled, 1, memory_order_release);
     join_job(job, NULL);
+}
+
+void __flux_task_cancel(void *handle) {
+    __flux_task_drop(handle);
 }
 
 uint64_t __flux_threads(void) {

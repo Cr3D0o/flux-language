@@ -208,7 +208,9 @@ impl<'a> Liveness<'a> {
                 live
             }
             ExprKind::MethodCall { receiver, args, .. } => {
-                // The borrow checker checks arguments first, then the receiver.
+                // The borrow checker checks arguments first, then the receiver;
+                // receiver protection keeps arguments from changing a captured
+                // owned receiver or a receiver place needed by the call.
                 let mut live = self.expr(receiver, after);
                 for arg in args.iter().rev() {
                     live = self.expr(arg, live);
@@ -1282,15 +1284,14 @@ impl<'a> BorrowChecker<'a> {
             };
             let simple = self.simple_method_receiver(receiver);
             state.push_scope();
-            let mut guard = match access {
-                Some(_) => self.reserve_receiver(receiver, simple, state),
-                None => ReceiverGuard {
-                    newly_reserved: Vec::new(),
-                    own_root: None,
-                    own_is_soft: simple,
-                    own_removed: false,
-                    pinned_new: None,
-                },
+            // Owned receivers are captured by value when the call runs. Keep
+            // a hard reservation on the receiver root while arguments are
+            // checked so a later argument cannot mutate or move it before the
+            // capture; reference receivers keep the soft/hard rule above.
+            let mut guard = if access.is_some() {
+                self.reserve_receiver(receiver, simple, state)
+            } else {
+                self.reserve_receiver(receiver, false, state)
             };
             for (i, a) in args.iter().enumerate() {
                 let pt = inst.params.get(i + 1).map(|(_, t)| t.clone()).unwrap_or(Ty::Unit);
@@ -1305,9 +1306,7 @@ impl<'a> BorrowChecker<'a> {
                     }
                 }
             }
-            if access.is_some() {
-                self.before_receiver_check(state, &mut guard);
-            }
+            self.before_receiver_check(state, &mut guard);
             let res = match self_pty {
                 Ty::Ref(_, pm) => self.check_receiver(
                     receiver,
@@ -1318,10 +1317,8 @@ impl<'a> BorrowChecker<'a> {
                 ),
                 _ => self.check_expr(receiver, Mode::Value, state, report, fn_name),
             };
-            if access.is_some() {
-                self.restore_own_reservation(state, &guard);
-                self.release_receiver_guard(state, &guard);
-            }
+            self.restore_own_reservation(state, &guard);
+            self.release_receiver_guard(state, &guard);
             state.pop_scope();
             return res;
         }
