@@ -1,5 +1,3 @@
-enum Option<T> { None, Some(T) }
-
 fn main() -> i32 {
     let x = Option::Some(true);
     let v = match x {

@@ -598,7 +598,9 @@ fn scan_expr(e: &Expr, p: &CheckedProgram, scan: &mut KernelScan) {
             scan_expr(end, p, scan);
             scan_block(body, p, scan);
         }
-        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Return(Some(expr)) => scan_expr(expr, p, scan),
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Return(Some(expr)) | ExprKind::Try(expr) => {
+            scan_expr(expr, p, scan)
+        }
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Assign { lhs, rhs, .. } => {
             scan_expr(lhs, p, scan);
             scan_expr(rhs, p, scan);

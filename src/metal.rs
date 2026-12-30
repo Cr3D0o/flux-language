@@ -148,7 +148,8 @@ fn walk_expr<'a, V: AstVisitor<'a> + ?Sized>(v: &mut V, e: &'a Expr) -> bool {
         ExprKind::Unary { expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::Field { base: expr, .. }
-        | ExprKind::Spawn(expr) => walk_expr(v, expr),
+        | ExprKind::Spawn(expr)
+        | ExprKind::Try(expr) => walk_expr(v, expr),
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Assign { lhs, rhs, .. } => {
             walk_expr(v, lhs) && walk_expr(v, rhs)
         }
@@ -229,7 +230,7 @@ enum HoistNode {
 fn hoist_node(kind: &ExprKind) -> HoistNode {
     match kind {
         ExprKind::Index { .. } => HoistNode::Index,
-        ExprKind::Break | ExprKind::Continue | ExprKind::Return(_) => HoistNode::EarlyExit,
+        ExprKind::Break | ExprKind::Continue | ExprKind::Return(_) | ExprKind::Try(_) => HoistNode::EarlyExit,
         ExprKind::Block(_)
         | ExprKind::If { .. }
         | ExprKind::While { .. }
@@ -612,7 +613,8 @@ impl<'a> Msl<'a> {
             | ExprKind::Return(_)
             | ExprKind::Break
             | ExprKind::Continue
-            | ExprKind::Spawn(_) => false,
+            | ExprKind::Spawn(_)
+            | ExprKind::Try(_) => false,
         }
     }
 
@@ -703,7 +705,8 @@ impl<'a> Msl<'a> {
             | ExprKind::Return(_)
             | ExprKind::Break
             | ExprKind::Continue
-            | ExprKind::Spawn(_) => false,
+            | ExprKind::Spawn(_)
+            | ExprKind::Try(_) => false,
         }
     }
 
@@ -1700,7 +1703,8 @@ impl<'p> NarrowCheck<'p> {
             | ExprKind::Return(_)
             | ExprKind::Break
             | ExprKind::Continue
-            | ExprKind::Spawn(_) => Err(()),
+            | ExprKind::Spawn(_)
+            | ExprKind::Try(_) => Err(()),
             _ => {
                 self.check_expr(e, false)?;
                 Ok(())
@@ -1916,7 +1920,8 @@ impl<'p> NarrowCheck<'p> {
             | ExprKind::Continue
             | ExprKind::CallValue { .. }
             | ExprKind::Closure { .. }
-            | ExprKind::Spawn(_) => Err(()),
+            | ExprKind::Spawn(_)
+            | ExprKind::Try(_) => Err(()),
         }
     }
 }

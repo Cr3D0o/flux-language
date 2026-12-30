@@ -17,6 +17,7 @@ DEFAULT_FLUXC = ROOT / "target" / "release" / "fluxc"
 FLUXC = Path(os.environ.get("FLUXC", str(DEFAULT_FLUXC if DEFAULT_FLUXC.exists() else ROOT / "target" / "debug" / "fluxc")))
 ASYNC_EXPECTED = "42\n40\n91\n720\ntrue\n5\n10\n99\n3\n7\n42\n45\n10100\n21\n16\n101\n5"
 ASYNC_OWNED_EXPECTED = "owned\nkeep\nitem\n5\n9\n5\n110\nmsg\n18\n16\n7\n51\nnested\nspawned\n11\nspawngen\n123\nsecond"
+OPTION_RESULT_EXPECTED = "7\n0\n2\n5\n3\n1\n3\n7\n6\n3\n10\n6\n-1\n0\n14\n13\n11\n6\n8\n9\n-1\n6\n-3\n5\n0\n1\n0\n3\n9\n10\n10\n3\n105\n3\n12\n3\n12\n9\n5\n3\n7\n0\n0\n6\n0\n6\n0\n6\n0\n6\n19\n11\n19\n11\n19\n11\n19\n11\n6\n0\n5\n6\n9\n7\n6"
 IO_EXPECTED = """Point { x: 3, y: -4 }!
 Point { x: 3, y: -4 }
 Point { x: 1, y: 2 }
@@ -279,6 +280,7 @@ def main():
     # CPU-only runtime checks.
     runtime_expected = (
         ("language_enums_match.flux", "2\n12\n12\n0\n14\n3\n10\n30\n12\n12\n4\n8\n0\n-1\n4\n2\n10\n20"),
+        ("language_option_result.flux", OPTION_RESULT_EXPECTED),
         ("language_methods_traits.flux", "10\n20\n4\n7\n1\n8\n16\n8\n42\n9\n4\n4\n22"),
         ("language_enum_methods.flux", "12\n12\n0\n-1\nfalse\n105\n10"),
         ("language_method_specialization.flux", "3\n3\n9\n0\n3\n7\n2\n3"),
@@ -401,6 +403,22 @@ def main():
     if not async_owned_ok:
         failures += 1
         print("  ", async_owned_details)
+    # Standard Option/Result, ? and async ? results must be deterministic across
+    # worker counts.
+    option_result_file = ROOT / "tests" / "runtime" / "language_option_result.flux"
+    option_result_ok = True
+    option_result_details = []
+    for workers in ("1", "2", "4", "8"):
+        env = dict(os.environ)
+        env["FLUX_THREADS"] = workers
+        r = run([str(FLUXC), "run", str(option_result_file)], env=env)
+        if r.returncode != 0 or r.stdout.strip() != OPTION_RESULT_EXPECTED:
+            option_result_ok = False
+            option_result_details.append((workers, r.returncode, r.stdout[:300], r.stderr[:300]))
+    print(f"{'PASS' if option_result_ok else 'FAIL'} runtime Option/Result and '?' deterministic across worker counts")
+    if not option_result_ok:
+        failures += 1
+        print("  ", option_result_details)
     # Auto-parallel loops must also work through collection reference parameters.
     ref_file = ROOT / "tests" / "runtime" / "concurrency_ref_params.flux"
     r = run([str(FLUXC), "run", str(ref_file), "--stats"])
@@ -583,6 +601,18 @@ def main():
                     print("  rc:", rl.returncode, text[-800:])
             else:
                 print("SKIP async ownership leak check (build failed)")
+            option_result_exe = td / "language_option_result"
+            bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "language_option_result.flux"), "-o", str(option_result_exe)])
+            if bb.returncode == 0 and option_result_exe.exists():
+                rl = run(["leaks", "--atExit", "--", str(option_result_exe)])
+                text = rl.stdout + rl.stderr
+                ok = "0 leaks for 0 total leaked bytes" in text
+                print(f"{'PASS' if ok else 'FAIL'} Option/Result runtime ownership leak check (leaks)")
+                if not ok:
+                    failures += 1
+                    print("  rc:", rl.returncode, text[-800:])
+            else:
+                print("SKIP Option/Result ownership leak check (build failed)")
     for name, msg in (
         ("par_bounds_fail.flux", "bounds check failed"),
         ("par_matmul_len_fail.flux", "parallel matrix length mismatch"),
@@ -718,6 +748,7 @@ def main():
                 ("tests/runtime/repeated_spawn.flux", "40000"),
                 ("tests/runtime/language_async.flux", ASYNC_EXPECTED),
                 ("tests/runtime/language_async_owned.flux", ASYNC_OWNED_EXPECTED),
+                ("tests/runtime/language_option_result.flux", OPTION_RESULT_EXPECTED),
             ):
                 name = Path(rel).name
                 exe = td / (Path(name).stem + "_scribble")
@@ -1751,9 +1782,25 @@ def main():
         "bad_async_block.flux": "async blocks are not supported yet; define an async fn instead",
         "bad_async_await_in_gpu.flux": "calls are not supported inside gpu functions yet",
     }
+    option_messages = {
+        "bad_redefine_option.flux": "standard enum 'Option' is predeclared and cannot be redefined",
+        "bad_redefine_result.flux": "standard enum 'Result' is predeclared and cannot be redefined",
+        "bad_try_option_in_result.flux": "the enclosing return type must be Option<i64>",
+        "bad_try_result_in_option.flux": "the enclosing return type must be Result<i64, i64>",
+        "bad_try_in_non_result_fn.flux": "the enclosing return type must be Result<i64, i64>",
+        "bad_try_wrong_error_type.flux": "error conversion is not supported",
+        "bad_try_non_enum.flux": "'?' can only be applied to Option<T> or Result<T, E>, found i64",
+        "bad_try_use_after_move.flux": "use of moved value 'r'",
+        "bad_try_ctor_wrong_error.flux": "error conversion is not supported",
+        "bad_bind_unit_let.flux": "cannot bind unit value to 'u'",
+        "bad_try_in_closure_unknown.flux": "cannot use '?' in a closure without a known return type",
+        "bad_try_in_gpu.flux": "this expression is not supported inside a gpu function yet",
+        "bad_bind_unit_pattern.flux": "cannot bind unit value to 'v' in a pattern; use '()' or '_'",
+        "bad_unit_pattern_nonunit.flux": "unit pattern '()' cannot match value of type i64",
+    }
     for path in sorted((ROOT / "tests" / "compile_fail").glob("*.flux")):
         r = run([str(FLUXC), "check", str(path)])
-        expected_msg = visibility_messages.get(path.name) or nll_messages.get(path.name) or closure_messages.get(path.name) or io_messages.get(path.name) or async_messages.get(path.name)
+        expected_msg = visibility_messages.get(path.name) or nll_messages.get(path.name) or closure_messages.get(path.name) or io_messages.get(path.name) or async_messages.get(path.name) or option_messages.get(path.name)
         ok = r.returncode != 0 and "error:" in r.stderr and (expected_msg is None or expected_msg in r.stderr)
         print(f"{'PASS' if ok else 'FAIL'} compile-fail {path.name}: {r.stderr.strip().splitlines()[0] if r.stderr.strip() else 'no diagnostic'}")
         if not ok:

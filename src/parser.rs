@@ -737,6 +737,9 @@ impl Parser {
                 } else {
                     expr = Expr::new(self.fresh_id(), ExprKind::Field { base: Box::new(expr), name }, span);
                 }
+            } else if self.eat(&TokenKind::Question) {
+                let span = expr.span;
+                expr = Expr::new(self.fresh_id(), ExprKind::Try(Box::new(expr)), span);
             } else if self.at(&TokenKind::LBracket) {
                 let span = expr.span;
                 self.bump();
@@ -848,6 +851,10 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.bump();
+                if self.eat(&TokenKind::RParen) {
+                    let b = Block { stmts: Vec::new(), tail: None, span };
+                    return Ok(Expr::new(self.fresh_id(), ExprKind::Block(b), span));
+                }
                 let e = self.expr()?;
                 self.expect(&TokenKind::RParen, "')'")?;
                 Ok(e)
@@ -1047,6 +1054,15 @@ impl Parser {
     fn pattern(&mut self) -> Result<Pattern, CompileError> {
         let span = self.span();
         match self.peek().clone() {
+            TokenKind::LParen => {
+                self.bump();
+                if self.eat(&TokenKind::RParen) {
+                    return Ok(Pattern::Unit { span });
+                }
+                let p = self.pattern()?;
+                self.expect(&TokenKind::RParen, "')' after grouped pattern")?;
+                Ok(p)
+            }
             TokenKind::True => {
                 self.bump();
                 Ok(Pattern::Bool { value: true, span })

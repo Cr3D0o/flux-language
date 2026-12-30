@@ -1106,6 +1106,7 @@ impl<'a> FnLower<'a> {
                 Ok(Value::Unit)
             }
             ExprKind::Spawn(inner) => self.lower_spawn(e, inner),
+            ExprKind::Try(inner) => self.lower_try(e, inner),
         }
     }
 
@@ -1607,6 +1608,9 @@ impl<'a> FnLower<'a> {
         self.store(Operand::Val(p.ptr), Operand::int(vi as i128), IrTy::I32);
         for (idx, val) in vals {
             let (_, fty) = &v.fields[idx];
+            if *fty == Ty::Unit {
+                continue;
+            }
             let fp = self.addr(p.ptr, lay.variant_fields[vi][idx]);
             if is_aggregate(fty) {
                 let sp = Self::as_place(val)?;
@@ -1626,7 +1630,7 @@ impl<'a> FnLower<'a> {
             return Ok(());
         }
         match pat {
-            Pattern::Wildcard { .. } | Pattern::Binding { .. } => {
+            Pattern::Wildcard { .. } | Pattern::Binding { .. } | Pattern::Unit { .. } => {
                 self.terminate(Term::Br(ok_bb));
             }
             Pattern::Bool { value, .. } => {
@@ -1672,6 +1676,9 @@ impl<'a> FnLower<'a> {
                 }
                 for (fi, sub) in subs {
                     let (_, fty) = &v.fields[fi];
+                    if *fty == Ty::Unit {
+                        continue;
+                    }
                     let fp = self.addr(base.ptr, lay.variant_fields[vi][fi]);
                     let sub_place = Place { ptr: fp, ty: fty.clone(), owner: Owner::None };
                     let sub_ok = self.new_block();
@@ -1718,7 +1725,7 @@ impl<'a> FnLower<'a> {
                     self.binding_locs.insert(bid, BindingLoc { ptr: slot, ty: ty.clone(), flag: None, mutable: false });
                 }
             }
-            Pattern::Bool { .. } | Pattern::Int { .. } => {}
+            Pattern::Bool { .. } | Pattern::Int { .. } | Pattern::Unit { .. } => {}
             Pattern::Path { variant, fields, .. } => {
                 let Ty::Enum(eid) = ty else {
                     return Err(CompileError::new("internal lowering error: enum pattern on non-enum type", pat.span()));
@@ -1746,6 +1753,9 @@ impl<'a> FnLower<'a> {
                 }
                 for (fi, sub) in subs {
                     let (_, fty) = &v.fields[fi];
+                    if *fty == Ty::Unit {
+                        continue;
+                    }
                     let fp = self.addr(base.ptr, lay.variant_fields[vi][fi]);
                     let sub_place = Place { ptr: fp, ty: fty.clone(), owner: Owner::None };
                     self.bind_pattern(sub, &sub_place, fty, borrowed, bindings)?;
@@ -4325,6 +4335,144 @@ impl<'a> FnLower<'a> {
             }
         }
         Ok(())
+    }
+
+    fn lower_try(&mut self, e: &Expr, inner: &Expr) -> Result<Value, CompileError> {
+        if self.cur.is_none() {
+            return Ok(Value::Unit);
+        }
+        let inner_ty = self.checked.expr_ty.get(&inner.id).cloned().unwrap_or(Ty::Unit);
+        if inner_ty == Ty::Never {
+            let _ = self.lower_value(inner)?;
+            return Ok(Value::Unit);
+        }
+        let Ty::Enum(inner_eid) = inner_ty.clone() else {
+            return Err(CompileError::new("internal lowering error: '?' operand is not Option or Result", e.span));
+        };
+        let inner_inst = self.checked.enums[inner_eid as usize].clone();
+        let kind = inner_inst.template;
+        if kind != STD_OPTION_TEMPLATE && kind != STD_RESULT_TEMPLATE {
+            return Err(CompileError::new("internal lowering error: '?' operand is not Option or Result", e.span));
+        }
+        let ok_ty = inner_inst.type_args[0].clone();
+        let expr_ty = self.checked.expr_ty.get(&e.id).cloned().unwrap_or(ok_ty.clone());
+        let succ_ty = if expr_ty == Ty::Never { ok_ty.clone() } else { expr_ty };
+        let ret_ty = self.ret_ty.clone();
+        let Ty::Enum(ret_eid) = ret_ty.clone() else {
+            return Err(CompileError::new("internal lowering error: '?' enclosing return type is not Option or Result", e.span));
+        };
+        let ret_inst = self.checked.enums[ret_eid as usize].clone();
+        if ret_inst.template != kind {
+            return Err(CompileError::new("internal lowering error: '?' return type does not match operand", e.span));
+        }
+
+        // Take ownership of the operand once into a raw slot that is not in
+        // any cleanup scope; each branch moves its live payload out.
+        let v = self.lower_value(inner)?;
+        if self.cur.is_none() {
+            return Ok(Value::Unit);
+        }
+        let p = Self::as_place(v)?;
+        let inner_sz = size_of(&inner_ty, &self.checked.structs, &self.checked.enums);
+        let inner_al = align_of(&inner_ty, &self.checked.structs, &self.checked.enums);
+        let raw = self.new_alloca(inner_sz.max(1), inner_al.max(1), None);
+        self.memcpy(raw, p.ptr, inner_sz);
+        self.kill_place(&p);
+
+        let operand_lay = layout(&inner_ty, &self.checked.structs, &self.checked.enums);
+        let (succ_name, fail_name) = if kind == STD_OPTION_TEMPLATE { ("Some", "None") } else { ("Ok", "Err") };
+        let succ_vi = inner_inst
+            .variants
+            .iter()
+            .position(|v| v.name == succ_name)
+            .ok_or_else(|| CompileError::new("internal lowering error: missing success variant", e.span))?;
+        let fail_vi = inner_inst
+            .variants
+            .iter()
+            .position(|v| v.name == fail_name)
+            .ok_or_else(|| CompileError::new("internal lowering error: missing failure variant", e.span))?;
+        let ret_lay = layout(&ret_ty, &self.checked.structs, &self.checked.enums);
+        let ret_fail_vi = ret_inst
+            .variants
+            .iter()
+            .position(|v| v.name == fail_name)
+            .ok_or_else(|| CompileError::new("internal lowering error: missing return failure variant", e.span))?;
+
+        let tag = self.load(Operand::Val(raw), IrTy::I32);
+        let is_success = self.cmp(CmpOp::Eq, Operand::Val(tag), Operand::int(succ_vi as i128), IrTy::I32);
+        let success_bb = self.new_block();
+        let failure_bb = self.new_block();
+        let merge_bb = self.new_block();
+        self.terminate(Term::CondBr { cond: is_success, t: success_bb, f: failure_bb });
+
+        // Failure: move the error payload (if any) into sret, run outer cleanup
+        // and return from the enclosing function.
+        self.switch(failure_bb);
+        let sret = self.sret.ok_or_else(|| CompileError::new("internal lowering error: missing sret for '?' return", e.span))?;
+        self.store(Operand::Val(sret), Operand::int(ret_fail_vi as i128), IrTy::I32);
+        if kind == STD_RESULT_TEMPLATE {
+            let err_ty = ret_inst.type_args[1].clone();
+            if err_ty != Ty::Unit {
+                let src_off = operand_lay.variant_fields[fail_vi][0];
+                let dst_off = ret_lay.variant_fields[ret_fail_vi][0];
+                let src_ptr = self.addr(raw, src_off);
+                let dst_ptr = self.addr(sret, dst_off);
+                let err_sz = size_of(&err_ty, &self.checked.structs, &self.checked.enums);
+                self.memcpy(dst_ptr, src_ptr, err_sz);
+            }
+        }
+        self.emit_cleanup_until(0);
+        if self.cur.is_some() {
+            self.terminate(Term::Return(None));
+        }
+
+        // Success: move the payload into the result slot and continue.
+        self.switch(success_bb);
+        let mut out_slot: Option<Val> = None;
+        let mut out_flag: Option<Val> = None;
+        if succ_ty != Ty::Unit && succ_ty != Ty::Never {
+            if is_aggregate(&succ_ty) {
+                let (ptr, fl) = self.make_temp_with_zero_flag(&succ_ty);
+                out_slot = Some(ptr);
+                out_flag = fl;
+            } else {
+                out_slot = Some(self.alloc_scalar_slot(&succ_ty));
+            }
+            let src_off = operand_lay.variant_fields[succ_vi][0];
+            let src_ptr = self.addr(raw, src_off);
+            let dst_ptr = out_slot.unwrap();
+            if is_aggregate(&succ_ty) {
+                let sz = size_of(&succ_ty, &self.checked.structs, &self.checked.enums);
+                self.memcpy(dst_ptr, src_ptr, sz);
+                if let Some(fl) = out_flag {
+                    self.store(Operand::Val(fl), Operand::int(1), IrTy::I64);
+                }
+            } else {
+                let irty = ir_scalar_ty(&succ_ty)
+                    .ok_or_else(|| CompileError::new("internal lowering error: '?' success payload is not a scalar", e.span))?;
+                let sv = self.load(Operand::Val(src_ptr), irty);
+                self.store(Operand::Val(dst_ptr), Operand::Val(sv), irty);
+            }
+        }
+        self.terminate(Term::Br(merge_bb));
+        self.switch(merge_bb);
+
+        if succ_ty == Ty::Unit || succ_ty == Ty::Never {
+            Ok(Value::Unit)
+        } else if is_aggregate(&succ_ty) {
+            let ptr = out_slot.unwrap();
+            if let Some(fl) = out_flag {
+                self.cleanup_scopes.last_mut().unwrap().push(Cleanup { ptr, ty: succ_ty.clone(), flag: fl });
+                Ok(Value::Place(Place { ptr, ty: succ_ty, owner: Owner::Flag(fl) }))
+            } else {
+                Ok(Value::Place(Place { ptr, ty: succ_ty, owner: Owner::None }))
+            }
+        } else {
+            let irty = ir_scalar_ty(&succ_ty)
+                .ok_or_else(|| CompileError::new("internal lowering error: '?' success payload is not a scalar", e.span))?;
+            let v = self.load(Operand::Val(out_slot.unwrap()), irty);
+            Ok(Value::Scalar(Operand::Val(v), irty))
+        }
     }
 
     fn lower_spawn(&mut self, e: &Expr, inner: &Expr) -> Result<Value, CompileError> {

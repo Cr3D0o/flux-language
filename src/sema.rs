@@ -24,6 +24,36 @@ fn module_qualified_name(flat_name: &str, module_path: &[String]) -> String {
 
 pub type BindingId = u32;
 
+/// Template indices of the predeclared standard generic enums. User enums are
+/// collected after them, so these indices stay stable.
+pub const STD_OPTION_TEMPLATE: usize = 0;
+pub const STD_RESULT_TEMPLATE: usize = 1;
+
+fn std_type_var(name: &str) -> TypeExpr {
+    TypeExpr { kind: TypeExprKind::Named(name.to_string(), Vec::new()), span: Span::default() }
+}
+
+fn std_enum_decl(name: &str, type_params: Vec<&str>, variants: Vec<(&str, Option<&str>)>) -> EnumDecl {
+    EnumDecl {
+        name: name.to_string(),
+        is_pub: true,
+        module_path: Vec::new(),
+        type_params: type_params.into_iter().map(str::to_string).collect(),
+        variants: variants
+            .into_iter()
+            .map(|(vname, payload)| EnumVariantDecl {
+                name: vname.to_string(),
+                payload: match payload {
+                    None => VariantPayloadDecl::Unit,
+                    Some(t) => VariantPayloadDecl::Tuple(vec![std_type_var(t)]),
+                },
+                span: Span::default(),
+            })
+            .collect(),
+        span: Span::default(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Unit,
@@ -763,8 +793,17 @@ const RESERVED_FNS: &[&str] = &[
 
 impl Checker {
     fn new() -> Self {
-        let mut structs_in_progress = HashSet::new();
-        structs_in_progress.clear();
+        let structs_in_progress: HashSet<(usize, Vec<Ty>)> = HashSet::new();
+        let enum_templates = vec![
+            std_enum_decl("Option", vec!["T"], vec![("None", None), ("Some", Some("T"))]),
+            std_enum_decl("Result", vec!["T", "E"], vec![("Ok", Some("T")), ("Err", Some("E"))]),
+        ];
+        let mut enum_by_name = HashMap::new();
+        enum_by_name.insert("Option".to_string(), STD_OPTION_TEMPLATE);
+        enum_by_name.insert("Result".to_string(), STD_RESULT_TEMPLATE);
+        let mut all_names = HashSet::new();
+        all_names.insert("Option".to_string());
+        all_names.insert("Result".to_string());
         Self {
             out: CheckedProgram {
                 structs: Vec::new(),
@@ -799,8 +838,8 @@ impl Checker {
             struct_by_name: HashMap::new(),
             struct_inst_by_key: HashMap::new(),
             structs_in_progress,
-            enum_templates: Vec::new(),
-            enum_by_name: HashMap::new(),
+            enum_templates,
+            enum_by_name,
             enum_inst_by_key: HashMap::new(),
             enums_in_progress: HashSet::new(),
             trait_decls: HashMap::new(),
@@ -813,7 +852,7 @@ impl Checker {
             const_decls: Vec::new(),
             kernel_decls: Vec::new(),
             kernel_directives: Vec::new(),
-            all_names: HashSet::new(),
+            all_names,
             pending: Vec::new(),
             checked_cursor: 0,
             hint_outer: HashMap::new(),
@@ -858,6 +897,9 @@ impl Checker {
                     self.struct_by_name.insert(s.name.clone(), idx);
                 }
                 Item::Enum(e) => {
+                    if matches!(e.name.as_str(), "Option" | "Result") {
+                        return Err(CompileError::new(format!("standard enum '{}' is predeclared and cannot be redefined", e.name), e.span));
+                    }
                     if !self.all_names.insert(e.name.clone()) {
                         return Err(CompileError::new(format!("duplicate item name '{}'", e.name), e.span));
                     }
@@ -1392,6 +1434,7 @@ impl Checker {
         for (p, a) in tmpl.type_params.iter().zip(args.iter()) {
             env.insert(p.clone(), a.clone());
         }
+        let allow_unit_payload = template_idx == STD_OPTION_TEMPLATE || template_idx == STD_RESULT_TEMPLATE;
         let mut variants = Vec::new();
         for v in &tmpl.variants {
             let mut fields = Vec::new();
@@ -1403,7 +1446,7 @@ impl Checker {
                         if type_contains_ref(&t) {
                             return Err(CompileError::new("enum variant fields cannot contain references in this version of FLUX", te.span));
                         }
-                        if matches!(t, Ty::Never | Ty::Unit) {
+                        if t == Ty::Never || (t == Ty::Unit && !allow_unit_payload) {
                             return Err(CompileError::new("enum variant fields must have a sized, non-unit type", te.span));
                         }
                         fields.push((i.to_string(), t));
@@ -1415,7 +1458,7 @@ impl Checker {
                         if type_contains_ref(&t) {
                             return Err(CompileError::new("enum variant fields cannot contain references in this version of FLUX", f.span));
                         }
-                        if matches!(t, Ty::Never | Ty::Unit) {
+                        if t == Ty::Never || (t == Ty::Unit && !allow_unit_payload) {
                             return Err(CompileError::new("enum variant fields must have a sized, non-unit type", f.span));
                         }
                         fields.push((f.name.clone(), t));
@@ -1946,7 +1989,7 @@ fn expr_max_id(e: &Expr, m: &mut NodeId) {
         ExprKind::Int(_, _) | ExprKind::Float(_, _) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Var(_)
         | ExprKind::Break | ExprKind::Continue => {}
         ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Field { base: expr, .. }
-        | ExprKind::Spawn(expr) => expr_max_id(expr, m),
+        | ExprKind::Spawn(expr) | ExprKind::Try(expr) => expr_max_id(expr, m),
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Assign { lhs, rhs, .. }
         | ExprKind::Index { base: lhs, index: rhs } | ExprKind::ArrayRepeat(lhs, rhs) => {
             expr_max_id(lhs, m);

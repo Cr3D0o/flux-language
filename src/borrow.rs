@@ -332,7 +332,7 @@ impl<'a> Liveness<'a> {
             },
             ExprKind::Break => self.break_live.last().cloned().unwrap_or_default(),
             ExprKind::Continue => self.continue_live.last().cloned().unwrap_or_default(),
-            ExprKind::Spawn(inner) => self.expr(inner, after),
+            ExprKind::Spawn(inner) | ExprKind::Try(inner) => self.expr(inner, after),
         }
     }
 }
@@ -1778,6 +1778,11 @@ impl<'a> BorrowChecker<'a> {
             }
             ExprKind::Break | ExprKind::Continue => Ok(()),
             ExprKind::Spawn(inner) => self.check_expr(inner, Mode::Value, state, report, fn_name),
+            ExprKind::Try(inner) => {
+                self.check_expr(inner, Mode::Value, state, report, fn_name)?;
+                self.prune(state, inner.id);
+                Ok(())
+            }
         }
     }
 }

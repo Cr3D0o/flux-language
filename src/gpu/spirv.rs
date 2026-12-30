@@ -401,7 +401,7 @@ fn scan_expr_bindings(e: &Expr, p: &CheckedProgram, scan: &mut Scan) {
         }
         ExprKind::Loop { body } => scan_block_bindings(body, p, scan),
         ExprKind::Block(b) => scan_block_bindings(b, p, scan),
-        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Return(Some(expr)) => {
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Return(Some(expr)) | ExprKind::Try(expr) => {
             scan_expr_bindings(expr, p, scan)
         }
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Assign { lhs, rhs, .. } => {

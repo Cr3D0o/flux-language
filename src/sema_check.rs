@@ -308,7 +308,7 @@ impl Checker {
             ExprKind::Int(_, _) | ExprKind::Float(_, _) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Var(_)
             | ExprKind::Break | ExprKind::Continue => {}
             ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Field { base: expr, .. }
-            | ExprKind::Spawn(expr) => self.renumber_expr(expr),
+            | ExprKind::Spawn(expr) | ExprKind::Try(expr) => self.renumber_expr(expr),
             ExprKind::CallValue { callee, args } => {
                 self.renumber_expr(callee);
                 for a in args { self.renumber_expr(a); }
@@ -440,6 +440,12 @@ impl Checker {
                     Some(te) => Some(self.resolve_type(te, &ctx.type_env, false)?),
                     None => None,
                 };
+                if ann.as_ref() == Some(&Ty::Unit) {
+                    return Err(CompileError::new(
+                        format!("cannot bind unit value to '{name}'"),
+                        stmt.span,
+                    ));
+                }
                 let init_ty = self.check_expr(init, ann.as_ref(), true, ctx)?;
                 let final_ty = if let Some(a) = &ann {
                     if !self.types_match(&init_ty, a) {
@@ -498,6 +504,7 @@ impl Checker {
             match &e.kind {
                 ExprKind::Str(_) | ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _)
                 | ExprKind::Field { .. } | ExprKind::Loop { .. } | ExprKind::Unsafe(_) | ExprKind::Spawn(_)
+                | ExprKind::Try(_)
                 | ExprKind::Block(_) | ExprKind::EnumPath { .. } | ExprKind::EnumTupleLit { .. }
                 | ExprKind::EnumNamedLit { .. } | ExprKind::Match { .. } | ExprKind::Closure { .. }
                 | ExprKind::CallValue { .. } => {
@@ -1160,6 +1167,7 @@ impl Checker {
                 Ty::Never
             }
             ExprKind::Spawn(inner) => self.check_spawn(e, inner, ctx)?,
+            ExprKind::Try(inner) => self.check_try(e, inner, ctx)?,
         };
         if ctx.in_kernel && matches!(e.kind, ExprKind::If { .. }) && !matches!(ty, Ty::Unit | Ty::Never) {
             return Err(CompileError::new("if expressions inside gpu functions must produce unit; use if as a statement", span));
@@ -3810,7 +3818,16 @@ impl Checker {
         let span = pat.span();
         match pat {
             Pattern::Wildcard { .. } => Ok(()),
+            Pattern::Unit { .. } => {
+                if *expected != Ty::Unit {
+                    return Err(CompileError::new(format!("unit pattern '()' cannot match value of type {}", display_ty(expected)), span));
+                }
+                Ok(())
+            }
             Pattern::Binding { name, .. } => {
+                if *expected == Ty::Unit {
+                    return Err(CompileError::new(format!("cannot bind unit value to '{name}' in a pattern; use '()' or '_'"), span));
+                }
                 if out.contains_key(name) {
                     return Err(CompileError::new(format!("identifier '{name}' is bound more than once in this pattern"), span));
                 }
@@ -3967,6 +3984,180 @@ impl Checker {
         Ok(result)
     }
 
+    fn literal_uses_expected(expr: &Expr, expected: &Ty) -> bool {
+        match &expr.kind {
+            ExprKind::Int(_, None) => expected.is_int(),
+            ExprKind::Float(_, None) => expected.is_float(),
+            ExprKind::Unary { op: UnOp::Neg, expr } => Self::literal_uses_expected(expr, expected),
+            _ => false,
+        }
+    }
+
+    // Check an unannotated standard Option/Result constructor operand of `?`
+    // using the enclosing return type to fill type information the payload
+    // cannot supply (and to type unsuffixed numeric payload literals), while
+    // still allowing the payload to determine a different success type.
+    fn check_try_direct_std_ctor(
+        &mut self,
+        inner: &Expr,
+        ret: &Ty,
+        ctx: &mut FnCtx,
+    ) -> Result<Option<Ty>, CompileError> {
+        let Ty::Enum(ret_eid) = ret else { return Ok(None); };
+        let ret_inst = self.out.enums[*ret_eid as usize].clone();
+        let ret_tmpl = ret_inst.template;
+        let span = inner.span;
+        match &inner.kind {
+            ExprKind::EnumPath { enum_name, type_args, variant } if type_args.is_empty() => {
+                if ret_tmpl == STD_OPTION_TEMPLATE
+                    && variant == "None"
+                    && self.enum_by_name.get(enum_name).copied() == Some(STD_OPTION_TEMPLATE)
+                {
+                    return Ok(Some(self.check_expr(inner, Some(ret), false, ctx)?));
+                }
+                Ok(None)
+            }
+            ExprKind::EnumTupleLit { enum_name, type_args, variant, args }
+                if type_args.is_empty() && args.len() == 1 =>
+            {
+                let Some(&tidx) = self.enum_by_name.get(enum_name) else { return Ok(None); };
+                if tidx == STD_OPTION_TEMPLATE && ret_tmpl == STD_OPTION_TEMPLATE && variant == "Some" {
+                    let ret_ok = &ret_inst.type_args[0];
+                    let expected = if Self::literal_uses_expected(&args[0], ret_ok) {
+                        Some(ret)
+                    } else {
+                        None
+                    };
+                    return Ok(Some(self.check_expr(inner, expected, false, ctx)?));
+                }
+                if tidx == STD_RESULT_TEMPLATE
+                    && ret_tmpl == STD_RESULT_TEMPLATE
+                    && (variant == "Ok" || variant == "Err")
+                {
+                    let ret_ok = ret_inst.type_args[0].clone();
+                    let ret_err = ret_inst.type_args[1].clone();
+                    let is_ok = variant == "Ok";
+                    let hint = if is_ok { &ret_ok } else { &ret_err };
+                    if Self::literal_uses_expected(&args[0], hint) {
+                        return Ok(Some(self.check_expr(inner, Some(ret), false, ctx)?));
+                    }
+                    let arg_ty = self.check_expr(&args[0], None, false, ctx)?;
+                    if self.risky_callable_expr(&args[0]) {
+                        return Err(CompileError::new(
+                            "cannot store a closure that borrows local variables in an enum or array; use 'move' so the closure owns its captures",
+                            span,
+                        ));
+                    }
+                    let (ok_ty, err_ty) = if is_ok {
+                        (arg_ty, ret_err)
+                    } else {
+                        (ret_ok, arg_ty)
+                    };
+                    let eid = self.instantiate_enum(tidx, vec![ok_ty, err_ty], span)?;
+                    let ty = Ty::Enum(eid);
+                    self.out.expr_ty.insert(inner.id, ty.clone());
+                    return Ok(Some(ty));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn check_try(&mut self, e: &Expr, inner: &Expr, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
+        let span = e.span;
+        if !ctx.ret_known {
+            return Err(CompileError::new(
+                "cannot use '?' in a closure without a known return type; give the closure a return type or call it where its return type is known",
+                span,
+            ));
+        }
+        let ret = ctx.ret.clone();
+        let inner_ty = match self.check_try_direct_std_ctor(inner, &ret, ctx)? {
+            Some(ty) => ty,
+            None => self.check_expr(inner, None, false, ctx)?,
+        };
+        if inner_ty == Ty::Never {
+            return Ok(Ty::Never);
+        }
+        let Ty::Enum(inner_eid) = inner_ty.clone() else {
+            return Err(CompileError::new(
+                format!("'?' can only be applied to Option<T> or Result<T, E>, found {}", self.printable_ty_label(&inner_ty)),
+                span,
+            ));
+        };
+        let inner_inst = self.out.enums[inner_eid as usize].clone();
+        if inner_inst.template == STD_OPTION_TEMPLATE {
+            let ok_ty = inner_inst.type_args[0].clone();
+            let inner_label = self.printable_ty_label(&inner_ty);
+            let ret_label = self.printable_ty_label(&ret);
+            let ok_label = self.printable_ty_label(&ok_ty);
+            let Ty::Enum(ret_eid) = &ret else {
+                return Err(CompileError::new(
+                    format!(
+                        "cannot use '?' on {} in a function or closure that returns {}; the enclosing return type must be Option<{}>",
+                        inner_label, ret_label, ok_label
+                    ),
+                    span,
+                ));
+            };
+            let ret_inst = self.out.enums[*ret_eid as usize].clone();
+            if ret_inst.template != STD_OPTION_TEMPLATE {
+                return Err(CompileError::new(
+                    format!(
+                        "cannot use '?' on {} in a function or closure that returns {}; the enclosing return type must be Option<{}>",
+                        inner_label, ret_label, ok_label
+                    ),
+                    span,
+                ));
+            }
+            return Ok(ok_ty);
+        }
+        if inner_inst.template == STD_RESULT_TEMPLATE {
+            let ok_ty = inner_inst.type_args[0].clone();
+            let err_ty = inner_inst.type_args[1].clone();
+            let inner_label = self.printable_ty_label(&inner_ty);
+            let ret_label = self.printable_ty_label(&ret);
+            let ok_label = self.printable_ty_label(&ok_ty);
+            let err_label = self.printable_ty_label(&err_ty);
+            let Ty::Enum(ret_eid) = &ret else {
+                return Err(CompileError::new(
+                    format!(
+                        "cannot use '?' on {} in a function or closure that returns {}; the enclosing return type must be Result<{}, {}>",
+                        inner_label, ret_label, ok_label, err_label
+                    ),
+                    span,
+                ));
+            };
+            let ret_inst = self.out.enums[*ret_eid as usize].clone();
+            if ret_inst.template != STD_RESULT_TEMPLATE {
+                return Err(CompileError::new(
+                    format!(
+                        "cannot use '?' on {} in a function or closure that returns {}; the enclosing return type must be Result<{}, {}>",
+                        inner_label, ret_label, ok_label, err_label
+                    ),
+                    span,
+                ));
+            }
+            let ret_err = ret_inst.type_args[1].clone();
+            if err_ty != ret_err {
+                let ret_err_label = self.printable_ty_label(&ret_err);
+                return Err(CompileError::new(
+                    format!(
+                        "'?' on {} has error type {}, but enclosing return type {} expects error type {}; error conversion is not supported",
+                        inner_label, err_label, ret_label, ret_err_label
+                    ),
+                    span,
+                ));
+            }
+            return Ok(ok_ty);
+        }
+        Err(CompileError::new(
+            format!("'?' can only be applied to Option<T> or Result<T, E>, found {}", self.printable_ty_label(&inner_ty)),
+            span,
+        ))
+    }
+
     fn check_spawn(&mut self, e: &Expr, inner: &Expr, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
         if ctx.in_kernel || ctx.unsafe_depth > 0 {
             // spawning from unsafe is allowed; only kernels cannot spawn
@@ -4114,6 +4305,7 @@ impl Checker {
                 args.iter().any(|a| self.risky_callable_expr(a))
             }
             ExprKind::ArrayRepeat(v, _) => self.risky_callable_expr(v),
+            ExprKind::Try(inner) => self.risky_callable_expr(inner),
             ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } => {
                 let holds = self.out.expr_ty.get(&e.id).map(|t| self.ty_may_hold_callable(t)).unwrap_or(false);
                 holds && args.iter().any(|a| self.risky_callable_expr(a))
@@ -4781,7 +4973,7 @@ impl Checker {
                 self.hint_block(body, pidx, hints, shadowed);
             }
             ExprKind::Index { base, index } => { self.hint_expr(base, pidx, hints, shadowed); self.hint_expr(index, pidx, hints, shadowed); }
-            ExprKind::Field { base, .. } | ExprKind::Cast { expr: base, .. } | ExprKind::Spawn(base) => self.hint_expr(base, pidx, hints, shadowed),
+            ExprKind::Field { base, .. } | ExprKind::Cast { expr: base, .. } | ExprKind::Spawn(base) | ExprKind::Try(base) => self.hint_expr(base, pidx, hints, shadowed),
             ExprKind::Call { args, .. } | ExprKind::GpuCall { args, .. } | ExprKind::SchedCall { args, .. } | ExprKind::ArrayLit(args) | ExprKind::EnumTupleLit { args, .. } => {
                 for a in args { self.hint_expr(a, pidx, hints, shadowed); }
             }
@@ -5088,7 +5280,7 @@ impl<'a> CaptureScanner<'a> {
             ExprKind::Return(v) => {
                 if let Some(v) = v { self.scan_expr(v, true); }
             }
-            ExprKind::Spawn(inner) => self.scan_expr(inner, true),
+            ExprKind::Spawn(inner) | ExprKind::Try(inner) => self.scan_expr(inner, true),
             ExprKind::Closure { body, .. } => self.scan_block(body),
         }
     }
@@ -5181,7 +5373,7 @@ fn infer_type_params(te: &TypeExpr, actual: &Ty, params: &HashSet<String>, env: 
 }
 
 fn pat_unconditional(p: &Pattern) -> bool {
-    matches!(p, Pattern::Wildcard { .. } | Pattern::Binding { .. })
+    matches!(p, Pattern::Wildcard { .. } | Pattern::Binding { .. } | Pattern::Unit { .. })
 }
 
 fn specialize_bool<'a>(rows: &[Vec<Option<&'a Pattern>>], want: bool) -> Vec<Vec<Option<&'a Pattern>>> {

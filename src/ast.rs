@@ -272,6 +272,7 @@ pub enum ExprKind {
     Break,
     Continue,
     Spawn(Box<Expr>),
+    Try(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -288,6 +289,7 @@ pub enum Pattern {
     Binding { name: String, span: Span },
     Bool { value: bool, span: Span },
     Int { value: i128, span: Span },
+    Unit { span: Span },
     Path { enum_name: Option<String>, type_args: Vec<TypeExpr>, variant: String, fields: PatternFields, span: Span },
 }
 
@@ -302,7 +304,7 @@ impl Pattern {
     pub fn span(&self) -> Span {
         match self {
             Pattern::Wildcard { span } | Pattern::Binding { span, .. } | Pattern::Bool { span, .. }
-            | Pattern::Int { span, .. } | Pattern::Path { span, .. } => *span,
+            | Pattern::Int { span, .. } | Pattern::Unit { span } | Pattern::Path { span, .. } => *span,
         }
     }
 }

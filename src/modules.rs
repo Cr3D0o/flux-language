@@ -1094,6 +1094,7 @@ impl<'a> RewriteCtx<'a> {
             Pattern::Binding { name, span } => Pattern::Binding { name: name.clone(), span: *span },
             Pattern::Bool { value, span } => Pattern::Bool { value: *value, span: *span },
             Pattern::Int { value, span } => Pattern::Int { value: *value, span: *span },
+            Pattern::Unit { span } => Pattern::Unit { span: *span },
             Pattern::Path { enum_name, type_args, variant, fields, span } => {
                 let enum_name = enum_name.as_ref().map(|n| self.rewrite_type_path(n, *span));
                 let type_args = self.rewrite_type_args(type_args);
@@ -1263,6 +1264,7 @@ impl<'a> RewriteCtx<'a> {
             ExprKind::Break => ExprKind::Break,
             ExprKind::Continue => ExprKind::Continue,
             ExprKind::Spawn(inner) => ExprKind::Spawn(Box::new(self.rewrite_expr(inner))),
+            ExprKind::Try(inner) => ExprKind::Try(Box::new(self.rewrite_expr(inner))),
         };
         Expr { id: self.fresh_id(), kind, span }
     }
@@ -1397,6 +1399,7 @@ impl<'a> RewriteCtx<'a> {
 fn collect_pattern_bindings(p: &Pattern, f: &mut impl FnMut(&str)) {
     match p {
         Pattern::Binding { name, .. } => f(name),
+        Pattern::Unit { .. } | Pattern::Wildcard { .. } | Pattern::Bool { .. } | Pattern::Int { .. } => {}
         Pattern::Path { fields, .. } => match fields {
             PatternFields::Unit => {}
             PatternFields::Tuple(ps) => {
@@ -1410,7 +1413,6 @@ fn collect_pattern_bindings(p: &Pattern, f: &mut impl FnMut(&str)) {
                 }
             }
         },
-        _ => {}
     }
 }
 

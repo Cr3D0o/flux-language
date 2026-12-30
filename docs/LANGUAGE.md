@@ -1,6 +1,6 @@
 # FLUX Language Reference (v0.3.0)
 
-This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. The current release is v0.3.0 (Part 11: enums, pattern matching, methods and traits, modules/imports, non-lexical lifetimes, closures, and the async/await foundation); the current tree also adds basic file I/O, process arguments, environment variables, string formatting, number parsing, struct/enum printing, and the async memory completion (`Task<T>` destructor, owned payloads/results, async methods and generic async functions; see [CHANGELOG.md](../CHANGELOG.md)). Installation and platform status are in [INSTALL.md](INSTALL.md).
+This document describes what the current compiler actually accepts. Constructs listed under "Not supported yet" are rejected (usually with a diagnostic) or not parsed at all. The current release is v0.3.0 (Part 11: enums, pattern matching, methods and traits, modules/imports, non-lexical lifetimes, closures, and the async/await foundation); the current tree also adds basic file I/O, process arguments, environment variables, string formatting, number parsing, struct/enum printing, the async memory completion (`Task<T>` destructor, owned payloads/results, async methods and generic async functions), and standard `Option<T>`/`Result<T, E>` enums with the `?` operator (see [CHANGELOG.md](../CHANGELOG.md)). Installation and platform status are in [INSTALL.md](INSTALL.md).
 
 ## Program structure
 
@@ -41,13 +41,15 @@ Comments: `// line comments`. Identifiers are ASCII letters, digits, and `_`, no
 | `[T; N]` | Fixed-size array; `N` is a compile-time constant; `Copy` if `T` is `Copy`; movable/dropped by value |
 | `struct` | Named product type with fields; generic structs are monomorphized; `Copy` iff all fields are `Copy`; no recursive structs |
 | `enum` | Native tagged union with unit, tuple-payload and named-field variants; generic enums are monomorphized; `Copy` iff every variant field is `Copy`; 4-byte tag plus aligned payload; no direct recursive enums |
+| `Option<T>` | Predeclared standard enum `Option<T> { None, Some(T) }`; available without imports; accepts a unit payload (`Option<()>`) |
+| `Result<T, E>` | Predeclared standard enum `Result<T, E> { Ok(T), Err(E) }`; available without imports; accepts unit payloads (`Result<(), E>`); no error conversion or helper methods yet |
 | `&T`, `&mut T` | References; allowed as function parameters, local borrow bindings, call arguments, and cast to raw pointers. `&T` is `Copy`; `&mut T` is move-only. No reference fields, arrays, `Vec` elements, or return values. |
 | `fn(T, ...) -> R`, `Fn(T, ...)`, `FnMut(T, ...)`, `FnOnce(T, ...) -> R` | Callable value types. Function values and closures are move-only 16-byte aggregates; `fn(...) -> R` erases a closure to its code and environment pointers. `Fn`/`FnMut`/`FnOnce` are accepted as aliases for `fn` in type annotations. |
 | `Self` | In an `impl` or trait default method, the impl target type; usable in type annotations, struct literals (`Self { ... }`), enum variants (`Self::Variant(...)`), and associated paths (`Self::function(...)`). |
 | `*T`, `*mut T` | Raw pointers; created with `&place as *T` / `&mut place as *mut T`; read/write only with `ptr_read`/`ptr_write` inside `unsafe` |
 | `Task<T>` | Handle returned by `spawn` or an `async fn` call; move-only; consumed by `join`/`cancel`/`.await`, and dropped (cancelling pending work or joining running work) when unawaited |
 | `GpuBuf<T>` | Handle returned by `gpu.alloc`; move-only; `T` is `f32` or `i32` |
-| `()` (`unit`) | Return type of functions without `->`; not storable in variables or fields |
+| `()` (`unit`) | Return type of functions without `->`; written as `()` expression or pattern. Usable as a payload only in standard `Option`/`Result`; not storable in user fields or arrays, and unit values cannot be bound in patterns |
 | `!` (`never`) | Result of `exit`/`return`/`break`/`continue` in typing; not allowed in annotations |
 
 Integer literals accept optional type suffixes written directly after the digits: `1i32`, `2i64`, `3u64`, `4usize`, `5f32`, `6f64`. Underscores are allowed in literals. Without a suffix, a literal takes the expected type when one exists, otherwise `i64` for integers and `f64` for floats. Literal range is checked against the chosen type.
@@ -66,7 +68,7 @@ Statements are `let`, expression statements ending with `;`, and block-like expr
 
 ## Expressions and operators
 
-Precedence low to high: assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`), `||`, `&&`, `|`, `^`, `&`, `==`/`!=`, `<`/`<=`/`>`/`>=`, `<<`/`>>`, `+`/`-`, `*`/`/`/`%`, unary `-`/`!`/`&`/`&mut`, `as` casts, postfix calls/indexing/field access.
+Precedence low to high: assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`), `||`, `&&`, `|`, `^`, `&`, `==`/`!=`, `<`/`<=`/`>`/`>=`, `<<`/`>>`, `+`/`-`, `*`/`/`/`%`, unary `-`/`!`/`&`/`&mut`, `as` casts, postfix calls/indexing/field access/`.await`/`?`.
 
 - Arithmetic `+ - * / %` requires both operands to have the same numeric type; an unsuffixed literal on the right is coerced to the left type.
 - Integer `/`, `%`, and compound `/=`/`%=` guard against zero divisor and `MIN / -1` signed overflow; failures print a bounds-check message and exit.
@@ -75,6 +77,7 @@ Precedence low to high: assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=
 - Comparisons require matching operand types; results are `bool`.
 - `as` casts between scalars, bool, and raw pointers. Reference-to-raw-pointer cast is allowed only directly on a borrow expression inside `as` (`&x as *T`). Float-to-integer and integer-to-float casts follow LLVM truncation/conversion rules.
 - Field access `p.x` peels references automatically for reading. Indexing `v[i]` works on arrays, `Vec<T>`, and GPU slices. The index may be any integer type; arrays and `Vec` bounds-check and abort on out-of-range (negative signed indices become huge unsigned and fail). These checks are part of the language semantics: the optimizer may version a loop with a runtime guard to skip redundant checks in a fast path, but the original checked loop remains as the fallback, so an out-of-range access still aborts.
+- Postfix `?` unwraps a standard `Option<T>` or `Result<T, E>` and returns early on `None`/`Err`; see Standard `Option<T>`, `Result<T, E>` and `?`.
 - No tuple expressions, no string interpolation macros, and no operator overloading. String formatting is provided by the `format` builtin (see Built-in functions).
 
 ## Control flow
@@ -95,7 +98,7 @@ continue;
 ## Enums and pattern matching
 
 ```flux
-enum Option<T> { None, Some(T) }
+// Option<T> and Result<T, E> are predeclared standard enums.
 enum Shape { Circle(i64), Rect { w: i64, h: i64 }, Empty }
 
 let x = Option::Some(7);          // type inferred as Option<i64>
@@ -118,6 +121,26 @@ let b = match Shape::Rect { w: 3, h: 4 } {
 - Matching consumes a non-Copy owned scrutinee, moves non-Copy payload fields into bindings, and drops unmatched payload fields of the selected variant exactly once. Guards on owned scrutinees require a `Copy` scrutinee, and moving a non-Copy binding inside a guard is rejected so failed guards cannot leave later arms with moved values; temporaries created by a guard are dropped on both the true and false edges.
 - Borrowed matching is supported for `&Enum`, `&i64` and `&bool` scrutinees (for example `match self { ... }` inside `&self` methods). A borrowed match never moves or drops the scrutinee or its payloads, so payload bindings must be `Copy`; binding a non-Copy payload from a borrowed match is a compile error (use `_` to ignore it). Guards are allowed on borrowed matches.
 - Tuple types/patterns, or-patterns (`A | B`), `..` rest patterns, and enum/`match` inside `gpu fn` are not implemented yet.
+
+### Standard `Option<T>`, `Result<T, E>` and `?`
+
+`Option<T>` and `Result<T, E>` are predeclared generic enums and need no import or declaration:
+
+```flux
+// Predeclared: enum Option<T> { None, Some(T) }
+//             enum Result<T, E> { Ok(T), Err(E) }
+let a: Option<i64> = Option::None;
+let b: Result<i64, String> = Result::Ok(5);
+let c: Result<(), String> = Result::Ok(());
+```
+
+- `Option` and `Result` cannot be redefined at the crate root (`standard enum 'Option' is predeclared and cannot be redefined`). A module can still declare its own type named `Option` or `Result`; normal module-local shadowing applies.
+- Unit payloads are allowed in standard `Option`/`Result` (`Option<()>`, `Result<(), E>`). `()` is an expression and a unit payload pattern; a unit pattern matches only a unit payload, and binding a unit payload to a variable name (for example `Result::Ok(x)`) is a compile error (use `()` or `_`). Unit values are not storable in variables (`let u: () = ();` is rejected), and matching directly on a bare unit value is not supported. User-defined enums still reject unit and never payload fields.
+- Postfix `?` evaluates its operand once and chains with other postfix operations (for example `task.await?` and `f()?.field`). It requires a function, method, async function or closure with a known return type.
+- In an enclosing `Option<U>` return context, `?` on `Option<T>` yields `T` on `Some` and early-returns `None` on `None`. In an enclosing `Result<U, E2>` return context, `?` on `Result<T, E>` yields `T` on `Ok` and early-returns `Err(e)` on `Err`, requiring `E` and `E2` to be the same type; there is no error conversion. The operand success type `T` does not have to match the enclosing success type `U` (useful for `Result<(), E>` checks or discarding a value).
+- A direct, unannotated standard constructor operand (`Option::None?`, `Option::Some(x)?`, `Result::Ok(x)?`, `Result::Err(e)?`) uses the enclosing return type to fill type information the payload cannot supply (such as the success type for `None`/`Err` or the error type for `Ok`) and to type unsuffixed numeric literals. Otherwise the payload determines the operand's success type, so it may still differ from the enclosing success type. Operands of other kinds must already have a concrete type.
+- Cross-kind use (`Result` `?` in an `Option` function or the reverse), non-matching return types, non-enum operands, `?` inside `gpu fn`, and `?` in a closure without a known return type (no return annotation or expected callable type) are compile errors.
+- Early returns from `?` drop local and temporary values in scope through normal cleanup and move owned error/success payloads exactly once. `?` consumes non-`Copy` operands; `Copy` operands remain usable. Standard enums currently have no helper methods (`unwrap`, `map`, etc.) and no `From`/error conversion.
 
 ## Methods and traits
 

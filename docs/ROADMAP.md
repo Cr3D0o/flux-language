@@ -93,7 +93,7 @@ Remaining work (CPU after Part 8; GPU follow-ups are in Stage 4):
 ## Stage 2 — Language completeness
 
 - **Done in Part 11 (foundation):** `async fn` free functions and postfix `.await` on `Task<T>` using eager tasks on the work-stealing pool, with `Copy` scalar or unit payloads, nested awaits, module support, closure support and compile-fail diagnostics. **Done in the unreleased async memory completion:** `Task<T>` destructor (unawaited handles cancel pending/join running work and drop payloads/results), owned task payloads/results (scalars, `String`, `Vec`, collections, structs, enums, arrays, nested `Task<T>`), async inherent/associated methods and generic async functions/methods, generated argument/result drop hooks, and leak/determinism coverage. Remaining: lazy `Future`/`poll` scheduling, async blocks, async trait methods, borrowed/scoped task payloads, task error propagation.
-- Enums with payloads, `match`, destructuring, exhaustive checking.
+- Enums with payloads, `match`, destructuring, exhaustive checking; standard prelude `Option<T>`/`Result<T, E>` and `?` error propagation (**done, unreleased**; remaining: helper methods such as `unwrap`/`map` and `From` error conversion).
 - Traits/interfaces, generic bounds, operator naming; user-defined methods/`impl` blocks.
 - **Done in Part 11:** closures with borrowed/mutable/move captures, type inference, function arguments and return values, generic `<F>` monomorphization, 16-byte environments with drop helpers, once closures, and non-escaping borrowed captures. Remaining: nested closures, closures inside GPU kernels, function-pointer literals for named functions and FFI callbacks.
 - Modules, imports, visibility, separate compilation, package manifest.

@@ -36,20 +36,49 @@ fn preds_succs(func: &IrFunction) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
 
 fn dominators(func: &IrFunction) -> Vec<HashSet<usize>> {
     let n = func.blocks.len();
-    let (preds, _) = preds_succs(func);
-    let all: HashSet<usize> = (0..n).collect();
-    let mut dom: Vec<HashSet<usize>> = vec![all; n];
+    let (preds, succs) = preds_succs(func);
+    let mut dom: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+    if n == 0 {
+        return dom;
+    }
+    // Compute a reverse postorder of reachable blocks. Processing blocks in
+    // this order propagates dominator information along forward edges in one
+    // pass, instead of making one pass per block along straight-line chains.
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    let mut stack = vec![(0usize, 0usize)];
+    visited[0] = true;
+    while let Some((b, next)) = stack.last_mut() {
+        if *next < succs[*b].len() {
+            let s = succs[*b][*next];
+            *next += 1;
+            if !visited[s] {
+                visited[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            postorder.push(*b);
+            stack.pop();
+        }
+    }
+    let all: HashSet<usize> = (0..n).filter(|b| visited[*b]).collect();
+    for b in 1..n {
+        if visited[b] {
+            dom[b] = all.clone();
+        }
+    }
     dom[0] = HashSet::from([0]);
     let mut changed = true;
     while changed {
         changed = false;
-        for b in 1..n {
-            if preds[b].is_empty() {
-                dom[b].clear();
+        for &b in postorder.iter().rev() {
+            if b == 0 {
                 continue;
             }
-            let mut it = preds[b].iter();
-            let first = *it.next().unwrap();
+            let mut it = preds[b].iter().filter(|p| visited[**p]);
+            let Some(&first) = it.next() else {
+                continue;
+            };
             let mut newset = dom[first].clone();
             for p in it {
                 newset.retain(|x| dom[*p].contains(x));

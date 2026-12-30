@@ -1,6 +1,5 @@
 enum Color { Red, Green, Blue }
 enum Shape { Circle(i64), Rect { w: i64, h: i64 }, Empty }
-enum Option<T> { None, Some(T) }
 enum Pair { Both(Option<i64>, Option<i64>), Empty }
 
 fn area(s: Shape) -> i64 {
