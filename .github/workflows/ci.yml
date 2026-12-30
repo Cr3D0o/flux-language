@@ -29,7 +29,7 @@ jobs:
             machine: x86_64
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Verify runner architecture
         run: test "$(uname -m)" = "${{ matrix.machine }}"
@@ -38,7 +38,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang binutils libclang-rt-18-dev
+          sudo apt-get install -y clang binutils libclang-rt-18-dev spirv-tools
+
+      - name: Install macOS SPIR-V tools
+        if: runner.os == 'macOS'
+        run: brew install spirv-tools
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable

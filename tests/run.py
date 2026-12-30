@@ -154,6 +154,23 @@ def clean_gpu_env():
     return env
 
 
+def overhead_heavy_gpu_profile(profile, td, filename):
+    """Copy a profile and ensure GPU sync/submission overhead dominates kernel time."""
+    tuned = json.loads(json.dumps(profile))
+    gpu = tuned.setdefault("gpu", {})
+    kernel = gpu.get("kernel_gpu_ns", 0)
+    if kernel <= 0:
+        kernel = 1000
+        gpu["kernel_gpu_ns"] = kernel
+    other = sum(gpu.get(k, 0) for k in ("encode_ns", "submit_ns", "upload_ns", "download_ns"))
+    required_sync = max(kernel // 2 + 1, kernel + 1 - other)
+    if gpu.get("sync_delay_ns", 0) < required_sync:
+        gpu["sync_delay_ns"] = required_sync
+    path = td / filename
+    path.write_text(json.dumps(tuned))
+    return path
+
+
 def run_backend_program(td, rel, backend, expected, env, expect_fail_msg=None):
     exe = td / (backend + "_" + Path(rel).stem)
     rb = run([str(FLUXC), "build", str(ROOT / rel), "-o", str(exe), "--gpu-backend", backend], env=env)
@@ -578,15 +595,11 @@ def main():
                 ("stdlib owned collections leak check (leaks)", "stdlib_owned_collections.flux", "stdlib_owned_collections"),
                 ("Option/Result runtime ownership leak check (leaks)", "language_option_result.flux", "language_option_result"),
             )
-            leaks_disabled = False
             for label, src_name, exe_name in leak_cases:
                 exe = td / exe_name
                 bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / src_name), "-o", str(exe)])
                 if bb.returncode != 0 or not exe.exists():
                     print(f"SKIP {label} (build failed)")
-                    continue
-                if leaks_disabled:
-                    print(f"SKIP {label} (leaks tool unavailable on this host)")
                     continue
                 proc = subprocess.Popen(
                     ["leaks", "--atExit", "--", str(exe)],
@@ -600,8 +613,8 @@ def main():
                     except ProcessLookupError:
                         pass
                     proc.communicate()
-                    leaks_disabled = True
-                    print(f"SKIP {label} (leaks tool timed out)")
+                    print(f"FAIL {label} (leaks tool timed out)")
+                    failures += 1
                     continue
                 text = out + err
                 ok = "0 leaks for 0 total leaked bytes" in text
@@ -1537,12 +1550,17 @@ def main():
                and gg.get("memory_bandwidth", {}).get("available") is False and bool(gg.get("memory_bandwidth", {}).get("reason"))
                and isinstance(gg.get("kernel_utilization"), (int, float)) and gg.get("kernel_utilization", 0) > 0, gg)
             ids = {r["id"] for r in grew.get("recommendations", [])}
-            sync_dominant = gg.get("sync_delay_ns", 0) * 2 > gg.get("kernel_gpu_ns", 0) > 0
-            expected_ids = {"copy-gpu-roundtrip"} | ({"gpu-sync-overhead"} if sync_dominant else set())
-            p9("GPU analysis recommends GPU round trips and significant sync overhead with evidence",
-               expected_ids <= ids and ("gpu-sync-overhead" not in ids or sync_dominant)
-               and all(r.get("evidence") for r in grew.get("recommendations", [])),
-               (ids, {k: gg.get(k) for k in ("kernel_gpu_ns", "sync_calls", "sync_delay_ns")}))
+            p9("GPU analysis recommends GPU buffer round trips with evidence",
+               "copy-gpu-roundtrip" in ids
+               and all(r.get("evidence") for r in grew.get("recommendations", [])), ids)
+            gpu_heavy = overhead_heavy_gpu_profile(gp, td, "gpu_overhead.json")
+            rh = run([str(FLUXC), "report", str(gpu_heavy), "--format", "json"], env=clean)
+            hrep = json.loads(rh.stdout) if rh.returncode == 0 else {}
+            hids = {r["id"] for r in hrep.get("recommendations", [])}
+            p9("GPU analysis recommends fewer synchronisations for overhead-heavy profiles with evidence",
+               rh.returncode == 0 and {"gpu-sync-overhead", "copy-gpu-roundtrip"} <= hids
+               and all(r.get("evidence") for r in hrep.get("recommendations", [])),
+               (rh.stderr, hids))
         else:
             print("SKIP profile Metal GPU hardware tests (not macOS)")
 
@@ -1593,26 +1611,10 @@ def main():
             clean = clean_gpu_env()
             r1 = run([str(FLUXC), "profile", str(small), "--gpu-backend", "metal", "--out", str(sp), "--format", "json"], env=clean)
             sp_data = json.loads(sp.read_text()) if sp.exists() else {}
-            pgo_profile = sp
-            if sp_data:
-                # A hosted Metal device can finish a small kernel before
-                # gpu.sync(), so sync delay need not dominate kernel time.
-                # Raise the measured overhead for the PGO hint check so the
-                # compiler decision is independent of runner timing.
-                sg = sp_data.get("gpu", {})
-                overhead = sum(sg.get(k, 0) for k in (
-                    "encode_ns", "submit_ns", "sync_delay_ns", "upload_ns", "download_ns"))
-                kernel = sg.get("kernel_gpu_ns", 0)
-                if kernel <= 0 or overhead <= kernel:
-                    tuned = json.loads(json.dumps(sp_data))
-                    tg = tuned["gpu"]
-                    if kernel <= 0:
-                        kernel = 1000
-                        tg["kernel_gpu_ns"] = kernel
-                    if overhead <= kernel:
-                        tg["sync_delay_ns"] = tg.get("sync_delay_ns", 0) + (kernel + 1 - overhead)
-                    pgo_profile = td / "sched_overhead.json"
-                    pgo_profile.write_text(json.dumps(tuned))
+            # A hosted Metal device can finish a small kernel before gpu.sync(),
+            # so build the PGO hint check from a controlled overhead-heavy copy
+            # of the measured profile instead of depending on runner timing.
+            pgo_profile = overhead_heavy_gpu_profile(sp_data, td, "sched_overhead.json") if sp_data else sp
             sched_bin = td / "pgo_sched"
             r2 = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "sched_ops.flux"),
                       "-o", str(sched_bin), "--profile-use", str(pgo_profile), "--gpu-backend", "metal", "--emit-llvm"], env=clean)

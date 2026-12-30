@@ -128,9 +128,11 @@ cached build does not re-run code generation.
 |---|---|---|---|
 | macOS arm64 (Apple silicon) | Supported | Metal default; Vulkan only through MoltenVK translation | **Verified** on Apple M3 (8 CPU cores, 8 GB unified memory) on 2026-12-27 |
 | macOS x86-64 | Generic clang/ObjC code paths present | Metal possible in code | Not tested in this release |
-| Linux x86-64 | POSIX/pthread runtime and ELF paths present, including optional `FLUX_AFFINITY=1` | Vulkan path present (default backend on non-macOS) | Not tested on Linux in this release |
-| Linux arm64 | Generic Linux paths present | Vulkan path present | Not tested on Linux in this release |
+| Linux x86-64 | POSIX/pthread runtime and ELF paths present, including optional `FLUX_AFFINITY=1` | Vulkan path present (default backend on non-macOS) | **CI-verified** (build, Cargo tests and FLUX suite on GitHub `ubuntu-24.04`, 2026-12-30); Vulkan runtime skipped because the runner has no Vulkan loader/device |
+| Linux arm64 | Generic Linux paths present | Vulkan path present | **CI-verified** (build, Cargo tests and FLUX suite on GitHub `ubuntu-24.04-arm`, 2026-12-30); Vulkan runtime skipped because the runner has no Vulkan loader/device |
 | Windows | Not supported: POSIX threads, `fork`/`exec` style process handling, dlopen and Objective-C frameworks are not ported | Not supported | Not supported |
+
+The GitHub Actions workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on macOS arm64 and Linux arm64/x86-64. Linux CI verifies the compiler, Cargo tests, FLUX test suite and SPIR-V validation on hosted runners; native Vulkan execution and performance still need hardware verification. See the workflow runs at <https://github.com/Cr3D0o/flux-language/actions>.
 
 GPU backend status:
 
