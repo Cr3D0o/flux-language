@@ -50,23 +50,30 @@ int main(void) {
     void *b = malloc(100);
     __flux_prof_alloc_hook(b, 100, 0);
     // Keep the following chunk occupied so realloc must move the block,
-    // matching the expected lifecycle on every allocator.
-    void *guard_b = malloc(64);
+    // matching the expected lifecycle on every allocator. Use volatile
+    // accesses and blocks outside the tcache size range so the optimizer
+    // cannot drop the guards and glibc cannot satisfy them from tcache.
+    volatile unsigned char *guard_b = (volatile unsigned char *)malloc(2048);
+    if (!guard_b) return 3;
+    guard_b[0] = 1;
     void *c = realloc(b, 200);
     __flux_prof_realloc_hook(b, c, 100, 200, 0);
     free(c);
     __flux_prof_free_hook(c);
     free(a);
     __flux_prof_free_hook(a);
-    free(guard_b);
     void *d = malloc(128);
     __flux_prof_alloc_hook(d, 128, 0);
-    void *guard_d = malloc(64);
+    volatile unsigned char *guard_d = (volatile unsigned char *)malloc(2048);
+    if (!guard_d) return 3;
+    guard_d[0] = 1;
     void *e = realloc(d, 300);
     __flux_prof_realloc_hook(d, e, 128, 300, 0);
     free(e);
     __flux_prof_free_hook(e);
-    free(guard_d);
+    if (guard_b[0] != 1 || guard_d[0] != 1) return 3;
+    free((void *)guard_b);
+    free((void *)guard_d);
     // Deliberate leak: 77 bytes remains live at flush.
     void *leak = malloc(77);
     size_t touch = 77;

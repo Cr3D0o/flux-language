@@ -527,6 +527,10 @@ void __flux_prof_realloc_hook(void *old_ptr, void *new_ptr, uint64_t old_request
             uint64_t usable_live = atomic_load_explicit(&g_live_usable, memory_order_relaxed);
             uint64_t nusable = usable_live >= old_usable ? usable_live - old_usable + new_usable : new_usable;
             atomic_store_explicit(&g_live_usable, nusable, memory_order_relaxed);
+            // Account for growth the same way as a moved realloc so the
+            // reported totals do not depend on the allocator growing in place.
+            atomic_fetch_add_explicit(&g_alloc_bytes, new_requested, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_hist[hist_bucket(new_requested)], 1, memory_order_relaxed);
         } else {
             alloc_add_locked(new_ptr, new_requested, new_usable, now);
         }

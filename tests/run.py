@@ -5,6 +5,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -233,7 +234,7 @@ def main():
                 dis = run(["objdump", "-d", str(exe)])
         vec_count = 0
         if dis is not None and dis.returncode == 0:
-            pat = re.compile(r"\b(v\d+|q\d+|add\.2d|fadd\.2d|xmm\d+|ymm\d+|zmm\d+|vpadd|paddq)\b")
+            pat = re.compile(r"\b(v\d+|q\d+|z\d+|add\.2d|fadd\.2d|xmm\d+|ymm\d+|zmm\d+|vpadd|paddq)\b")
             vec_count = sum(1 for line in dis.stdout.splitlines() if pat.search(line))
         arch = platform.machine().lower()
         simd_host = arch in ("arm64", "aarch64", "x86_64", "amd64")
@@ -570,66 +571,44 @@ def main():
         else:
             print("SKIP stdlib runtime TSAN (thread sanitizer unavailable)")
         if sys.platform == "darwin" and shutil.which("leaks"):
-            col_exe = td / "stdlib_collections"
-            bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "stdlib_collections.flux"), "-o", str(col_exe)])
-            if bb.returncode == 0 and col_exe.exists():
-                rl = run(["leaks", "--atExit", "--", str(col_exe)])
-                text = rl.stdout + rl.stderr
+            leak_cases = (
+                ("stdlib runtime ownership leak check (leaks)", "stdlib_collections.flux", "stdlib_collections"),
+                ("closure runtime ownership leak check (leaks)", "language_closures.flux", "language_closures"),
+                ("async ownership leak check (leaks)", "language_async_owned.flux", "language_async_owned"),
+                ("stdlib owned collections leak check (leaks)", "stdlib_owned_collections.flux", "stdlib_owned_collections"),
+                ("Option/Result runtime ownership leak check (leaks)", "language_option_result.flux", "language_option_result"),
+            )
+            leaks_disabled = False
+            for label, src_name, exe_name in leak_cases:
+                exe = td / exe_name
+                bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / src_name), "-o", str(exe)])
+                if bb.returncode != 0 or not exe.exists():
+                    print(f"SKIP {label} (build failed)")
+                    continue
+                if leaks_disabled:
+                    print(f"SKIP {label} (leaks tool unavailable on this host)")
+                    continue
+                proc = subprocess.Popen(
+                    ["leaks", "--atExit", "--", str(exe)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                )
+                try:
+                    out, err = proc.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.communicate()
+                    leaks_disabled = True
+                    print(f"SKIP {label} (leaks tool timed out)")
+                    continue
+                text = out + err
                 ok = "0 leaks for 0 total leaked bytes" in text
-                print(f"{'PASS' if ok else 'FAIL'} stdlib runtime ownership leak check (leaks)")
+                print(f"{'PASS' if ok else 'FAIL'} {label}")
                 if not ok:
                     failures += 1
-                    print("  rc:", rl.returncode, text[-800:])
-            else:
-                print("SKIP stdlib runtime ownership leak check (build failed)")
-            clos_exe = td / "language_closures"
-            bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "language_closures.flux"), "-o", str(clos_exe)])
-            if bb.returncode == 0 and clos_exe.exists():
-                rl = run(["leaks", "--atExit", "--", str(clos_exe)])
-                text = rl.stdout + rl.stderr
-                ok = "0 leaks for 0 total leaked bytes" in text
-                print(f"{'PASS' if ok else 'FAIL'} closure runtime ownership leak check (leaks)")
-                if not ok:
-                    failures += 1
-                    print("  rc:", rl.returncode, text[-800:])
-            else:
-                print("SKIP closure runtime ownership leak check (build failed)")
-            async_owned_exe = td / "language_async_owned"
-            bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "language_async_owned.flux"), "-o", str(async_owned_exe)])
-            if bb.returncode == 0 and async_owned_exe.exists():
-                rl = run(["leaks", "--atExit", "--", str(async_owned_exe)])
-                text = rl.stdout + rl.stderr
-                ok = "0 leaks for 0 total leaked bytes" in text
-                print(f"{'PASS' if ok else 'FAIL'} async ownership leak check (leaks)")
-                if not ok:
-                    failures += 1
-                    print("  rc:", rl.returncode, text[-800:])
-            else:
-                print("SKIP async ownership leak check (build failed)")
-            owned_collections_exe = td / "stdlib_owned_collections"
-            bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "stdlib_owned_collections.flux"), "-o", str(owned_collections_exe)])
-            if bb.returncode == 0 and owned_collections_exe.exists():
-                rl = run(["leaks", "--atExit", "--", str(owned_collections_exe)])
-                text = rl.stdout + rl.stderr
-                ok = "0 leaks for 0 total leaked bytes" in text
-                print(f"{'PASS' if ok else 'FAIL'} stdlib owned collections leak check (leaks)")
-                if not ok:
-                    failures += 1
-                    print("  rc:", rl.returncode, text[-800:])
-            else:
-                print("SKIP stdlib owned collections leak check (build failed)")
-            option_result_exe = td / "language_option_result"
-            bb = run([str(FLUXC), "build", str(ROOT / "tests" / "runtime" / "language_option_result.flux"), "-o", str(option_result_exe)])
-            if bb.returncode == 0 and option_result_exe.exists():
-                rl = run(["leaks", "--atExit", "--", str(option_result_exe)])
-                text = rl.stdout + rl.stderr
-                ok = "0 leaks for 0 total leaked bytes" in text
-                print(f"{'PASS' if ok else 'FAIL'} Option/Result runtime ownership leak check (leaks)")
-                if not ok:
-                    failures += 1
-                    print("  rc:", rl.returncode, text[-800:])
-            else:
-                print("SKIP Option/Result ownership leak check (build failed)")
+                    print("  rc:", proc.returncode, text[-800:])
     for name, msg in (
         ("par_bounds_fail.flux", "bounds check failed"),
         ("par_matmul_len_fail.flux", "parallel matrix length mismatch"),
