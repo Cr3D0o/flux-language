@@ -1,0 +1,329 @@
+{
+  "suite": "Part 10 game-engine workloads (CPU)",
+  "system": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 8,
+    "fluxc": "/Users/kanishk/Documents/Flux_Language/target/release/fluxc",
+    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "clang++": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)"
+  },
+  "notes": {
+    "timing": "median of process wall-clock runs after one warmup; shared machine, ms-scale variance 10-30%",
+    "particles": "deterministic LCG-seeded particles; power-of-two forces make results identical across compilers",
+    "sprites": "1200000 sprites x 50 frames; integer checksum of visible sprites and transformed coordinates"
+  },
+  "benchmarks": {
+    "particles": {
+      "description": "2D game particle physics: gravity, drag, integration and boundary bounce",
+      "unit": "particle-steps",
+      "n": 1200000,
+      "steps": 60,
+      "expected_output": "-2968999",
+      "languages": {
+        "flux": {
+          "output": "-2968999",
+          "median_ms": 48.8619,
+          "min_ms": 47.7576,
+          "max_ms": 69.3328,
+          "runs_ms": [
+            48.8619,
+            48.3608,
+            47.7576,
+            47.9959,
+            48.8779,
+            69.3328,
+            57.6265
+          ],
+          "median_cpu_ms": 46.408,
+          "cpu_percent": 94.6,
+          "peak_rss_bytes": 20643840,
+          "compile_s": 0.2306,
+          "binary_bytes": 35144,
+          "codegen": {
+            "text_instructions": 861,
+            "simd_instructions": 158,
+            "load_store_instructions": 144
+          },
+          "work_units": 72000000,
+          "throughput_per_s": 1473541488.12
+        },
+        "rust": {
+          "output": "-2968999",
+          "median_ms": 49.3227,
+          "min_ms": 48.592,
+          "max_ms": 49.8483,
+          "runs_ms": [
+            49.8483,
+            49.3227,
+            49.0892,
+            48.6197,
+            49.6459,
+            49.5536,
+            48.592
+          ],
+          "median_cpu_ms": 47.189,
+          "cpu_percent": 95.3,
+          "peak_rss_bytes": 20889600,
+          "compile_s": 0.5224,
+          "binary_bytes": 453528,
+          "codegen": {
+            "text_instructions": 55338,
+            "simd_instructions": 2918,
+            "load_store_instructions": 14533
+          },
+          "work_units": 72000000,
+          "throughput_per_s": 1459775076.64
+        },
+        "c": {
+          "output": "-2968999",
+          "median_ms": 40.4012,
+          "min_ms": 40.3145,
+          "max_ms": 41.0692,
+          "runs_ms": [
+            40.3145,
+            40.4012,
+            40.3417,
+            40.8285,
+            40.5683,
+            40.3607,
+            41.0692
+          ],
+          "median_cpu_ms": 38.347,
+          "cpu_percent": 95.1,
+          "peak_rss_bytes": 20643840,
+          "compile_s": 0.1204,
+          "binary_bytes": 33512,
+          "codegen": {
+            "text_instructions": 227,
+            "simd_instructions": 116,
+            "load_store_instructions": 27
+          },
+          "work_units": 72000000,
+          "throughput_per_s": 1782126783.17
+        },
+        "cpp": {
+          "output": "-2968999",
+          "median_ms": 41.6928,
+          "min_ms": 40.9325,
+          "max_ms": 43.0633,
+          "runs_ms": [
+            41.13,
+            41.6928,
+            43.0633,
+            42.1722,
+            40.9325,
+            42.4317,
+            41.0755
+          ],
+          "median_cpu_ms": 39.214,
+          "cpu_percent": 94.0,
+          "peak_rss_bytes": 20660224,
+          "compile_s": 0.3925,
+          "binary_bytes": 33720,
+          "codegen": {
+            "text_instructions": 248,
+            "simd_instructions": 116,
+            "load_store_instructions": 29
+          },
+          "work_units": 72000000,
+          "throughput_per_s": 1726915469.45
+        }
+      }
+    },
+    "sprites": {
+      "description": "2D sprite world-to-screen transform, culling and visible-quad accumulation",
+      "unit": "sprite-frames",
+      "n": 1200000,
+      "steps": 50,
+      "expected_output": "60000000\n530370456000",
+      "languages": {
+        "flux": {
+          "output": "60000000\n530370456000",
+          "median_ms": 88.4454,
+          "min_ms": 87.6124,
+          "max_ms": 88.6695,
+          "runs_ms": [
+            88.5405,
+            88.5763,
+            87.6124,
+            88.6695,
+            88.4454,
+            88.2975,
+            88.3866
+          ],
+          "median_cpu_ms": 85.792,
+          "cpu_percent": 97.0,
+          "peak_rss_bytes": 1376256,
+          "compile_s": 0.0573,
+          "binary_bytes": 33688,
+          "codegen": {
+            "text_instructions": 292,
+            "simd_instructions": 198,
+            "load_store_instructions": 41
+          },
+          "work_units": 60000000,
+          "throughput_per_s": 678384822.27
+        },
+        "rust": {
+          "output": "60000000\n530370456000",
+          "median_ms": 85.5049,
+          "min_ms": 84.8363,
+          "max_ms": 100.335,
+          "runs_ms": [
+            100.335,
+            86.2704,
+            85.5049,
+            85.613,
+            85.1388,
+            84.8363,
+            84.9628
+          ],
+          "median_cpu_ms": 83.032,
+          "cpu_percent": 97.1,
+          "peak_rss_bytes": 1589248,
+          "compile_s": 0.1074,
+          "binary_bytes": 436632,
+          "codegen": {
+            "text_instructions": 54986,
+            "simd_instructions": 2984,
+            "load_store_instructions": 14452
+          },
+          "work_units": 60000000,
+          "throughput_per_s": 701714031.25
+        },
+        "c": {
+          "output": "60000000\n530370456000",
+          "median_ms": 86.8919,
+          "min_ms": 86.5106,
+          "max_ms": 87.9462,
+          "runs_ms": [
+            86.5106,
+            87.3803,
+            86.8247,
+            86.8828,
+            86.8919,
+            87.9462,
+            87.2773
+          ],
+          "median_cpu_ms": 84.924,
+          "cpu_percent": 97.4,
+          "peak_rss_bytes": 1376256,
+          "compile_s": 0.052,
+          "binary_bytes": 33432,
+          "codegen": {
+            "text_instructions": 160,
+            "simd_instructions": 105,
+            "load_store_instructions": 15
+          },
+          "work_units": 60000000,
+          "throughput_per_s": 690513019.76
+        },
+        "cpp": {
+          "output": "60000000\n530370456000",
+          "median_ms": 88.0888,
+          "min_ms": 87.5255,
+          "max_ms": 103.4808,
+          "runs_ms": [
+            88.3752,
+            88.0888,
+            103.4808,
+            87.6025,
+            88.355,
+            87.5255,
+            87.8912
+          ],
+          "median_cpu_ms": 85.421,
+          "cpu_percent": 97.0,
+          "peak_rss_bytes": 1392640,
+          "compile_s": 0.0524,
+          "binary_bytes": 33432,
+          "codegen": {
+            "text_instructions": 160,
+            "simd_instructions": 105,
+            "load_store_instructions": 15
+          },
+          "work_units": 60000000,
+          "throughput_per_s": 681130928.45
+        }
+      }
+    }
+  },
+  "gpu_sprite": {
+    "description": "64 soft sprites rasterized into 1920x1080 f32 framebuffer; 10 renders per trial; FLUX Metal vs hand-written native Metal",
+    "width": 1920,
+    "height": 1080,
+    "sprites": 64,
+    "iters": 10,
+    "available": true,
+    "flux": {
+      "checksum": 2007,
+      "build_s": 0.0938,
+      "binary_bytes": 248776,
+      "setup_ms": 6.223,
+      "encode_ms": 0.028,
+      "wall_ms": 20.152,
+      "gpu_ms": 19.5655,
+      "gpu_utilization": 0.9709,
+      "trials": [
+        {
+          "checksum": 2007,
+          "setup_ns": 444167000,
+          "encode_ns": 32000,
+          "wall_ns": 43723000,
+          "gpu_ns": 43433875
+        },
+        {
+          "checksum": 2007,
+          "setup_ns": 6223000,
+          "encode_ns": 25000,
+          "wall_ns": 20033000,
+          "gpu_ns": 19535875
+        },
+        {
+          "checksum": 2007,
+          "setup_ns": 6173000,
+          "encode_ns": 28000,
+          "wall_ns": 20152000,
+          "gpu_ns": 19565500
+        }
+      ],
+      "speedup_vs_native_gpu": 2.4027,
+      "speedup_vs_native_wall": 2.3504
+    },
+    "native_metal": {
+      "checksum": 2007,
+      "build_s": 0.4182,
+      "binary_bytes": 52288,
+      "setup_ms": 8.387,
+      "encode_ms": 0.066,
+      "wall_ms": 47.366,
+      "gpu_ms": 47.0103,
+      "gpu_utilization": 0.9925,
+      "trials": [
+        {
+          "checksum": 2007,
+          "setup_ns": 67786000,
+          "encode_ns": 91000,
+          "wall_ns": 68893000,
+          "gpu_ns": 68324750
+        },
+        {
+          "checksum": 2007,
+          "setup_ns": 8387000,
+          "encode_ns": 66000,
+          "wall_ns": 47366000,
+          "gpu_ns": 47010291
+        },
+        {
+          "checksum": 2007,
+          "setup_ns": 6910000,
+          "encode_ns": 24000,
+          "wall_ns": 39539000,
+          "gpu_ns": 39235041
+        }
+      ]
+    }
+  }
+}

@@ -2,7 +2,7 @@
 
 **FLUX is an experimental systems programming language and compiler written from scratch.** It aims at fast native code, real GPU compute, low memory use, compile-time evaluation, and memory safety with an explicit `unsafe` boundary.
 
-Version: **0.3.0** (December 27, 2026). This is a working foundation, not a production-ready language. Everything below marked "implemented" was compiled and run on the test machine; items under "not yet" are not implemented. Release notes are in [CHANGELOG.md](CHANGELOG.md), installation in [docs/INSTALL.md](docs/INSTALL.md), the final audit in [docs/AUDIT.md](docs/AUDIT.md), the Part 10 benchmark report in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md), and the Part 11 release report in [docs/PART11_RELEASE.md](docs/PART11_RELEASE.md).
+Version: **0.3.0** (December 27, 2026). This is a working foundation, not a production-ready language. Everything below marked "implemented" was compiled and run on the test machine; items under "not yet" are not implemented. Release notes are in [CHANGELOG.md](CHANGELOG.md), installation in [docs/INSTALL.md](docs/INSTALL.md), the final audit in [docs/AUDIT.md](docs/AUDIT.md), the Part 10 benchmark report in [docs/FINAL_BENCHMARKS.md](docs/FINAL_BENCHMARKS.md), the Part 11 release report in [docs/PART11_RELEASE.md](docs/PART11_RELEASE.md), and the latest full FLUX-versus-Rust benchmark run (December 30, 2026) in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#post-v030-full-comparison-with-rust-december-30-2026).
 
 ## From scratch, honestly
 
@@ -131,6 +131,23 @@ See [examples/](examples/) for working programs, including [`gpu_add.flux`](exam
 
 ## Benchmarks (measured on this machine)
 
+### Latest full comparison with Rust (December 30, 2026)
+
+Fresh rerun of the current tree (`fluxc 0.3.0`, commit `cdfc231`) on Apple M3, macOS 27.3.1, against `rustc 1.100.1`. Every language variant printed the same verified output or checksum. Full tables, ranges, compile/memory data and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#post-v030-full-comparison-with-rust-december-30-2026). Raw snapshots: [CPU](benchmarks/results/cpu_2026-12-30.json), [standard library](benchmarks/results/stdlib_2026-12-30.json), [concurrency](benchmarks/results/concurrency_2026-12-30.json), [Part 11 language features](benchmarks/results/part11_language_2026-12-30.json), [game](benchmarks/results/game_2026-12-30.json), [GPU](benchmarks/results/gpu_2026-12-30.json).
+
+| Suite | FLUX versus Rust (median wall time) |
+|---|---|
+| Core CPU (10 workloads) | FLUX faster on 5 (`vec_grow` 0.46×, `matmul` 0.78×, `array_sum` 0.83×, `mem_stream` 0.83×, `poly` 0.92×), parity on 3 (`fib`, `sieve`, `par_sum`), slower on 2 (`str_build` 1.05×, `alloc_churn` 1.12×) |
+| Standard library, large (6 workloads) | FLUX faster on `matmul_f32` (0.68×, worker pool); slower on `hashmap_i64` 1.35×, `sort_i64` 2.65×, `deque_i64` 1.39×, `bytes_rle` 1.18×, `par_sum_f64` 1.08× |
+| Part 11 language features (6 workloads) | Wall time mixed and noisy (near parity within 5% on `enums`, `methods_traits` and `modules`; `closures` and `async` varied in range and ordering across runs, so their ratios are not a stable ranking); `nll` is compile-time only; FLUX compiles all 6 faster (0.29–0.64× compile time) |
+| Concurrency, large, 8 threads (7 workloads) | Parity on `matrix` (1.00×) and `producer_consumer` (1.00×); FLUX much faster on `nested` (0.04×) and `steal` (0.29×); slower on `array` 1.34×, `reduce` 1.10×, `memory` 1.34× |
+| Game CPU (2 workloads) | Parity: `particles` 0.99×, `sprites` 1.03×; FLUX Metal sprite render 19.6 ms GPU / 20.2 ms wall vs native Metal 47.0 / 47.4 ms |
+| GPU Metal (8 workloads) | FLUX Metal wall time below Rust CPU on 7 of 8 (Rust rows are CPU baselines); within 0.84–1.09× of native Metal wall time, faster on `matmul` and `multi` in this run |
+
+FLUX compiles faster (core CPU cold compile 49–76 ms versus 94–274 ms for Rust apart from one 650 ms outlier; Part 11 compile time 0.29–0.64× Rust) and produces 33.7–54.0 KB binaries versus 436.6–483.6 KB for Rust on these suites (decimal KB), but **FLUX does not beat Rust overall**: Rust remains faster on standard-library sort, hash map, deque, RLE and parallel reductions, on `alloc_churn` and `str_build`, and on array/reduce/memory concurrency loops. Timings come from a shared, unpinned machine, so small differences are noise.
+
+### Earlier CPU/memory pass (Part 1–2, December 21, 2026)
+
 Machine: Apple M3, 8 GB unified memory, 8 CPU cores (4P + 4E), 10-core GPU, macOS 27.2.0 (Darwin 27.2.0), `rustc 1.100.1`, Apple `clang 21.0.0`. FLUX and Rust were built with `-O2`-class optimization; C/C++ with `clang -O2`. The original CPU/memory suite is in `benchmarks/results/latest.json` (latest Part 5 run in `part5.json`, pre-Part-5 baseline in `part5_baseline.json`, interleaved old-vs-new codegen comparison in `part5_ab.json`; Part 1 at `part1.json`, pre-Part-2 baseline at `part2_baseline.json`); the Part 4 concurrency suite is in `benchmarks/results/concurrency_part4.json`, with pre-change baseline at `part4_baseline.json` and old-vs-new runtime scheduler comparison at `concurrency_part4_scheduler_baseline.json`. Each timing is the median of 5 or 7 process runs after one warm-up; all variants print the same verified output. Memory figures come from a macOS interposer over process-wide `malloc`/`realloc` and libc `memcpy`/`memmove` and include startup allocations (about 55 for a CPU-only program). Full data, definitions and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 Median wall time (lower is better):
@@ -176,7 +193,7 @@ Memory-copy volume is libc-observed `memcpy`/`memmove` bytes; copies inlined int
 
 The Part 1 CPU pass changes remain in place: field-based `Vec` lowering, LLVM `nocapture`/`noalias` declarations, safe loop-versioning bounds-check elimination, and dead-phi cleanup. Absolute timings vary 10–30% between full runs, so the unchanged workloads above are not evidence of a CPU speedup; FLUX stays at parity with Rust on the original six microbenchmarks, and its binaries remain about 8× smaller than Rust's. **We do not claim FLUX beats Rust overall.**
 
-Real GPU result on the same machine: `examples/gpu_add.flux` computes float vector add, SAXPY with an `f32` scalar argument, and `i32` scaling on the M3 GPU and prints `3, 3, 10.5, 7, 42`. A 16,777,216-element `f32` vector-add loop (20 launches, 64 MB per buffer) took 56.4–59.1 ms across three runs, about 68–71 GB/s effective bandwidth including launch/sync overhead (`benchmarks/gpu_bandwidth.flux`). `benchmarks/gpu_alloc.flux` performs 48 cycles of allocating, filling, reading and dropping a 4 MB shared buffer: the old bridge took 13.98 ms median and 214.78 MB peak RSS; slot reuse plus the bounded buffer cache reduced that to 2.08 ms median and 17.56 MB peak RSS with output `48` (`benchmarks/results/gpu_memory.json`). The CPU/GPU shared-memory zero-copy path is unchanged; the win comes from reusing Metal buffers instead of allocating fresh backing pages every cycle.
+Real GPU result on the same machine (December 21, 2026 run): `examples/gpu_add.flux` computes float vector add, SAXPY with an `f32` scalar argument, and `i32` scaling on the M3 GPU and prints `3, 3, 10.5, 7, 42`. A 16,777,216-element `f32` vector-add loop (20 launches, 64 MB per buffer) took 56.4–59.1 ms across three runs, about 68–71 GB/s effective bandwidth including launch/sync overhead (`benchmarks/gpu_bandwidth.flux`). `benchmarks/gpu_alloc.flux` performs 48 cycles of allocating, filling, reading and dropping a 4 MB shared buffer: the old bridge took 13.98 ms median and 214.78 MB peak RSS; slot reuse plus the bounded buffer cache reduced that to 2.08 ms median and 17.56 MB peak RSS with output `48` (`benchmarks/results/gpu_memory.json`). The CPU/GPU shared-memory zero-copy path is unchanged; the win comes from reusing Metal buffers instead of allocating fresh backing pages every cycle.
 
 ### Part 3 GPU pass (December 21, 2026)
 

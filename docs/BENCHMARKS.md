@@ -1,6 +1,6 @@
 # FLUX Benchmarks
 
-All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the original CPU/memory suite is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json), with snapshots at [part1.json](../benchmarks/results/part1.json), the pre-optimisation baseline [part2_baseline.json](../benchmarks/results/part2_baseline.json), the Part 5 baseline [part5_baseline.json](../benchmarks/results/part5_baseline.json), the final Part 5 run [part5.json](../benchmarks/results/part5.json), the interleaved old-vs-new codegen comparison [part5_ab.json](../benchmarks/results/part5_ab.json), the Part 6 scheduler suite [part6.json](../benchmarks/results/part6.json), its pre-change GPU baseline [part6_baseline_gpu.json](../benchmarks/results/part6_baseline_gpu.json), the Part 8 standard-library suite [part8.json](../benchmarks/results/part8.json), and the Part 11 FLUX-versus-Rust language-feature suite [part11_language.json](../benchmarks/results/part11_language.json). Part 4 concurrency measurements are in [concurrency_part4.json](../benchmarks/results/concurrency_part4.json), the pre-change baseline in [part4_baseline.json](../benchmarks/results/part4_baseline.json), and the same-source old-vs-new runtime scheduler comparison in [concurrency_part4_scheduler_baseline.json](../benchmarks/results/concurrency_part4_scheduler_baseline.json). GPU measurements are in [gpu_memory.json](../benchmarks/results/gpu_memory.json), the Part 3 cross-language GPU suite in [gpu_part3.json](../benchmarks/results/gpu_part3.json), and the Part 2 vs Part 3 probe comparison in [gpu_part3_baseline_probes.json](../benchmarks/results/gpu_part3_baseline_probes.json). Re-run with:
+All numbers here are measured on the development machine with the compiler in this repository. Nothing is estimated or copied from other projects. Raw data for the original CPU/memory suite is committed at [benchmarks/results/latest.json](../benchmarks/results/latest.json), with snapshots at [part1.json](../benchmarks/results/part1.json), the pre-optimisation baseline [part2_baseline.json](../benchmarks/results/part2_baseline.json), the Part 5 baseline [part5_baseline.json](../benchmarks/results/part5_baseline.json), the final Part 5 run [part5.json](../benchmarks/results/part5.json), the interleaved old-vs-new codegen comparison [part5_ab.json](../benchmarks/results/part5_ab.json), the Part 6 scheduler suite [part6.json](../benchmarks/results/part6.json), its pre-change GPU baseline [part6_baseline_gpu.json](../benchmarks/results/part6_baseline_gpu.json), the Part 8 standard-library suite [part8.json](../benchmarks/results/part8.json), and the Part 11 FLUX-versus-Rust language-feature suite [part11_language.json](../benchmarks/results/part11_language.json). The latest post-v0.3.0 FLUX-versus-Rust comparison (December 30, 2026) is in [cpu_2026-12-30.json](../benchmarks/results/cpu_2026-12-30.json), [stdlib_2026-12-30.json](../benchmarks/results/stdlib_2026-12-30.json), [concurrency_2026-12-30.json](../benchmarks/results/concurrency_2026-12-30.json), [part11_language_2026-12-30.json](../benchmarks/results/part11_language_2026-12-30.json), [game_2026-12-30.json](../benchmarks/results/game_2026-12-30.json) and [gpu_2026-12-30.json](../benchmarks/results/gpu_2026-12-30.json). Part 4 concurrency measurements are in [concurrency_part4.json](../benchmarks/results/concurrency_part4.json), the pre-change baseline in [part4_baseline.json](../benchmarks/results/part4_baseline.json), and the same-source old-vs-new runtime scheduler comparison in [concurrency_part4_scheduler_baseline.json](../benchmarks/results/concurrency_part4_scheduler_baseline.json). GPU measurements are in [gpu_memory.json](../benchmarks/results/gpu_memory.json), the Part 3 cross-language GPU suite in [gpu_part3.json](../benchmarks/results/gpu_part3.json), and the Part 2 vs Part 3 probe comparison in [gpu_part3_baseline_probes.json](../benchmarks/results/gpu_part3_baseline_probes.json). Re-run with:
 
 ```sh
 cargo build --release --locked
@@ -13,6 +13,13 @@ python3 -u benchmarks/stdlib/run.py --out benchmarks/results/stdlib_part10.json
 python3 -u benchmarks/profile/run.py --out benchmarks/results/profile_part10.json
 python3 -u benchmarks/game/run.py --out benchmarks/results/part10_game.json
 python3 -u benchmarks/part11/run.py --out benchmarks/results/part11_language.json
+# December 30, 2026 post-v0.3.0 comparison snapshots
+python3 -u benchmarks/run.py --out benchmarks/results/cpu_2026-12-30.json
+python3 -u benchmarks/stdlib/run.py --out benchmarks/results/stdlib_2026-12-30.json
+python3 -u benchmarks/concurrency/run.py --rebuild --out benchmarks/results/concurrency_2026-12-30.json
+python3 -u benchmarks/part11/run.py --out benchmarks/results/part11_language_2026-12-30.json
+python3 -u benchmarks/game/run.py --out benchmarks/results/game_2026-12-30.json
+python3 -u benchmarks/gpu/run.py --trials 3 --out benchmarks/results/gpu_2026-12-30.json
 ./target/release/fluxc run benchmarks/gpu_bandwidth.flux
 ./target/release/fluxc run benchmarks/gpu_alloc.flux
 ```
@@ -763,3 +770,110 @@ Compile timings for non-`nll` rows are medians of 5 clean builds; `nll` rows are
 - **NLL:** on the 120-function borrow-heavy program, both compilers accept every last-use-then-mutate scope. FLUX compiles in 75.14 ms versus 118.33 ms for Rust (0.63× time, 1.57× faster). This measures total compile time on an NLL-heavy file, not the isolated borrow-checker phase and not a runtime effect; NLL has no runtime effect.
 - **Async/await tasks:** the table reports the measured wall and CPU times for FLUX `async fn` calls with `.await` on 8 pinned workers versus Rust `async fn` futures on 8 scoped threads: 243.34 vs 254.59 ms (0.956×, FLUX 4.4% faster in this run) with similar total CPU work (~1.44 vs ~1.45 s). FLUX reuses its work-stealing pool; Rust creates 8 scoped threads per round and drives each future with a minimal `block_on` executor. The benchmark jobs on both sides have no internal suspension points (Rust completes each future in one poll), and FLUX async functions are eager pool tasks rather than lazy futures, so this is a task fan-out/fan-in benchmark, not a lazy-future poll scheduler benchmark. Wall ordering varied across runs (see the note above); it is not a comparison of GPU async features (covered in the scheduler suites above).
 - **Compiler footprint:** FLUX compiles all six workloads faster (43.74–75.14 ms versus 77.22–183.09 ms for Rust), though the `enums` Rust compile range was noisy. FLUX produces about 13× smaller binaries on the five single-feature workloads and has slightly lower peak RSS on every workload. **FLUX does not beat Rust on every runtime workload:** Rust is faster on `methods_traits` and `closures`; FLUX was faster on `enums`, `modules` and `async` in this run (`enums` and `async` varied across runs; `modules` ranges overlap); the `nll` advantage is compile time only (75.14 vs 118.33 ms).
+
+## Post-v0.3.0 full comparison with Rust (December 30, 2026)
+
+This section records a fresh full comparison of the current tree (`fluxc 0.3.0`, commit `cdfc231`) against Rust. The raw snapshots are [cpu_2026-12-30.json](../benchmarks/results/cpu_2026-12-30.json), [stdlib_2026-12-30.json](../benchmarks/results/stdlib_2026-12-30.json), [concurrency_2026-12-30.json](../benchmarks/results/concurrency_2026-12-30.json), [part11_language_2026-12-30.json](../benchmarks/results/part11_language_2026-12-30.json), [game_2026-12-30.json](../benchmarks/results/game_2026-12-30.json) and [gpu_2026-12-30.json](../benchmarks/results/gpu_2026-12-30.json). Earlier sections are kept as historical runs; do not compare absolute times across sections.
+
+### Method and environment
+
+- Machine: Apple M3, 8 GB unified memory, 8 logical CPUs (4 performance + 4 efficiency), 10-core GPU, macOS 27.3.1 arm64 (Darwin 27.3.0).
+- Compilers: `fluxc 0.3.0` (release), `rustc 1.100.1`, Apple `clang`/`clang++ 21.0.0`.
+- Optimization: FLUX default `--opt 2` pipeline plus host `clang -O2` linking; Rust `rustc -O` (`rustc -O --edition 2021` for concurrency and Part 11); C `clang -O2`; C++ `clang++ -O2 -std=c++17`.
+- Every runner checked that all language variants printed the same verified output or checksum before it recorded timings. Core CPU/memory and standard-library timings are medians of 5 timed process runs (7 for `sieve`, `par_sum`, `alloc_churn`; 1 warm-up); concurrency uses 5 small and 3 large timed runs; Part 11 uses 9 timed runs (7 for `nll` and `async`) and 5 or 7 clean compile runs; game CPU benchmarks use 7 timed runs after one warm-up, and the game GPU sprite and GPU suites use 3 trials. Full definitions and all C/C++ columns are in the raw JSON files.
+- The machine was shared and unpinned, so millisecond-scale wall times vary by 10–30% between runs. Compare languages within one table. The ratio is FLUX median time divided by Rust median time; below 1.00 means FLUX is faster.
+
+### Core CPU and memory suite
+
+| Workload | FLUX ms | Rust ms | FLUX/Rust | CPU ms FLUX/Rust | Peak RSS MB FLUX/Rust |
+|---|---:|---:|---:|---:|---:|
+| `fib` | 105.62 | 108.17 | 0.976× | 101.64 / 104.14 | 1.39 / 1.57 |
+| `sieve` | 20.50 | 20.23 | 1.013× | 18.51 / 18.29 | 21.41 / 21.61 |
+| `matmul` | 5.92 | 7.62 | 0.776× | 4.42 / 5.95 | 3.00 / 3.19 |
+| `array_sum` | 6.82 | 8.24 | 0.827× | 5.04 / 5.79 | 1.41 / 1.59 |
+| `mem_stream` | 37.93 | 45.63 | 0.831× | 35.07 / 41.15 | 97.47 / 97.70 |
+| `par_sum` | 11.39 | 11.44 | 0.996× | 32.84 / 34.68 | 1.67 / 1.74 |
+| `vec_grow` | 7.29 | 15.95 | 0.457× | 5.55 / 13.13 | 35.62 / 35.82 |
+| `str_build` | 3.97 | 3.78 | 1.051× | 2.51 / 2.32 | 3.10 / 3.29 |
+| `alloc_churn` | 14.25 | 12.70 | 1.122× | 12.87 / 11.09 | 1.39 / 1.59 |
+| `poly` | 33.01 | 35.91 | 0.919× | 31.07 / 32.77 | 1.39 / 1.59 |
+
+FLUX is faster on five workloads (`vec_grow` 54% less time, `matmul` 22%, `array_sum` 17%, `mem_stream` 17%, `poly` 8%), within 1–3% on `fib`, `sieve` and `par_sum`, and slower on `str_build` (+5%) and `alloc_churn` (+12%). FLUX cold compile times were 49–76 ms at 41.9–42.7 MB compiler peak RSS; Rust was 94–274 ms except for a 650 ms `fib` outlier at 95.1–110.5 MB. FLUX binaries were 33.7–54.0 KB versus 436.6–482.4 KB for Rust. Peak RSS is nearly identical; FLUX made fewer allocations on all ten workloads, with `alloc_churn` nearly equal (500,058 vs 500,063). FLUX `str_build` copied 1.67 MB through libc `memcpy` versus 0.07 MB for Rust, consistent with earlier runs.
+
+### Standard-library suite (large sizes)
+
+All 72 variants (6 workloads × 4 languages × 3 sizes) matched expected outputs. The table below uses the large size; small/medium data and C/C++ rows are in [stdlib_2026-12-30.json](../benchmarks/results/stdlib_2026-12-30.json).
+
+| Workload | n | FLUX ms | Rust ms | FLUX/Rust | Peak RSS MB FLUX/Rust | Throughput FLUX/Rust |
+|---|---:|---:|---:|---:|---:|---:|
+| `hashmap_i64` | 1,000,000 | 88.08 | 65.39 | 1.347× | 51.7 / 37.3 | — |
+| `sort_i64` | 1,000,000 | 54.55 | 20.59 | 2.649× | 17.4 / 17.7 | — |
+| `deque_i64` | 4,000,000 | 37.97 | 27.31 | 1.391× | 35.6 / 35.8 | — |
+| `bytes_rle` | 2,000,000 | 28.84 | 24.51 | 1.176× | 5.5 / 5.7 | — |
+| `par_sum_f64` | 4,000,000 | 11.39 | 10.52 | 1.082× | 33.7 / 33.7 | 8.4 / 9.1 GB/s |
+| `matmul_f32` | 384 | 5.93 | 8.69 | 0.683× | 3.5 / 3.4 | 19.1 / 13.0 GFLOPS |
+
+FLUX is faster only on `matmul_f32` (31.7% less wall time, 19.1 vs 13.0 GFLOPS), where FLUX uses its CPU worker pool and the Rust baseline is single-threaded. Rust is faster on the other five: `sort_i64` is 2.65× slower in FLUX, `deque_i64` 1.39×, `hashmap_i64` 1.35× (with 51.7 MB peak RSS versus 37.3 MB because FLUX keeps a power-of-two table at ≤75% load), `bytes_rle` 1.18× and `par_sum_f64` 1.08×. Small/medium sizes are noisier; for example `hashmap_i64` measured 14.09/16.81 ms (FLUX) versus 4.33/15.45 ms (Rust) at small/medium sizes.
+
+### Part 11 language-feature suite
+
+The stored raw file is one complete run. An earlier run in this session had much wider ranges and was not kept, so only this run's numbers are reported. Even this run shows wide ranges on some rows; treat wall-time gaps of a few percent as noise.
+
+| Workload | FLUX median (min–max) ms | Rust median (min–max) ms | FLUX/Rust | CPU ms FLUX/Rust | Compile ms FLUX/Rust |
+|---|---:|---:|---:|---:|---:|
+| `enums` | 41.31 (39.65–42.88) | 41.78 (40.74–43.66) | 0.989× | 39.3 / 39.5 | 51.70 / 94.06 |
+| `methods_traits` | 60.99 (59.99–63.26) | 58.14 (56.21–61.95) | 1.049× | 58.3 / 55.4 | 59.15 / 92.58 |
+| `modules` | 24.07 (22.84–37.05) | 24.84 (23.09–26.07) | 0.969× | 22.4 / 22.8 | 48.21 / 87.19 |
+| `closures` | 36.51 (35.17–40.70) | 63.11 (60.56–146.46) | 0.579× | 33.9 / 39.1 | 53.77 / 183.98 |
+| `nll` | 2.58 (2.12–3.42) | 4.01 (2.82–5.39) | 0.643× (startup only) | 1.4 / 2.3 | 110.41 / 246.17 |
+| `async` | 293.36 (277.67–354.19) | 330.53 (290.38–441.65) | 0.888× | 1,478.9 / 1,482.1 | 65.44 / 218.92 |
+
+FLUX compiles all six workloads faster (0.29–0.64× Rust compile time), produces 33.7–54.0 KB binaries versus 436.6–483.6 KB for Rust, and has slightly lower peak RSS on every workload (1.38–1.69 MB versus 1.57–1.82 MB). Runtime is near parity on `enums` and `modules`, 4.9% slower on `methods_traits`, and faster on `closures` and `async` in this run; however, `closures` Rust wall time was much higher than in the December 27 run (63.11 vs 31.34 ms) and its range is wide, while `async` has nearly identical total CPU work (~1.48 s both) and high wall variance. `nll` runtime is process startup only; its meaningful result is compile time (110.41 vs 246.17 ms). Earlier runs also varied in wall ordering (`enums`, `modules`, `methods_traits`, `closures`), so these runtime rows do not show a stable FLUX runtime lead for language features.
+
+### Concurrency suite (large, 8 threads)
+
+Raw data include small sizes and 1/2/4/8 threads plus C/C++ columns.
+
+| Workload | FLUX ms | Rust ms | FLUX/Rust |
+|---|---:|---:|---:|
+| `matrix` | 10.55 | 10.56 | 0.999× |
+| `array` | 15.38 | 11.44 | 1.344× |
+| `reduce` | 21.35 | 19.35 | 1.103× |
+| `nested` | 4.97 | 139.59 | 0.036× |
+| `steal` | 3.50 | 12.13 | 0.288× |
+| `producer_consumer` | 17.09 | 17.00 | 1.005× |
+| `memory` | 13.05 | 9.77 | 1.336× |
+
+FLUX is at parity on `matrix` and `producer_consumer`, about 28× faster than Rust on `nested` (work-stealing pool versus per-node OS threads) and 3.5× faster on `steal`, while trailing Rust on `array` (+34%), `memory` (+34%) and `reduce` (+10%). `nested` FLUX peak RSS was 1.7 MB versus 40.1 MB for Rust.
+
+### Game-engine suite
+
+| Workload | FLUX median (min–max) ms | Rust median (min–max) ms | FLUX/Rust |
+|---|---:|---:|---:|
+| `particles` (CPU) | 48.86 (47.76–69.33) | 49.32 (48.59–49.85) | 0.991× |
+| `sprites` (CPU) | 88.45 (87.61–88.67) | 85.50 (84.84–100.33) | 1.034× |
+
+The CPU game workloads are at parity with Rust. FLUX's Metal sprite render took 19.57 ms GPU / 20.15 ms wall versus 47.01 / 47.37 ms for the hand-written native Metal baseline in this run (3-trial medians, checksum 2007 on both; native trial wall times ranged 39.5–68.9 ms and FLUX 20.0–43.7 ms). This agrees with the newer [guardopt_game.json](../benchmarks/results/guardopt_game.json) run (FLUX 19.10 ms GPU / 19.39 ms wall versus native 27.28 / 27.68 ms) rather than the older Part 10 table from before the Metal guard-hoisting and index-narrowing work; do not compare absolute GPU sprite times across those runs.
+
+### GPU Metal suite (Apple M3)
+
+FLUX and native Metal execute on the GPU; the C, C++ and Rust columns are CPU implementations from the same runner, not GPU implementations. FLUX/Rust wall compares FLUX GPU wall time with Rust CPU wall time for context only.
+
+| Workload | FLUX Metal GPU/wall ms | Native Metal GPU/wall ms | FLUX/native GPU/wall | Rust CPU wall ms | FLUX wall/Rust CPU wall |
+|---|---:|---:|---:|---:|---:|
+| `vec_add` | 51.54 / 54.20 | 49.33 / 49.79 | 1.04× / 1.09× | 57.20 | 0.95× |
+| `bandwidth` | 32.97 / 33.30 | 32.81 / 33.28 | 1.00× / 1.00× | 40.21 | 0.83× |
+| `matmul` | 2.62 / 3.07 | 3.19 / 3.65 | 0.82× / 0.84× | 48.02 | 0.06× |
+| `reduce` | 10.67 / 10.99 | 10.34 / 10.63 | 1.03× / 1.03× | 13.00 | 0.85× |
+| `image` | 6.05 / 6.51 | 5.62 / 6.07 | 1.08× / 1.07× | 42.45 | 0.15× |
+| `large_scale` | 26.62 / 27.10 | 25.51 / 26.02 | 1.04× / 1.04× | 33.58 | 0.81× |
+| `multi` | 11.66 / 14.87 | 12.65 / 15.80 | 0.92× / 0.94× | 13.81 | 1.08× |
+| `fused` | 16.09 / 16.42 | 16.35 / 16.80 | 0.98× / 0.98× | 18.19 | 0.90× |
+
+FLUX Metal wall time is lower than Rust's CPU wall time on seven of eight workloads; Rust CPU is 1.08× faster on `multi` (13.81 vs 14.87 ms). Against native Metal, FLUX is at parity on `bandwidth`, within 3–9% slower on `vec_add`, `reduce`, `image` and `large_scale`, and faster on `matmul` (0.84× wall), `multi` (0.94×) and `fused` (0.98×) in this run. The fresh figures match the newer [indexopt_interleave.json](../benchmarks/results/indexopt_interleave.json) measurements (for example matmul FLUX 3.64 ms wall vs native 3.74 ms, image 6.61 vs 5.60 ms) much better than the older Part 3/7 tables, which predate the December 22 Metal guard-hoisting and index-narrowing changes (commit `9127eb4`). All eight checksums matched across all five implementations; peak RSS and per-trial data are in [gpu_2026-12-30.json](../benchmarks/results/gpu_2026-12-30.json).
+
+### Summary of the comparison
+
+- **Where FLUX wins or ties:** compile speed (all six Part 11 workloads; core suite 49–76 ms versus 94–274 ms for Rust apart from one 650 ms outlier), binary size (33.7–54.0 KB versus 436.6–483.6 KB, decimal KB), task scheduling (`nested`, `steal`), GPU compute (Metal beats Rust CPU on seven of eight workloads and is close to native Metal on all eight), core `vec_grow`, `matmul`, `array_sum`, `mem_stream`, `poly`, and worker-pool `matmul_f32`. `fib`, `sieve`, `par_sum`, game CPU, `matrix` and `producer_consumer` are at parity.
+- **Where FLUX loses:** standard library `sort_i64` (2.65×), `hashmap_i64` (1.35×, with 51.7 vs 37.3 MB peak RSS), `deque_i64` (1.39×), `bytes_rle` (1.18×) and `par_sum_f64` (1.08×); core `alloc_churn` and `str_build`; concurrency `array`, `reduce` and `memory`; `methods_traits` slightly; GPU `multi` against Rust CPU. **FLUX does not beat Rust overall in this run.**
+- **Limits:** the machine was shared and unpinned; wall times vary 10–30% between runs, and several Part 11 and GPU rows have wide ranges. These numbers cover macOS arm64 with Metal only; no native Vulkan, CUDA, ROCm or Linux timings were measured here.

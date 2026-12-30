@@ -1,0 +1,222 @@
+{
+  "meta": {
+    "title": "Part 11 FLUX versus Rust language-feature benchmarks",
+    "date": "2026-12-30",
+    "machine": {
+      "platform": "macOS-27.3.1-arm64-arm-64bit",
+      "cpu": "Apple M3",
+      "logical_cpus": 8
+    },
+    "compilers": {
+      "fluxc": "fluxc 0.3.0",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)"
+    },
+    "optimization": {
+      "flux": "release fluxc (own --opt 2 pipeline) + clang -O2 host linking",
+      "rust": "rustc -O --edition 2021"
+    },
+    "metric_definitions": {
+      "median_ms": "median full process wall time over the timed runs, after warmups",
+      "min_ms": "minimum full process wall time over the timed runs",
+      "max_ms": "maximum full process wall time over the timed runs",
+      "median_cpu_ms": "median child CPU time (user + system) from getrusage(RUSAGE_CHILDREN)",
+      "compile_ms_median": "median measured build time to native binary across compile iterations; excludes compiler build itself",
+      "peak_rss_bytes": "maximum resident set size from one separate /usr/bin/time run",
+      "binary_bytes": "size of the compiled native executable"
+    },
+    "notes": [
+      "Every timed and warmup run must print the same verified checksum for both languages; a mismatch fails the run.",
+      "The machine is shared and unpinned; millisecond-scale wall times carry run-to-run noise.",
+      "FLUX implements async fn and .await as eager tasks on its work-stealing pool with FLUX_THREADS=8 pinned by the runner: each async call schedules an outline job and returns Task<T>, and .await joins it (helping queued jobs while waiting). Rust runs async fn futures on 8 scoped threads through a small standard-library-only block_on executor. The benchmark jobs on both sides have no internal suspension points (the Rust futures complete in one poll), so this benchmark measures parallel task fan-out/fan-in, not a lazy-future poll scheduler.",
+      "NLL is a compile-time analysis, so the nll workload is a compile-time benchmark. It measures total compile time (parsing, checking, borrow analysis, codegen and linking) on a 120-function NLL-heavy file, not the isolated NLL phase; its runtime only validates the checksum."
+    ]
+  },
+  "workloads": {
+    "enums": {
+      "description": "Enum construction and exhaustive match dispatch over six variants in a 30M-step interpreter loop",
+      "expected_output": "410166",
+      "iters": 9,
+      "warmup": 2,
+      "flux": {
+        "median_ms": 41.313,
+        "min_ms": 39.649,
+        "max_ms": 42.884,
+        "median_cpu_ms": 39.294,
+        "compile_ms_median": 51.704,
+        "compile_ms_min": 46.164,
+        "compile_ms_max": 291.686,
+        "compile_runs": 5,
+        "binary_bytes": 33688,
+        "peak_rss_bytes": 1392640
+      },
+      "rust": {
+        "median_ms": 41.775,
+        "min_ms": 40.742,
+        "max_ms": 43.662,
+        "median_cpu_ms": 39.522,
+        "compile_ms_median": 94.062,
+        "compile_ms_min": 92.321,
+        "compile_ms_max": 428.319,
+        "compile_runs": 5,
+        "binary_bytes": 436616,
+        "peak_rss_bytes": 1572864
+      },
+      "flux_vs_rust_time_ratio": 0.9889
+    },
+    "methods_traits": {
+      "description": "Generic trait-bounded methods, mutable &mut self update, inherent methods and a default trait method over 12M steps per type",
+      "expected_output": "996370",
+      "iters": 9,
+      "warmup": 2,
+      "flux": {
+        "median_ms": 60.995,
+        "min_ms": 59.994,
+        "max_ms": 63.256,
+        "median_cpu_ms": 58.278,
+        "compile_ms_median": 59.148,
+        "compile_ms_min": 53.747,
+        "compile_ms_max": 70.924,
+        "compile_runs": 5,
+        "binary_bytes": 33688,
+        "peak_rss_bytes": 1392640
+      },
+      "rust": {
+        "median_ms": 58.143,
+        "min_ms": 56.207,
+        "max_ms": 61.949,
+        "median_cpu_ms": 55.442,
+        "compile_ms_median": 92.581,
+        "compile_ms_min": 87.961,
+        "compile_ms_max": 104.848,
+        "compile_runs": 5,
+        "binary_bytes": 436664,
+        "peak_rss_bytes": 1572864
+      },
+      "flux_vs_rust_time_ratio": 1.0491
+    },
+    "modules": {
+      "description": "Multi-file modules with imports, nested modules, a public re-export and public fields; 24M-step loop across module functions",
+      "expected_output": "473305",
+      "iters": 9,
+      "warmup": 2,
+      "flux": {
+        "median_ms": 24.072,
+        "min_ms": 22.843,
+        "max_ms": 37.054,
+        "median_cpu_ms": 22.369,
+        "compile_ms_median": 48.212,
+        "compile_ms_min": 47.394,
+        "compile_ms_max": 49.123,
+        "compile_runs": 5,
+        "binary_bytes": 33688,
+        "peak_rss_bytes": 1392640
+      },
+      "rust": {
+        "median_ms": 24.845,
+        "min_ms": 23.094,
+        "max_ms": 26.066,
+        "median_cpu_ms": 22.829,
+        "compile_ms_median": 87.191,
+        "compile_ms_min": 83.004,
+        "compile_ms_max": 96.6,
+        "compile_runs": 5,
+        "binary_bytes": 436632,
+        "peak_rss_bytes": 1572864
+      },
+      "flux_vs_rust_time_ratio": 0.9689
+    },
+    "closures": {
+      "description": "Move closures, a returned closure, a generic closure-taking function and a mutable capture over 12M calls each",
+      "expected_output": "659336",
+      "iters": 9,
+      "warmup": 2,
+      "flux": {
+        "median_ms": 36.512,
+        "min_ms": 35.166,
+        "max_ms": 40.7,
+        "median_cpu_ms": 33.944,
+        "compile_ms_median": 53.771,
+        "compile_ms_min": 50.992,
+        "compile_ms_max": 59.112,
+        "compile_runs": 5,
+        "binary_bytes": 34600,
+        "peak_rss_bytes": 1376256
+      },
+      "rust": {
+        "median_ms": 63.108,
+        "min_ms": 60.559,
+        "max_ms": 146.456,
+        "median_cpu_ms": 39.08,
+        "compile_ms_median": 183.975,
+        "compile_ms_min": 109.808,
+        "compile_ms_max": 233.636,
+        "compile_runs": 5,
+        "binary_bytes": 436632,
+        "peak_rss_bytes": 1589248
+      },
+      "flux_vs_rust_time_ratio": 0.5786
+    },
+    "nll": {
+      "description": "Compile-time NLL stress: 120 functions each with three borrow-last-use-then-mutate scopes. Measures total compile time on an NLL-heavy file, not the isolated NLL phase; runtime validates the checksum only",
+      "expected_output": "673544",
+      "iters": 7,
+      "warmup": 2,
+      "flux": {
+        "median_ms": 2.578,
+        "min_ms": 2.117,
+        "max_ms": 3.416,
+        "median_cpu_ms": 1.405,
+        "compile_ms_median": 110.409,
+        "compile_ms_min": 82.343,
+        "compile_ms_max": 911.248,
+        "compile_runs": 7,
+        "binary_bytes": 33688,
+        "peak_rss_bytes": 1392640
+      },
+      "rust": {
+        "median_ms": 4.01,
+        "min_ms": 2.82,
+        "max_ms": 5.386,
+        "median_cpu_ms": 2.309,
+        "compile_ms_median": 246.171,
+        "compile_ms_min": 136.359,
+        "compile_ms_max": 1695.234,
+        "compile_runs": 7,
+        "binary_bytes": 436600,
+        "peak_rss_bytes": 1589248
+      },
+      "flux_vs_rust_time_ratio": 0.6429
+    },
+    "async": {
+      "description": "Task fan-out/fan-in: 4 rounds of 8 independent 16M-step jobs; FLUX uses async fn calls and .await on 8 pinned worker threads, Rust runs async fn futures with no suspension points (one poll each) on 8 scoped threads through a minimal block_on executor",
+      "expected_output": "429499",
+      "iters": 7,
+      "warmup": 2,
+      "flux": {
+        "median_ms": 293.362,
+        "min_ms": 277.665,
+        "max_ms": 354.185,
+        "median_cpu_ms": 1478.902,
+        "compile_ms_median": 65.435,
+        "compile_ms_min": 62.191,
+        "compile_ms_max": 185.914,
+        "compile_runs": 5,
+        "binary_bytes": 54024,
+        "peak_rss_bytes": 1687552
+      },
+      "rust": {
+        "median_ms": 330.528,
+        "min_ms": 290.381,
+        "max_ms": 441.653,
+        "median_cpu_ms": 1482.063,
+        "compile_ms_median": 218.922,
+        "compile_ms_min": 214.115,
+        "compile_ms_max": 1634.172,
+        "compile_runs": 5,
+        "binary_bytes": 483592,
+        "peak_rss_bytes": 1818624
+      },
+      "flux_vs_rust_time_ratio": 0.8876
+    }
+  }
+}
