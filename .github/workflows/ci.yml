@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-14
+            machine: arm64
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            machine: aarch64
+          - name: Linux x86-64
+            os: ubuntu-24.04
+            machine: x86_64
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify runner architecture
+        run: test "$(uname -m)" = "${{ matrix.machine }}"
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang binutils
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Show tool versions
+        run: |
+          uname -a
+          rustc --version
+          cargo --version
+          clang --version
+          if command -v objdump >/dev/null 2>&1; then objdump --version | head -n 1; fi
+
+      - name: Build fluxc
+        run: cargo build --release --locked
+
+      - name: Run Cargo tests
+        run: cargo test --release --locked
+
+      - name: Run FLUX test suite
+        run: python3 -u tests/run.py
