@@ -339,6 +339,7 @@ pub struct IrModule {
     pub gpu_init_binary: bool,
     pub kernel_count: usize,
     pub uses_gpu: bool,
+    pub uses_cli_args: bool,
     pub opt_stats: Vec<(String, u64)>,
 }
 
@@ -353,6 +354,7 @@ impl IrModule {
             gpu_init_binary: false,
             kernel_count: 0,
             uses_gpu: false,
+            uses_cli_args: false,
             opt_stats: Vec::new(),
         }
     }

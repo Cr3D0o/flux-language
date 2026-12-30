@@ -1381,6 +1381,39 @@ impl Checker {
         }
     }
 
+    fn printable_ty_label(&self, ty: &Ty) -> String {
+        display_ty_with(ty, &self.out.structs, &self.out.enums)
+    }
+
+    fn is_printable_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Bool | Ty::I32 | Ty::I64 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64 | Ty::Str | Ty::String => true,
+            Ty::Struct(id) => self.out.structs[*id as usize].fields.iter().all(|(_, t)| self.is_printable_ty(t)),
+            Ty::Enum(id) => self.out.enums[*id as usize]
+                .variants
+                .iter()
+                .all(|v| v.fields.iter().all(|(_, t)| self.is_printable_ty(t))),
+            _ => false,
+        }
+    }
+
+    fn expect_text_arg(
+        &mut self,
+        args: &[Expr],
+        idx: usize,
+        ctx: &mut FnCtx,
+        name: &str,
+    ) -> Result<Ty, CompileError> {
+        let at = self.check_expr(&args[idx], None, false, ctx)?;
+        if !matches!(at, Ty::Str | Ty::String) {
+            return Err(CompileError::new(
+                format!("{name} argument {} must be str or String, found {}", idx + 1, display_ty_with(&at, &self.out.structs, &self.out.enums)),
+                args[idx].span,
+            ));
+        }
+        Ok(at)
+    }
+
     fn check_call(&mut self, e: &Expr, name: &str, type_args: &[TypeExpr], args: &[Expr], expected: Option<&Ty>, ctx: &mut FnCtx) -> Result<Ty, CompileError> {
         let span = e.span;
         if ctx.in_kernel {
@@ -1436,16 +1469,103 @@ impl Checker {
             }
             "print" | "println" => {
                 if !type_args.is_empty() || args.len() != 1 {
-                    return Err(CompileError::new(format!("{name} expects exactly one argument (use print repeatedly for more)"), span));
+                    return Err(CompileError::new(format!("{name} expects exactly one argument (use format for mixed values)"), span));
                 }
                 let at = self.check_expr(&args[0], None, false, ctx)?;
-                let printable = at.is_numeric() || at == Ty::Bool || at == Ty::Str || at == Ty::String;
-                if !printable {
-                    return Err(CompileError::new(format!("{name} does not support values of type {} (supported: integers, floats, bool, str, String)", display_ty(&at)), args[0].span));
+                if !self.is_printable_ty(&at) {
+                    return Err(CompileError::new(format!("{name} does not support values of type {} (supported: bool, integers, floats, str, String, and structs/enums with printable fields)", self.printable_ty_label(&at)), args[0].span));
                 }
                 let kind = if name == "print" { Builtin::Print } else { Builtin::Println };
                 self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(kind), ret: Ty::Unit });
                 return Ok(Ty::Unit);
+            }
+            "format" => {
+                if !type_args.is_empty() || args.is_empty() {
+                    return Err(CompileError::new("format expects a format string and zero or more values", span));
+                }
+                self.expect_text_arg(args, 0, ctx, "format")?;
+                for arg in args.iter().skip(1) {
+                    let at = self.check_expr(arg, None, false, ctx)?;
+                    if !self.is_printable_ty(&at) {
+                        return Err(CompileError::new(format!(
+                            "format does not support values of type {} (supported: bool, integers, floats, str, String, and structs/enums with printable fields)",
+                            self.printable_ty_label(&at)
+                        ), arg.span));
+                    }
+                }
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Format), ret: Ty::String });
+                return Ok(Ty::String);
+            }
+            "read_file" | "write_file" => {
+                let want = if name == "read_file" { 1 } else { 2 };
+                if !type_args.is_empty() || args.len() != want {
+                    return Err(CompileError::new(format!("{name} expects {want} text argument(s)"), span));
+                }
+                for i in 0..want {
+                    self.expect_text_arg(args, i, ctx, name)?;
+                }
+                let (kind, ret) = if name == "read_file" {
+                    (Builtin::ReadFile, Ty::String)
+                } else {
+                    (Builtin::WriteFile, Ty::Unit)
+                };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(kind), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "args" => {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(CompileError::new("args expects no arguments or type arguments", span));
+                }
+                let ret = Ty::Vec(Box::new(Ty::String));
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::Args), ret: ret.clone() });
+                return Ok(ret);
+            }
+            "env_var" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("env_var expects one variable name argument", span));
+                }
+                self.expect_text_arg(args, 0, ctx, "env_var")?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::EnvVar), ret: Ty::String });
+                return Ok(Ty::String);
+            }
+            "env_or" => {
+                if !type_args.is_empty() || args.len() != 2 {
+                    return Err(CompileError::new("env_or expects a variable name and a default value", span));
+                }
+                self.expect_text_arg(args, 0, ctx, "env_or")?;
+                self.expect_text_arg(args, 1, ctx, "env_or")?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::EnvOr), ret: Ty::String });
+                return Ok(Ty::String);
+            }
+            "env_has" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new("env_has expects one variable name argument", span));
+                }
+                self.expect_text_arg(args, 0, ctx, "env_has")?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::EnvHas), ret: Ty::Bool });
+                return Ok(Ty::Bool);
+            }
+            "set_env" => {
+                if !type_args.is_empty() || args.len() != 2 {
+                    return Err(CompileError::new("set_env expects a variable name and a value", span));
+                }
+                self.expect_text_arg(args, 0, ctx, "set_env")?;
+                self.expect_text_arg(args, 1, ctx, "set_env")?;
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(Builtin::SetEnv), ret: Ty::Bool });
+                return Ok(Ty::Bool);
+            }
+            "parse_i64" | "parse_u64" | "parse_f64" => {
+                if !type_args.is_empty() || args.len() != 1 {
+                    return Err(CompileError::new(format!("{name} expects one text argument"), span));
+                }
+                self.expect_text_arg(args, 0, ctx, name)?;
+                let (kind, ret) = match name {
+                    "parse_i64" => (Builtin::ParseI64, Ty::I64),
+                    "parse_u64" => (Builtin::ParseU64, Ty::U64),
+                    _ => (Builtin::ParseF64, Ty::F64),
+                };
+                self.out.call_info.insert(e.id, CallInfo { kind: CallKind::Builtin(kind), ret: ret.clone() });
+                return Ok(ret);
             }
             "ptr_read" => {
                 if args.len() != 1 {
@@ -4809,7 +4929,11 @@ impl<'a> CaptureScanner<'a> {
                 self.mark_place(lhs, true);
             }
             ExprKind::Call { name, args, .. } => {
-                if name == "print" || name == "println" {
+                if matches!(
+                    name.as_str(),
+                    "print" | "println" | "format" | "read_file" | "write_file" | "env_var"
+                        | "env_or" | "env_has" | "set_env" | "parse_i64" | "parse_u64" | "parse_f64"
+                ) {
                     for a in args { self.scan_expr(a, false); }
                     return;
                 }

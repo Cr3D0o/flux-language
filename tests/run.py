@@ -16,6 +16,64 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_FLUXC = ROOT / "target" / "release" / "fluxc"
 FLUXC = Path(os.environ.get("FLUXC", str(DEFAULT_FLUXC if DEFAULT_FLUXC.exists() else ROOT / "target" / "debug" / "fluxc")))
 ASYNC_EXPECTED = "42\n40\n91\n720\ntrue\n5\n10\n99\n3\n7\n42\n45\n10100\n21\n16\n101\n5"
+IO_EXPECTED = """Point { x: 3, y: -4 }!
+Point { x: 3, y: -4 }
+Point { x: 1, y: 2 }
+Empty {}
+Profile { name: Ada, score: 7, active: true }
+Profile { name: Ada, score: 8, active: true }
+Shape::Empty
+Shape::Circle(5)
+Shape::Rect { w: 3, h: 4 }
+Shape::Line(Point { x: 1, y: 1 }, Point { x: 2, y: 2 })
+Shape::Note { text: hi, weight: 1.5 }
+Shape::Note { text: keep, weight: -2 }
+Shape::Note { text: keep, weight: -2 }
+Color::Green
+FLUX: 2+3=5, {x}, true
+1 -2 3 2.5 0.25
+Point { x: 3, y: -4 }
+Shape::Rect { w: 1, h: 2 }
+plain
+{}
+dyn: ok / 9
+dyn: {} / {}
+0
+4
+true
+alpha
+two words
+0
+[alpha][two words]
+hello file
+second	line
+22
+overwritten
+0
+3
+true
+hello env
+hello env
+fallback
+false
+0
+true
+0
+true
+created
+true
+false
+false
+42
+-9223372036854775808
+17
+18446744073709551615
+0
+-2.5
+125
+1.5
+123
+123"""
 
 EXAMPLES = {
     "hello.flux": "Hello, FLUX!",
@@ -237,6 +295,7 @@ def main():
         ("stdlib_numeric.flux", "36\n4.5\n5.25\n2.29128784747792\n1\n8\n120\n7.5\n6\n42.5\n42.5\n0\n0\n42.5\n42.5\n2.75\n0.6875\n-2.5\n4\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n24994.75\n62497.375\ntrue\n68744.53125\n-1.5\n2.5\n175000\n175000\ntrue\n175000\n175000\ntrue\n875000\n36\n120\n1\n8\ntrue\n5.25\n7\n5.5\n-10\ntrue\n2.28125\n1.6875\ntrue\n5.25\n7"),
         ("stdlib_par_determinism.flux", "24994.75\n68744.53125\n-1.5\n2.5\n12498.625\n16014.20703125"),
         ("stdlib_numeric_accuracy.flux", "1e+308\n0\n-1e+308\n1\n1\ntrue\ninf"),
+        ("io_print_names.flux", "geo::Rect { w: 2, h: 3 }\ngeo::Rect { w: 2, h: 3 }\ngeo::Shape::Pair(1, 4)\ngeo::Shape::Pair(1, 4)\nBox<geo::Rect> { value: geo::Rect { w: 2, h: 3 } }\nBox<geo::Rect> { value: geo::Rect { w: 2, h: 3 } }\nBox<i64> { value: 9 }\nWrap<geo::Rect>::One(geo::Rect { w: 2, h: 3 })\nWrap<Box<i64>>::One(Box<i64> { value: 9 })\nBox<Wrap<geo::Rect>> { value: Wrap<geo::Rect>::One(geo::Rect { w: 2, h: 3 }) }\nBox<Wrap<geo::Rect>> { value: Wrap<geo::Rect>::One(geo::Rect { w: 2, h: 3 }) }"),
     )
     for name, expected in runtime_expected:
         r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
@@ -245,6 +304,53 @@ def main():
         if not ok:
             failures += 1
             print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:500])
+    # File I/O, CLI arguments, environment variables, formatting, parsing and
+    # struct/enum printing run with a temporary directory and controlled args.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        env = dict(os.environ)
+        env["FLUX_TEST_DIR"] = str(td)
+        env["FLUX_TEST_GREETING"] = "hello env"
+        env["FLUX_TEST_EMPTY"] = ""
+        env.pop("FLUX_TEST_MISSING", None)
+        env.pop("FLUX_TEST_MADE", None)
+        r = run(
+            [str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "language_io.flux"),
+             "--", "alpha", "two words", ""],
+            env=env,
+        )
+        sample = (td / "sample.txt").read_bytes() if (td / "sample.txt").exists() else b""
+        empty_ok = (td / "empty.txt").exists() and (td / "empty.txt").read_bytes() == b""
+        binary_ok = (td / "bin.dat").exists() and (td / "bin.dat").read_bytes() == b"a\0b"
+        ok = (
+            r.returncode == 0
+            and r.stdout.strip() == IO_EXPECTED
+            and sample == b"overwritten"
+            and empty_ok
+            and binary_ok
+        )
+        print(f"{'PASS' if ok else 'FAIL'} runtime language_io.flux (files, args, env, format, parse, printing)")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800],
+                  "sample:", sample, "empty_ok:", empty_ok, "binary_ok:", binary_ok)
+        no_args = td / "no_args.flux"
+        no_args.write_text("fn main() -> i32 { let all = args(); println(all.len()); return 0; }\n")
+        env.pop("FLUX_IO_ARG_ORDER_SHOULD_NOT_EXIST-CHANGED-LONG-NAME", None)
+        env.pop("FLUX_IO_ARG_ORDER_SET", None)
+        env.pop("FLUX_IO_ARG_ORDER_SET-CHANGED", None)
+        r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / "io_arg_order.flux")], env=env)
+        ok = r.returncode == 0 and r.stdout.strip() == "first-second\n[42]\nfallback\ntrue\nvalue\nfalse\npayload"
+        print(f"{'PASS' if ok else 'FAIL'} runtime file/env/format text arguments stay valid across later side effects")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
+        r = run([str(FLUXC), "run", str(no_args)])
+        ok = r.returncode == 0 and r.stdout.strip() == "1"
+        print(f"{'PASS' if ok else 'FAIL'} runtime args() includes the program name when no arguments are passed")
+        if not ok:
+            failures += 1
+            print("  rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", r.stderr[:800])
     # Parallel reductions must be identical for every worker count, including
     # the sequential fallback path used with one worker.
     par_file = ROOT / "tests" / "runtime" / "stdlib_par_determinism.flux"
@@ -470,6 +576,20 @@ def main():
         ("stdlib_min_empty.flux", "min of empty collection"),
         ("stdlib_par_min_empty.flux", "min of empty collection"),
         ("stdlib_matmul_len_fail.flux", "matrix length mismatch"),
+        ("io_read_missing.flux", "cannot read file"),
+        ("io_write_bad_path.flux", "cannot write file"),
+        ("io_nul_path.flux", "contains a NUL byte"),
+        ("format_placeholder_count.flux", "more '{}' placeholders than arguments"),
+        ("format_extra_arg.flux", "fewer '{}' placeholders than arguments"),
+        ("format_invalid_brace.flux", "invalid format string"),
+        ("format_unmatched_close.flux", "invalid format string"),
+        ("parse_bad_i64.flux", "invalid i64 value"),
+        ("parse_overflow_i64.flux", "invalid i64 value"),
+        ("parse_underflow_i64.flux", "invalid i64 value"),
+        ("parse_bad_u64.flux", "invalid u64 value"),
+        ("parse_overflow_u64.flux", "invalid u64 value"),
+        ("parse_bad_f64.flux", "invalid f64 value"),
+        ("parse_overflow_f64.flux", "invalid f64 value"),
     ):
         r = run([str(FLUXC), "run", str(ROOT / "tests" / "runtime" / name)])
         ok = r.returncode != 0 and msg in r.stderr
@@ -1572,6 +1692,17 @@ def main():
         "bad_closure_escape_if.flux": "cannot let a closure that borrows local variables escape a block",
         "bad_closure_erase_mut.flux": "cannot use a closure that mutates captured variables as a plain function value",
     }
+    io_messages = {
+        "bad_format_non_printable.flux": "format does not support values of type Vec<i64>",
+        "bad_print_non_printable_struct.flux": "println does not support values of type Bad",
+        "bad_parse_i64_type.flux": "parse_i64 argument 1 must be str or String, found i64",
+        "bad_env_or_type.flux": "env_or argument 2 must be str or String, found i64",
+        "bad_set_env_arity.flux": "set_env expects a variable name and a value",
+        "bad_read_file_arity.flux": "read_file expects 1 text argument(s)",
+        "bad_write_file_type.flux": "write_file argument 2 must be str or String, found i64",
+        "bad_builtin_format_name.flux": "reserved builtin name",
+        "bad_format_fmt_type.flux": "format argument 1 must be str or String, found i64",
+    }
     async_messages = {
         "bad_async_double_await.flux": "use of moved value 't'",
         "bad_async_await_non_task.flux": "join and .await expect a Task<T>, found i64",
@@ -1587,7 +1718,7 @@ def main():
     }
     for path in sorted((ROOT / "tests" / "compile_fail").glob("*.flux")):
         r = run([str(FLUXC), "check", str(path)])
-        expected_msg = visibility_messages.get(path.name) or nll_messages.get(path.name) or closure_messages.get(path.name) or async_messages.get(path.name)
+        expected_msg = visibility_messages.get(path.name) or nll_messages.get(path.name) or closure_messages.get(path.name) or io_messages.get(path.name) or async_messages.get(path.name)
         ok = r.returncode != 0 and "error:" in r.stderr and (expected_msg is None or expected_msg in r.stderr)
         print(f"{'PASS' if ok else 'FAIL'} compile-fail {path.name}: {r.stderr.strip().splitlines()[0] if r.stderr.strip() else 'no diagnostic'}")
         if not ok:

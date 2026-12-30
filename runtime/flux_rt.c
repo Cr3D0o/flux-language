@@ -3,6 +3,7 @@
 #include "flux_prof.h"
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -169,13 +170,16 @@ void __flux_string_from(const char *src, uint64_t len, void *out) {
     s->ptr[len] = '\0';
 }
 
-void __flux_string_push_str(void *obj, const char *src, uint64_t len) {
-    FluxString *s = (FluxString *)obj;
+static void flux_string_push_bytes(FluxString *s, const char *src, uint64_t len) {
     if (len == 0) return;
     flux_string_reserve(s, len);
     memcpy(s->ptr + s->len, src, (size_t)len);
     s->len += len;
     s->ptr[s->len] = '\0';
+}
+
+void __flux_string_push_str(void *obj, const char *src, uint64_t len) {
+    flux_string_push_bytes((FluxString *)obj, src, len);
 }
 
 void __flux_string_free(void *obj) {
@@ -187,7 +191,7 @@ void __flux_string_free(void *obj) {
 }
 
 // ---------------------------------------------------------------------------
-// Vectors: { void *ptr; uint64_t len; uint64_t cap; }
+// Process arguments, files and environment
 // ---------------------------------------------------------------------------
 
 typedef struct FluxVec {
@@ -195,6 +199,160 @@ typedef struct FluxVec {
     uint64_t len;
     uint64_t cap;
 } FluxVec;
+
+static int32_t g_flux_argc = 0;
+static char **g_flux_argv = NULL;
+
+void __flux_set_args(int32_t argc, char **argv) {
+    g_flux_argc = argc > 0 ? argc : 0;
+    g_flux_argv = argv;
+}
+
+void __flux_args_vec(void *out_vec) {
+    FluxVec *v = (FluxVec *)out_vec;
+    v->ptr = NULL;
+    v->len = 0;
+    v->cap = 0;
+    if (g_flux_argc <= 0) return;
+    uint64_t n = (uint64_t)g_flux_argc;
+    if (n > UINT64_MAX / sizeof(FluxString)) __flux_panic("argument list too large");
+    FluxString *items = (FluxString *)__flux_alloc(n * sizeof(FluxString), _Alignof(FluxString));
+    for (uint64_t i = 0; i < n; i++) {
+        const char *arg = (g_flux_argv && g_flux_argv[i]) ? g_flux_argv[i] : "";
+        __flux_string_from(arg, (uint64_t)strlen(arg), &items[i]);
+    }
+    v->ptr = items;
+    v->len = n;
+    v->cap = n;
+}
+
+// Convert a FLUX byte slice to a NUL-terminated C string. Embedded NUL bytes
+// are rejected instead of silently truncating paths or variable names.
+static char *flux_cstring(const char *ptr, uint64_t len, const char *what) {
+    if (len > (uint64_t)SIZE_MAX - 1) __flux_panic("string too long");
+    if (len != 0 && memchr(ptr, '\0', (size_t)len) != NULL) {
+        fprintf(stderr, "FLUX runtime panic: %s contains a NUL byte\n", what);
+        fflush(stderr);
+        abort();
+    }
+    char *s = (char *)malloc((size_t)len + 1);
+    if (!s) __flux_panic("out of memory");
+    if (len != 0) memcpy(s, ptr, (size_t)len);
+    s[len] = '\0';
+    return s;
+}
+
+_Noreturn static void flux_io_panic(const char *what, const char *path, int err) {
+    fprintf(stderr, "FLUX runtime panic: %s '%s': %s\n", what, path, strerror(err));
+    fflush(stderr);
+    abort();
+}
+
+void __flux_read_file(const char *path_ptr, uint64_t path_len, void *out) {
+    char *path = flux_cstring(path_ptr, path_len, "file path");
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        int err = errno;
+        flux_io_panic("cannot read file", path, err);
+    }
+    FluxString *s = (FluxString *)out;
+    s->ptr = NULL;
+    s->len = 0;
+    s->cap = 0;
+    char buf[8192];
+    for (;;) {
+        size_t n = fread(buf, 1, sizeof(buf), f);
+        if (n != 0) {
+            flux_string_push_bytes(s, buf, (uint64_t)n);
+        }
+        if (n < sizeof(buf)) {
+            if (ferror(f)) {
+                int err = errno ? errno : EIO;
+                fclose(f);
+                flux_io_panic("cannot read file", path, err);
+            }
+            break;
+        }
+    }
+    if (fclose(f) != 0) {
+        int err = errno;
+        flux_io_panic("cannot read file", path, err);
+    }
+    free(path);
+}
+
+void __flux_write_file(const char *path_ptr, uint64_t path_len,
+                       const char *data, uint64_t data_len) {
+    char *path = flux_cstring(path_ptr, path_len, "file path");
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        int err = errno;
+        flux_io_panic("cannot write file", path, err);
+    }
+    uint64_t remaining = data_len;
+    const char *cursor = data;
+    while (remaining != 0) {
+        uint64_t want = remaining > 1048576u ? 1048576u : remaining;
+        size_t n = fwrite(cursor, 1, (size_t)want, f);
+        if (n == 0) {
+            int err = errno ? errno : EIO;
+            fclose(f);
+            flux_io_panic("cannot write file", path, err);
+        }
+        cursor += n;
+        remaining -= (uint64_t)n;
+    }
+    if (fclose(f) != 0) {
+        int err = errno;
+        flux_io_panic("cannot write file", path, err);
+    }
+    free(path);
+}
+
+static int flux_env_lookup(const char *name, uint64_t name_len, const char **value) {
+    char *cname = flux_cstring(name, name_len, "environment variable name");
+    const char *v = getenv(cname);
+    free(cname);
+    if (value) *value = v;
+    return v != NULL;
+}
+
+void __flux_env_get(const char *name, uint64_t name_len, void *out) {
+    const char *value = NULL;
+    if (flux_env_lookup(name, name_len, &value)) {
+        __flux_string_from(value, (uint64_t)strlen(value), out);
+    } else {
+        __flux_string_new(out);
+    }
+}
+
+void __flux_env_or(const char *name, uint64_t name_len,
+                   const char *def, uint64_t def_len, void *out) {
+    const char *value = NULL;
+    if (flux_env_lookup(name, name_len, &value)) {
+        __flux_string_from(value, (uint64_t)strlen(value), out);
+    } else {
+        __flux_string_from(def, def_len, out);
+    }
+}
+
+int32_t __flux_env_has(const char *name, uint64_t name_len) {
+    return flux_env_lookup(name, name_len, NULL) ? 1 : 0;
+}
+
+int32_t __flux_set_env(const char *name, uint64_t name_len,
+                       const char *value, uint64_t value_len) {
+    char *cname = flux_cstring(name, name_len, "environment variable name");
+    char *cvalue = flux_cstring(value, value_len, "environment variable value");
+    int rc = setenv(cname, cvalue, 1);
+    free(cname);
+    free(cvalue);
+    return rc == 0 ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Vectors: { void *ptr; uint64_t len; uint64_t cap; }
+// ---------------------------------------------------------------------------
 
 void __flux_vec_new(void *out) {
     FluxVec *v = (FluxVec *)out;
@@ -305,6 +463,80 @@ void __flux_write(const char *ptr, uint64_t len) {
     if (len) fwrite(ptr, 1, (size_t)len, stdout);
 }
 
+void __flux_string_push_i64(void *obj, int64_t v) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%" PRId64, v);
+    flux_string_push_bytes((FluxString *)obj, buf, (uint64_t)n);
+}
+
+void __flux_string_push_u64(void *obj, uint64_t v) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%" PRIu64, v);
+    flux_string_push_bytes((FluxString *)obj, buf, (uint64_t)n);
+}
+
+void __flux_string_push_f64(void *obj, double v) {
+    if (v != v) {
+        flux_string_push_bytes((FluxString *)obj, "NaN", 3);
+        return;
+    }
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%.15g", v);
+    flux_string_push_bytes((FluxString *)obj, buf, (uint64_t)n);
+}
+
+void __flux_string_push_bool(void *obj, int32_t v) {
+    flux_string_push_bytes((FluxString *)obj, v ? "true" : "false", v ? 4 : 5);
+}
+
+typedef struct FluxSlice {
+    const char *ptr;
+    uint64_t len;
+} FluxSlice;
+
+void __flux_format(const char *fmt, uint64_t fmt_len,
+                   const FluxSlice *parts, uint64_t nparts, void *out) {
+    FluxString *s = (FluxString *)out;
+    s->ptr = NULL;
+    s->len = 0;
+    s->cap = 0;
+    uint64_t arg = 0;
+    uint64_t i = 0;
+    while (i < fmt_len) {
+        char c = fmt[i];
+        if (c == '{') {
+            if (i + 1 < fmt_len && fmt[i + 1] == '{') {
+                flux_string_push_bytes(s, "{", 1);
+                i += 2;
+                continue;
+            }
+            if (i + 1 < fmt_len && fmt[i + 1] == '}') {
+                if (arg >= nparts) {
+                    __flux_panic("format string has more '{}' placeholders than arguments");
+                }
+                flux_string_push_bytes(s, parts[arg].ptr, parts[arg].len);
+                arg += 1;
+                i += 2;
+                continue;
+            }
+            __flux_panic("invalid format string: '{' must be followed by '{' or '}'");
+        }
+        if (c == '}') {
+            if (i + 1 < fmt_len && fmt[i + 1] == '}') {
+                flux_string_push_bytes(s, "}", 1);
+                i += 2;
+                continue;
+            }
+            __flux_panic("invalid format string: unmatched '}' (use '}}' for a literal '}')");
+        }
+        flux_string_push_bytes(s, &c, 1);
+        i += 1;
+    }
+    if (arg != nparts) {
+        __flux_panic("format string has fewer '{}' placeholders than arguments");
+    }
+}
+
 void __flux_print_i64(int64_t v) { printf("%" PRId64, v); }
 void __flux_print_u64(uint64_t v) { printf("%" PRIu64, v); }
 void __flux_print_f64(double v) {
@@ -313,6 +545,93 @@ void __flux_print_f64(double v) {
 }
 void __flux_print_bool(int32_t v) { fputs(v ? "true" : "false", stdout); }
 void __flux_print_newline(void) { fputc('\n', stdout); fflush(stdout); }
+
+// ---------------------------------------------------------------------------
+// Number parsing
+// ---------------------------------------------------------------------------
+
+_Noreturn static void flux_parse_panic(const char *kind, const char *ptr, uint64_t len) {
+    fprintf(stderr, "FLUX runtime panic: invalid %s value '", kind);
+    uint64_t show = len > 64 ? 64 : len;
+    if (show != 0) fwrite(ptr, 1, (size_t)show, stderr);
+    if (len > show) fputs("...", stderr);
+    fputs("'\n", stderr);
+    fflush(stderr);
+    abort();
+}
+
+int64_t __flux_parse_i64(const char *ptr, uint64_t len) {
+    uint64_t i = 0;
+    int neg = 0;
+    if (len == 0) flux_parse_panic("i64", ptr, len);
+    if (ptr[i] == '+' || ptr[i] == '-') {
+        neg = ptr[i] == '-';
+        i += 1;
+    }
+    if (i == len) flux_parse_panic("i64", ptr, len);
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1u) : (uint64_t)INT64_MAX;
+    uint64_t acc = 0;
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)ptr[i];
+        if (c < '0' || c > '9') flux_parse_panic("i64", ptr, len);
+        uint64_t d = (uint64_t)(c - '0');
+        if (acc > (limit - d) / 10u) flux_parse_panic("i64", ptr, len);
+        acc = acc * 10u + d;
+    }
+    if (neg) {
+        if (acc == (uint64_t)INT64_MAX + 1u) return INT64_MIN;
+        return -(int64_t)acc;
+    }
+    return (int64_t)acc;
+}
+
+uint64_t __flux_parse_u64(const char *ptr, uint64_t len) {
+    uint64_t i = 0;
+    if (len == 0) flux_parse_panic("u64", ptr, len);
+    if (ptr[i] == '+') i += 1;
+    if (i == len) flux_parse_panic("u64", ptr, len);
+    uint64_t acc = 0;
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)ptr[i];
+        if (c < '0' || c > '9') flux_parse_panic("u64", ptr, len);
+        uint64_t d = (uint64_t)(c - '0');
+        if (acc > (UINT64_MAX - d) / 10u) flux_parse_panic("u64", ptr, len);
+        acc = acc * 10u + d;
+    }
+    return acc;
+}
+
+double __flux_parse_f64(const char *ptr, uint64_t len) {
+    uint64_t i = 0;
+    if (len == 0) flux_parse_panic("f64", ptr, len);
+    if (ptr[i] == '+' || ptr[i] == '-') i += 1;
+    uint64_t int_digits = 0;
+    while (i < len && ptr[i] >= '0' && ptr[i] <= '9') { i += 1; int_digits += 1; }
+    uint64_t frac_digits = 0;
+    if (i < len && ptr[i] == '.') {
+        i += 1;
+        while (i < len && ptr[i] >= '0' && ptr[i] <= '9') { i += 1; frac_digits += 1; }
+    }
+    if (int_digits == 0 && frac_digits == 0) flux_parse_panic("f64", ptr, len);
+    if (i < len && (ptr[i] == 'e' || ptr[i] == 'E')) {
+        i += 1;
+        if (i < len && (ptr[i] == '+' || ptr[i] == '-')) i += 1;
+        uint64_t exp_digits = 0;
+        while (i < len && ptr[i] >= '0' && ptr[i] <= '9') { i += 1; exp_digits += 1; }
+        if (exp_digits == 0) flux_parse_panic("f64", ptr, len);
+    }
+    if (i != len) flux_parse_panic("f64", ptr, len);
+    char *text = flux_cstring(ptr, len, "number");
+    char *end = NULL;
+    errno = 0;
+    double value = strtod(text, &end);
+    if (end != text + len || !isfinite(value)) {
+        free(text);
+        flux_parse_panic("f64", ptr, len);
+    }
+    free(text);
+    return value;
+}
 
 int64_t __flux_time_ns(void) {
     struct timespec ts;

@@ -97,7 +97,7 @@ Remaining work (CPU after Part 8; GPU follow-ups are in Stage 4):
 - Traits/interfaces, generic bounds, operator naming; user-defined methods/`impl` blocks.
 - **Done in Part 11:** closures with borrowed/mutable/move captures, type inference, function arguments and return values, generic `<F>` monomorphization, 16-byte environments with drop helpers, once closures, and non-escaping borrowed captures. Remaining: nested closures, closures inside GPU kernels, function-pointer literals for named functions and FFI callbacks.
 - Modules, imports, visibility, separate compilation, package manifest.
-- Standard library: file/console/process arguments and environment, integer parsing/formatting, string formatting, iterators, CPU borrowed slice views (Part 8 adds in-memory collections, algorithms, numeric/compression and hashing), basic time.
+- Standard library: **done (unreleased):** whole-file `read_file`/`write_file`, process `args()`, environment `env_var`/`env_or`/`env_has`/`set_env`, `format` string formatting, `parse_i64`/`parse_u64`/`parse_f64` number parsing, and struct/enum printing. Remaining: console input and general process APIs, iterators, CPU borrowed slice views (Part 8 adds in-memory collections, algorithms, numeric/compression and hashing), basic time.
 - `u8`/`u32`/`i8`/`i16`/`u16` integer types with explicit casts and overflow semantics.
 - Better compile-time evaluation: arrays/structs in constants, loops in comptime functions where safe, const generics beyond array lengths.
 

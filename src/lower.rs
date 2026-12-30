@@ -84,6 +84,10 @@ pub fn lower_program(checked: &CheckedProgram, gpu: GpuProgram) -> Result<IrModu
         .values()
         .any(|ci| matches!(ci.kind, CallKind::Gpu(_) | CallKind::Sched(_)))
         || checked.kernels.len() > 0;
+    module.uses_cli_args = checked
+        .call_info
+        .values()
+        .any(|ci| matches!(ci.kind, CallKind::Builtin(Builtin::Args)));
     let mut outlines: Vec<PendingOutline> = Vec::new();
     for idx in 0..checked.functions.len() {
         if checked.functions[idx].body.is_some() {
@@ -2355,6 +2359,112 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(Value::Place(p))
             }
+            Builtin::Format => self.lower_format(args),
+            Builtin::ReadFile => {
+                let (path_tmp, path, plen) = self.lower_text_temp(&args[0])?;
+                let p = self.make_temp(&ret_ty);
+                self.extern_call(
+                    "__flux_read_file",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![path, plen, Operand::Val(p.ptr)],
+                    IrTy::Unit,
+                );
+                self.free_temp_string(path_tmp);
+                Ok(Value::Place(p))
+            }
+            Builtin::WriteFile => {
+                let (path_tmp, path, plen) = self.lower_text_temp(&args[0])?;
+                let (data_tmp, data, dlen) = self.lower_text_temp(&args[1])?;
+                self.extern_call(
+                    "__flux_write_file",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64],
+                    IrTy::Unit,
+                    vec![path, plen, data, dlen],
+                    IrTy::Unit,
+                );
+                self.free_temp_string(path_tmp);
+                self.free_temp_string(data_tmp);
+                Ok(Value::Unit)
+            }
+            Builtin::Args => {
+                let p = self.make_temp(&ret_ty);
+                self.extern_call(
+                    "__flux_args_vec",
+                    vec![IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(p.ptr)],
+                    IrTy::Unit,
+                );
+                Ok(Value::Place(p))
+            }
+            Builtin::EnvVar => {
+                let (name_tmp, name, nlen) = self.lower_text_temp(&args[0])?;
+                let p = self.make_temp(&ret_ty);
+                self.extern_call(
+                    "__flux_env_get",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![name, nlen, Operand::Val(p.ptr)],
+                    IrTy::Unit,
+                );
+                self.free_temp_string(name_tmp);
+                Ok(Value::Place(p))
+            }
+            Builtin::EnvOr => {
+                let (name_tmp, name, nlen) = self.lower_text_temp(&args[0])?;
+                let (def_tmp, def, dlen) = self.lower_text_temp(&args[1])?;
+                let p = self.make_temp(&ret_ty);
+                self.extern_call(
+                    "__flux_env_or",
+                    vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![name, nlen, def, dlen, Operand::Val(p.ptr)],
+                    IrTy::Unit,
+                );
+                self.free_temp_string(name_tmp);
+                self.free_temp_string(def_tmp);
+                Ok(Value::Place(p))
+            }
+            Builtin::EnvHas => {
+                let (name_tmp, name, nlen) = self.lower_text_temp(&args[0])?;
+                let v = self
+                    .extern_call("__flux_env_has", vec![IrTy::Ptr, IrTy::I64], IrTy::I32, vec![name, nlen], IrTy::I32)
+                    .unwrap();
+                self.free_temp_string(name_tmp);
+                let yes = self.cmp(CmpOp::Ne, Operand::Val(v), Operand::int(0), IrTy::I32);
+                Ok(Value::Scalar(yes, IrTy::Bool))
+            }
+            Builtin::SetEnv => {
+                let (name_tmp, name, nlen) = self.lower_text_temp(&args[0])?;
+                let (value_tmp, value, vlen) = self.lower_text_temp(&args[1])?;
+                let v = self
+                    .extern_call(
+                        "__flux_set_env",
+                        vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64],
+                        IrTy::I32,
+                        vec![name, nlen, value, vlen],
+                        IrTy::I32,
+                    )
+                    .unwrap();
+                self.free_temp_string(name_tmp);
+                self.free_temp_string(value_tmp);
+                let yes = self.cmp(CmpOp::Ne, Operand::Val(v), Operand::int(0), IrTy::I32);
+                Ok(Value::Scalar(yes, IrTy::Bool))
+            }
+            Builtin::ParseI64 | Builtin::ParseU64 | Builtin::ParseF64 => {
+                let (text_tmp, text, len) = self.lower_text_temp(&args[0])?;
+                let (name, irty) = match b {
+                    Builtin::ParseI64 => ("__flux_parse_i64", IrTy::I64),
+                    Builtin::ParseU64 => ("__flux_parse_u64", IrTy::I64),
+                    _ => ("__flux_parse_f64", IrTy::F64),
+                };
+                let v = self
+                    .extern_call(name, vec![IrTy::Ptr, IrTy::I64], irty, vec![text, len], irty)
+                    .unwrap();
+                self.free_temp_string(text_tmp);
+                Ok(Value::Scalar(Operand::Val(v), irty))
+            }
             Builtin::Print | Builtin::Println => {
                 let aty = self.checked.expr_ty[&args[0].id].clone();
                 self.lower_print_arg(&args[0], &aty)?;
@@ -2751,6 +2861,306 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    // Evaluate a str/String argument and copy it into an owned temporary before
+    // later arguments run. Earlier arguments must stay valid if a later
+    // argument mutates or reallocates the same String.
+    fn lower_text_temp(&mut self, e: &Expr) -> Result<(Val, Operand, Operand), CompileError> {
+        let src = self.lower_place_any(e)?;
+        let ptr = self.load(Operand::Val(src.ptr), IrTy::Ptr);
+        let len = self.load_i64(src.ptr, 8);
+        let p = self.make_temp(&Ty::String);
+        self.extern_call(
+            "__flux_string_from",
+            vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr],
+            IrTy::Unit,
+            vec![Operand::Val(ptr), Operand::Val(len), Operand::Val(p.ptr)],
+            IrTy::Unit,
+        );
+        let snap_ptr = self.load(Operand::Val(p.ptr), IrTy::Ptr);
+        let snap_len = self.load_i64(p.ptr, 8);
+        Ok((p.ptr, Operand::Val(snap_ptr), Operand::Val(snap_len)))
+    }
+
+    fn free_temp_string(&mut self, ptr: Val) {
+        self.extern_call(
+            "__flux_string_free",
+            vec![IrTy::Ptr],
+            IrTy::Unit,
+            vec![Operand::Val(ptr)],
+            IrTy::Unit,
+        );
+    }
+
+    fn lower_format(&mut self, args: &[Expr]) -> Result<Value, CompileError> {
+        let (fmt_tmp, fmt, fmt_len) = self.lower_text_temp(&args[0])?;
+        let nargs = args.len() - 1;
+        let parts = self.new_alloca((nargs.max(1) * 16) as u64, 8, None);
+        let mut temps: Vec<Val> = vec![fmt_tmp];
+        for (i, arg) in args.iter().skip(1).enumerate() {
+            let aty = self.checked.expr_ty.get(&arg.id).cloned().unwrap_or(Ty::Unit);
+            let (ptr, len) = if matches!(aty, Ty::Str | Ty::String) {
+                let (tmp, ptr, len) = self.lower_text_temp(arg)?;
+                temps.push(tmp);
+                (ptr, len)
+            } else {
+                let s = self.make_temp(&Ty::String);
+                self.extern_call(
+                    "__flux_string_new",
+                    vec![IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(s.ptr)],
+                    IrTy::Unit,
+                );
+                self.render_expr_to_string(arg, &aty, s.ptr)?;
+                let ptr = self.load(Operand::Val(s.ptr), IrTy::Ptr);
+                let len = self.load_i64(s.ptr, 8);
+                temps.push(s.ptr);
+                (Operand::Val(ptr), Operand::Val(len))
+            };
+            let off = (i * 16) as u64;
+            let slot = self.addr(parts, off);
+            self.store(Operand::Val(slot), ptr, IrTy::Ptr);
+            let slot_len = self.addr(parts, off + 8);
+            self.store(Operand::Val(slot_len), len, IrTy::I64);
+        }
+        let out = self.make_temp(&Ty::String);
+        self.extern_call(
+            "__flux_format",
+            vec![IrTy::Ptr, IrTy::I64, IrTy::Ptr, IrTy::I64, IrTy::Ptr],
+            IrTy::Unit,
+            vec![fmt, fmt_len, Operand::Val(parts), Operand::int(nargs as i128), Operand::Val(out.ptr)],
+            IrTy::Unit,
+        );
+        for t in temps {
+            self.free_temp_string(t);
+        }
+        Ok(Value::Place(out))
+    }
+
+    fn string_push_literal(&mut self, out: Val, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let g = self.module.add_string(text.as_bytes());
+        self.extern_call(
+            "__flux_string_push_str",
+            vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64],
+            IrTy::Unit,
+            vec![
+                Operand::Val(out),
+                Operand::Const(Const::GlobalPtr(g)),
+                Operand::int(text.len() as i128),
+            ],
+            IrTy::Unit,
+        );
+    }
+
+    fn string_push_scalar(&mut self, out: Val, ty: &Ty, op: Operand, irty: IrTy) {
+        match ty {
+            Ty::Bool => {
+                let z = self.cast(CastOp::ZExt, op, IrTy::Bool, IrTy::I32);
+                self.extern_call(
+                    "__flux_string_push_bool",
+                    vec![IrTy::Ptr, IrTy::I32],
+                    IrTy::Unit,
+                    vec![Operand::Val(out), z],
+                    IrTy::Unit,
+                );
+            }
+            Ty::I32 => {
+                let z = self.cast(CastOp::SExt, op, IrTy::I32, IrTy::I64);
+                self.extern_call(
+                    "__flux_string_push_i64",
+                    vec![IrTy::Ptr, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(out), z],
+                    IrTy::Unit,
+                );
+            }
+            Ty::I64 => {
+                self.extern_call(
+                    "__flux_string_push_i64",
+                    vec![IrTy::Ptr, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(out), op],
+                    IrTy::Unit,
+                );
+            }
+            Ty::U64 | Ty::Usize => {
+                self.extern_call(
+                    "__flux_string_push_u64",
+                    vec![IrTy::Ptr, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(out), op],
+                    IrTy::Unit,
+                );
+            }
+            Ty::F32 => {
+                let d = self.cast(CastOp::FPExt, op, IrTy::F32, IrTy::F64);
+                self.extern_call(
+                    "__flux_string_push_f64",
+                    vec![IrTy::Ptr, IrTy::F64],
+                    IrTy::Unit,
+                    vec![Operand::Val(out), d],
+                    IrTy::Unit,
+                );
+            }
+            Ty::F64 => {
+                self.extern_call(
+                    "__flux_string_push_f64",
+                    vec![IrTy::Ptr, IrTy::F64],
+                    IrTy::Unit,
+                    vec![Operand::Val(out), op],
+                    IrTy::Unit,
+                );
+            }
+            _ => {
+                let _ = irty;
+            }
+        }
+    }
+
+    fn render_expr_to_string(&mut self, arg: &Expr, ty: &Ty, out: Val) -> Result<(), CompileError> {
+        match ty {
+            Ty::Str | Ty::String => {
+                let p = self.lower_place_any(arg)?;
+                let ptr = self.load(Operand::Val(p.ptr), IrTy::Ptr);
+                let len = self.load_i64(p.ptr, 8);
+                self.extern_call(
+                    "__flux_string_push_str",
+                    vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(out), Operand::Val(ptr), Operand::Val(len)],
+                    IrTy::Unit,
+                );
+            }
+            Ty::Struct(_) | Ty::Enum(_) => {
+                let p = self.lower_place_any(arg)?;
+                self.render_place_to_string(&p, ty, out)?;
+            }
+            _ => {
+                let (op, irty) = self.lower_scalar(arg)?;
+                self.string_push_scalar(out, ty, op, irty);
+            }
+        }
+        Ok(())
+    }
+
+    fn render_place_to_string(&mut self, p: &Place, ty: &Ty, out: Val) -> Result<(), CompileError> {
+        match ty {
+            Ty::Str | Ty::String => {
+                let ptr = self.load(Operand::Val(p.ptr), IrTy::Ptr);
+                let len = self.load_i64(p.ptr, 8);
+                self.extern_call(
+                    "__flux_string_push_str",
+                    vec![IrTy::Ptr, IrTy::Ptr, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(out), Operand::Val(ptr), Operand::Val(len)],
+                    IrTy::Unit,
+                );
+            }
+            Ty::Struct(id) => {
+                let inst = self.checked.structs[*id as usize].clone();
+                let lay = layout(ty, &self.checked.structs, &self.checked.enums);
+                self.string_push_literal(out, &inst.name);
+                if inst.fields.is_empty() {
+                    self.string_push_literal(out, " {}");
+                } else {
+                    self.string_push_literal(out, " { ");
+                    for (i, (fname, fty)) in inst.fields.iter().enumerate() {
+                        if i != 0 {
+                            self.string_push_literal(out, ", ");
+                        }
+                        self.string_push_literal(out, fname);
+                        self.string_push_literal(out, ": ");
+                        let fp = self.addr(p.ptr, lay.fields[i]);
+                        let child = Place { ptr: fp, ty: fty.clone(), owner: Owner::None };
+                        self.render_place_to_string(&child, fty, out)?;
+                    }
+                    self.string_push_literal(out, " }");
+                }
+            }
+            Ty::Enum(id) => {
+                let inst = self.checked.enums[*id as usize].clone();
+                if inst.variants.is_empty() {
+                    return Ok(());
+                }
+                let lay = layout(ty, &self.checked.structs, &self.checked.enums);
+                let tag = self.load(Operand::Val(p.ptr), IrTy::I32);
+                let cont = self.new_block();
+                for (vi, v) in inst.variants.iter().enumerate() {
+                    let case_bb = self.new_block();
+                    if vi + 1 < inst.variants.len() {
+                        let next_bb = self.new_block();
+                        let eq = self.cmp(CmpOp::Eq, Operand::Val(tag), Operand::int(vi as i128), IrTy::I32);
+                        self.terminate(Term::CondBr { cond: eq, t: case_bb, f: next_bb });
+                        self.switch(case_bb);
+                        self.render_enum_variant(v, p.ptr, &lay.variant_fields[vi], &inst.name, out)?;
+                        self.terminate(Term::Br(cont));
+                        self.switch(next_bb);
+                    } else {
+                        self.terminate(Term::Br(case_bb));
+                        self.switch(case_bb);
+                        self.render_enum_variant(v, p.ptr, &lay.variant_fields[vi], &inst.name, out)?;
+                        self.terminate(Term::Br(cont));
+                    }
+                }
+                self.switch(cont);
+            }
+            _ => {
+                let irty = ir_scalar_ty(ty).unwrap_or(IrTy::I64);
+                let v = self.load(Operand::Val(p.ptr), irty);
+                self.string_push_scalar(out, ty, Operand::Val(v), irty);
+            }
+        }
+        Ok(())
+    }
+
+    fn render_enum_variant(
+        &mut self,
+        v: &VariantInfo,
+        base: Val,
+        offsets: &[u64],
+        enum_name: &str,
+        out: Val,
+    ) -> Result<(), CompileError> {
+        self.string_push_literal(out, &format!("{}::{}", enum_name, v.name));
+        match v.shape {
+            VariantShape::Unit => {}
+            VariantShape::Tuple => {
+                self.string_push_literal(out, "(");
+                for (fi, (_, fty)) in v.fields.iter().enumerate() {
+                    if fi != 0 {
+                        self.string_push_literal(out, ", ");
+                    }
+                    let fp = self.addr(base, offsets[fi]);
+                    let child = Place { ptr: fp, ty: fty.clone(), owner: Owner::None };
+                    self.render_place_to_string(&child, fty, out)?;
+                }
+                self.string_push_literal(out, ")");
+            }
+            VariantShape::Named => {
+                if v.fields.is_empty() {
+                    self.string_push_literal(out, " {}");
+                } else {
+                    self.string_push_literal(out, " { ");
+                    for (fi, (fname, fty)) in v.fields.iter().enumerate() {
+                        if fi != 0 {
+                            self.string_push_literal(out, ", ");
+                        }
+                        self.string_push_literal(out, fname);
+                        self.string_push_literal(out, ": ");
+                        let fp = self.addr(base, offsets[fi]);
+                        let child = Place { ptr: fp, ty: fty.clone(), owner: Owner::None };
+                        self.render_place_to_string(&child, fty, out)?;
+                    }
+                    self.string_push_literal(out, " }");
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn lower_print_arg(&mut self, arg: &Expr, ty: &Ty) -> Result<(), CompileError> {
         match ty {
             Ty::Str | Ty::String => {
@@ -2758,6 +3168,33 @@ impl<'a> FnLower<'a> {
                 let ptr = self.load(Operand::Val(p.ptr), IrTy::Ptr);
                 let len = self.load_i64(p.ptr, 8);
                 self.extern_call("__flux_write", vec![IrTy::Ptr, IrTy::I64], IrTy::Unit, vec![Operand::Val(ptr), Operand::Val(len)], IrTy::Unit);
+            }
+            Ty::Struct(_) | Ty::Enum(_) => {
+                let s = self.make_temp(&Ty::String);
+                self.extern_call(
+                    "__flux_string_new",
+                    vec![IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(s.ptr)],
+                    IrTy::Unit,
+                );
+                self.render_expr_to_string(arg, ty, s.ptr)?;
+                let ptr = self.load(Operand::Val(s.ptr), IrTy::Ptr);
+                let len = self.load_i64(s.ptr, 8);
+                self.extern_call(
+                    "__flux_write",
+                    vec![IrTy::Ptr, IrTy::I64],
+                    IrTy::Unit,
+                    vec![Operand::Val(ptr), Operand::Val(len)],
+                    IrTy::Unit,
+                );
+                self.extern_call(
+                    "__flux_string_free",
+                    vec![IrTy::Ptr],
+                    IrTy::Unit,
+                    vec![Operand::Val(s.ptr)],
+                    IrTy::Unit,
+                );
             }
             _ => {
                 let (o, irty) = self.lower_scalar(arg)?;

@@ -3,6 +3,21 @@
 All notable changes to FLUX are recorded here. Versions are pre-1.0 and may
 change language or CLI behaviour without compatibility guarantees.
 
+## Unreleased
+
+### Added
+
+- Basic standard I/O and text builtins:
+  - Whole-file I/O: `read_file(path) -> String` and `write_file(path, data)` accept `str` or `String`, read or write arbitrary bytes, create/truncate the output file, and abort with a clear runtime panic on open/read/write errors or NUL bytes in the path. `write_file` handles partial writes.
+  - Process arguments: `args() -> Vec<String>` returns the program name at index 0 followed by the program arguments. Programs that call `args()` get an LLVM `main(argc, argv)` entry point that saves the arguments before user code runs; programs that do not call `args()` keep the existing no-argument `main` signature and IR.
+  - Environment: `env_var(name) -> String` (empty string when unset), `env_or(name, default) -> String`, `env_has(name) -> bool`, and `set_env(name, value) -> bool` (false for invalid names). Text arguments accept `str` or `String`; embedded NUL bytes are rejected.
+  - String formatting: `format(fmt, args...) -> String` substitutes `{}` placeholders left to right and supports `{{`/`}}` for literal braces. The format string may be `str` or `String` (including dynamic strings), and arguments may be any printable value: bool, integers, floats, `str`, `String`, and structs/enums whose fields are recursively printable. Placeholder count or brace errors are fatal runtime panics. Text arguments to `format`, file and environment builtins are evaluated left to right and copied before later arguments run, so a later side effect cannot change or invalidate an earlier argument.
+  - Number parsing: strict `parse_i64(text) -> i64`, `parse_u64(text) -> u64`, and `parse_f64(text) -> f64` accept optional signs, decimal digits, and (for `f64`) a fraction/exponent; surrounding whitespace, suffixes, underscores, non-decimal syntax, overflow and out-of-range values abort with `invalid <type> value` diagnostics. Integer parsing handles the full signed/unsigned 64-bit ranges at the limits.
+  - Struct and enum printing: `print`/`println` now print structs as `Name { field: value, ... }` (empty structs as `Name {}`) and enums as `Enum::Variant`, `Enum::Variant(v, ...)`, or `Enum::Variant { field: value, ... }` (nested values recurse, strings print unquoted, floats match existing `print` formatting). Names use source paths and nested type arguments, such as `geo::Rect`, `Box<geo::Rect>`, and `Wrap<geo::Rect>::One(...)`. Printing reads without moving or dropping the value, so owned structs/enums can be printed again or used afterwards. Non-printable types (for example `Vec`, references, closures, tasks) are rejected at compile time; formatting and printing reject structs/enums that contain them.
+  - The new builtins are non-consuming for owned arguments, work in modules, reject type arguments and wrong arities at compile time, and are reserved names that user functions cannot define. Runtime helpers have explicit LLVM ABI declarations with `nounwind` (and `nocapture` only where pointers are not retained).
+- Tests: `tests/runtime/language_io.flux` covers file contents/lengths, empty and binary/NUL files, overwrite/truncate behavior, CLI arguments including an empty argument, environment lookup/default/empty/absent/set behavior, formatting (escapes, dynamic format strings, mixed types, nested structs/enums), parsing at limits, and struct/enum printing with owned fields. `tests/runtime/io_arg_order.flux` covers text argument copies across later side effects; `tests/runtime/io_print_names.flux` covers module-qualified and generic type names. Added runtime-fail tests for missing files, bad write paths, NUL paths, format brace/count errors, and invalid/overflowing number parsing; added compile-fail tests for non-printable format/print values, wrong argument types/arity, invalid format text type, and reserved builtin names.
+- Documentation: [docs/LANGUAGE.md](docs/LANGUAGE.md) describes the new built-ins, formatting rules, runtime failure behavior, and updated limits; [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [README.md](README.md) and [docs/ROADMAP.md](docs/ROADMAP.md) are updated.
+
 ## 0.3.0 — 2026-12-27
 
 Part 11 language-expansion release: native enums and pattern matching,

@@ -286,6 +286,21 @@ fn runtime_spec(name: &str) -> Option<RuntimeSpec> {
         "__flux_print_f64" => (&[F64], Unit, false, false, false),
         "__flux_print_bool" => (&[I32], Unit, false, false, false),
         "__flux_print_newline" => (&[], Unit, false, false, false),
+        "__flux_string_push_i64" => (&[Ptr, I64], Unit, false, false, false),
+        "__flux_string_push_u64" => (&[Ptr, I64], Unit, false, false, false),
+        "__flux_string_push_f64" => (&[Ptr, F64], Unit, false, false, false),
+        "__flux_string_push_bool" => (&[Ptr, I32], Unit, false, false, false),
+        "__flux_format" => (&[Ptr, I64, Ptr, I64, Ptr], Unit, false, false, false),
+        "__flux_read_file" => (&[Ptr, I64, Ptr], Unit, false, false, false),
+        "__flux_write_file" => (&[Ptr, I64, Ptr, I64], Unit, false, false, false),
+        "__flux_args_vec" => (&[Ptr], Unit, false, false, false),
+        "__flux_env_get" => (&[Ptr, I64, Ptr], Unit, false, false, false),
+        "__flux_env_or" => (&[Ptr, I64, Ptr, I64, Ptr], Unit, false, false, false),
+        "__flux_env_has" => (&[Ptr, I64], I32, false, false, false),
+        "__flux_set_env" => (&[Ptr, I64, Ptr, I64], I32, false, false, false),
+        "__flux_parse_i64" => (&[Ptr, I64], I64, false, false, false),
+        "__flux_parse_u64" => (&[Ptr, I64], I64, false, false, false),
+        "__flux_parse_f64" => (&[Ptr, I64], F64, false, false, false),
         "__flux_time_ns" => (&[], I64, false, false, false),
         "__flux_threads" => (&[], I64, false, false, false),
         "__flux_task_spawn" => (&[Ptr, Ptr, I64, I64], Ptr, true, false, false),
@@ -340,6 +355,11 @@ pub fn emit_llvm_with_profile(
     let _ = writeln!(o, "target triple = \"{}\"", triple);
     let _ = writeln!(o);
     let _ = writeln!(o, "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)");
+    if module.uses_cli_args {
+        // argv is stored for later `args()` calls, so this declaration does not
+        // use the nocapture attribute applied to ordinary runtime pointers.
+        let _ = writeln!(o, "declare void @__flux_set_args(i32, ptr) nounwind");
+    }
     // Sort declarations so emitted IR is deterministic across runs. Hash map
     // iteration order otherwise changes the text and defeats cached builds.
     let mut extern_names: Vec<&String> = module.externs.keys().collect();
@@ -479,7 +499,12 @@ pub fn emit_llvm_with_profile(
     for &fi in &order {
         let f = &module.functions[fi];
         ctx.tmp = 0;
-        let params: Vec<String> = f.params.iter().map(|p| format!("{} %v{}", ty_name(p.ty), p.val)).collect();
+        let main_with_args = f.name == "main" && module.uses_cli_args;
+        let params: Vec<String> = if main_with_args {
+            vec!["i32 %flux_argc".to_string(), "ptr %flux_argv".to_string()]
+        } else {
+            f.params.iter().map(|p| format!("{} %v{}", ty_name(p.ty), p.val)).collect()
+        };
         let linkage = if f.name == "main" { "" } else { "internal " };
         let mut attrs = String::from(" nounwind");
         if let Some(p) = pgo {
@@ -492,6 +517,9 @@ pub fn emit_llvm_with_profile(
         let _ = writeln!(ctx.out, "define {}{} @{}({}){} {{", linkage, ty_name(f.ret), f.name, params.join(", "), attrs);
         for b in &f.blocks {
             let _ = writeln!(ctx.out, "b{}:", b.id);
+            if main_with_args && b.id == f.entry {
+                let _ = writeln!(ctx.out, "  call void @__flux_set_args(i32 %flux_argc, ptr %flux_argv)");
+            }
             if instrument && b.id == f.entry {
                 if f.name == "main" {
                     let _ = writeln!(ctx.out, "  call void @__flux_prof_init()");

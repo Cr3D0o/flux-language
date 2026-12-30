@@ -1039,6 +1039,14 @@ impl<'a> BorrowChecker<'a> {
                     }
                     Ok(())
                 }
+                Builtin::Format | Builtin::ReadFile | Builtin::WriteFile | Builtin::EnvVar
+                | Builtin::EnvOr | Builtin::EnvHas | Builtin::SetEnv
+                | Builtin::ParseI64 | Builtin::ParseU64 | Builtin::ParseF64 => {
+                    for a in args {
+                        self.check_expr(a, Mode::NonMoving, state, report, fn_name)?;
+                    }
+                    Ok(())
+                }
                 Builtin::ParSum => {
                     state.push_scope();
                     if let Some(a) = args.first() {

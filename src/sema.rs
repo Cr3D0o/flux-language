@@ -213,6 +213,44 @@ pub fn display_ty(ty: &Ty) -> String {
     }
 }
 
+/// Like `display_ty`, but uses source-facing names for structs and enums
+/// (for example `geo::Rect`, `Box<geo::Rect>`) instead of internal ids.
+pub fn display_ty_with(ty: &Ty, structs: &[StructInstance], enums: &[EnumInstance]) -> String {
+    match ty {
+        Ty::Vec(t) => format!("Vec<{}>", display_ty_with(t, structs, enums)),
+        Ty::Array(t, n) => format!("[{}; {}]", display_ty_with(t, structs, enums), n),
+        Ty::Ref(t, m) => format!("&{}{}", if *m { "mut " } else { "" }, display_ty_with(t, structs, enums)),
+        Ty::Fn(ps, r) => {
+            let parts: Vec<String> = ps.iter().map(|p| display_ty_with(p, structs, enums)).collect();
+            if **r == Ty::Unit {
+                format!("fn({})", parts.join(", "))
+            } else {
+                format!("fn({}) -> {}", parts.join(", "), display_ty_with(r, structs, enums))
+            }
+        }
+        Ty::Ptr(t, m) => format!("*{}{}", if *m { "mut " } else { "" }, display_ty_with(t, structs, enums)),
+        Ty::Slice(t, m) => format!("&{}{}", if *m { "mut " } else { "" }, display_ty_with(t, structs, enums)),
+        Ty::Struct(id) => structs
+            .get(*id as usize)
+            .map(|inst| inst.name.clone())
+            .unwrap_or_else(|| format!("struct#{id}")),
+        Ty::Enum(id) => enums
+            .get(*id as usize)
+            .map(|inst| inst.name.clone())
+            .unwrap_or_else(|| format!("enum#{id}")),
+        Ty::GpuBuf(t) => format!("GpuBuf<{}>", display_ty_with(t, structs, enums)),
+        Ty::GpuShared(t) => format!("Threadgroup<{}>", display_ty_with(t, structs, enums)),
+        Ty::Task(t) => format!("Task<{}>", display_ty_with(t, structs, enums)),
+        Ty::HashMap(k, v) => format!("HashMap<{}, {}>", display_ty_with(k, structs, enums), display_ty_with(v, structs, enums)),
+        Ty::HashSet(k) => format!("HashSet<{}>", display_ty_with(k, structs, enums)),
+        Ty::Deque(t) => format!("Deque<{}>", display_ty_with(t, structs, enums)),
+        Ty::Queue(t) => format!("Queue<{}>", display_ty_with(t, structs, enums)),
+        Ty::PriorityQueue(t) => format!("PriorityQueue<{}>", display_ty_with(t, structs, enums)),
+        Ty::LinkedList(t) => format!("LinkedList<{}>", display_ty_with(t, structs, enums)),
+        _ => display_ty(ty),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BindingInfo {
     pub name: String,
@@ -295,6 +333,17 @@ pub enum Builtin {
     VecWithCapacity,
     StringNew,
     StringFrom,
+    Format,
+    ReadFile,
+    WriteFile,
+    Args,
+    EnvVar,
+    EnvOr,
+    EnvHas,
+    SetEnv,
+    ParseI64,
+    ParseU64,
+    ParseF64,
     Print,
     Println,
     PtrRead,
@@ -696,7 +745,9 @@ pub struct Checker {
 }
 
 const RESERVED_FNS: &[&str] = &[
-    "vec_new", "vec_with_capacity", "string_new", "string_from", "print", "println",
+    "vec_new", "vec_with_capacity", "string_new", "string_from", "format",
+    "read_file", "write_file", "args", "env_var", "env_or", "env_has", "set_env",
+    "parse_i64", "parse_u64", "parse_f64", "print", "println",
     "ptr_read", "ptr_write", "exit", "join", "cancel", "time_ns", "threads",
     "shutdown_threads", "par_sum", "par_scale", "par_add", "par_fill", "par_matmul",
     "channel_new", "channel_send", "channel_recv", "channel_close",
@@ -1304,10 +1355,15 @@ impl Checker {
         }
         self.structs_in_progress.remove(&key);
         let id = self.out.structs.len() as u32;
+        let base = module_qualified_name(&tmpl.name, &tmpl.module_path);
         let name = if tmpl.type_params.is_empty() {
-            tmpl.name.clone()
+            base
         } else {
-            format!("{}<{}>", tmpl.name, args.iter().map(display_ty).collect::<Vec<_>>().join(", "))
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|a| display_ty_with(a, &self.out.structs, &self.out.enums))
+                .collect();
+            format!("{}<{}>", base, rendered.join(", "))
         };
         self.out.structs.push(StructInstance {
             id,
@@ -1381,10 +1437,15 @@ impl Checker {
         }
         self.enums_in_progress.remove(&key);
         let id = self.out.enums.len() as u32;
+        let base = module_qualified_name(&tmpl.name, &tmpl.module_path);
         let name = if tmpl.type_params.is_empty() {
-            tmpl.name.clone()
+            base
         } else {
-            format!("{}<{}>", tmpl.name, args.iter().map(display_ty).collect::<Vec<_>>().join(", "))
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|a| display_ty_with(a, &self.out.structs, &self.out.enums))
+                .collect();
+            format!("{}<{}>", base, rendered.join(", "))
         };
         self.out.enums.push(EnumInstance { id, template: template_idx, name, type_args: args, variants, span });
         self.enum_inst_by_key.insert(key, id);
